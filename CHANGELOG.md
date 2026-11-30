@@ -2132,7 +2132,7 @@ medians of 5 runs, September 24, 2026.
   was performed: the 8-hour worker value is a configurable deadline ceiling.
 - Distribution: install from the `v0.6.0` git tag or the GitHub release archive
   (`steak-pi-0.6.0.tgz` + `.sha256`). The package is not published to the npm
-  registry, and the private Implose Cybernetics Homebrew tap remains a channel
+  registry, and the private Pareto Cybernetics Homebrew tap remains a channel
   for already-authorized operators only. Generated package archives and raw
   internal verification logs are no longer tracked in the tree.
 - Bind subagent tools, callbacks, results, receipts and checkpoints to the captured native session identity. Foreign or ambiguous records do not attach automatically.
@@ -2159,8 +2159,8 @@ medians of 5 runs, September 24, 2026.
 - Ship the `steak-pi` updater CLI (`bin/steak-pi`): Homebrew-managed installs
   upgrade through `brew` and keep the pi-side package on the same release;
   git installs re-pin to the latest published GitHub release.
-- Add a Homebrew distribution channel under Implose Cybernetics
-  (`brew install michael-berardi/implose-software-distribution/steak-pi`) for
+- Add a Homebrew distribution channel under Pareto Cybernetics
+  (`brew install michael-berardi/pareto-software-distribution/steak-pi`) for
   operators already authorized on that private tap; the public install path
   remains the git tag or a release archive.
 - Document the Homebrew install/update path in the README and keep the
