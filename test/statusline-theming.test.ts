@@ -190,7 +190,7 @@ describe("responsive semantic rendering", () => {
   });
 
   it("uses semantic pressure and lifecycle tones independently", () => {
-    for (const [percent, contextTone] of [[20, "accent"], [72, "warning"], [95, "error"]] as const) {
+    for (const [percent, contextTone] of [[20, "muted"], [72, "warning"], [95, "error"]] as const) {
       const calls: Array<[string, string]> = [];
       const token = (name: string) => (text: string) => { calls.push([name, text]); return text; };
       const palette: SemanticPalette = {

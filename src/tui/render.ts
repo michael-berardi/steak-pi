@@ -292,7 +292,7 @@ function contextPainter(
   const percent = contextPercent(snapshot);
   if (percent !== null && percent >= 90) return palette.error;
   if (percent !== null && percent >= 70) return palette.warning;
-  return palette.accent;
+  return palette.muted;
 }
 
 export function usageSummary(snapshot: FooterSnapshot, width: number): string {

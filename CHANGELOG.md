@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.49.9 (2026-12-01)
+
+- Redesign `steak`, `steak-oled`, and `steak-light` around a calm monochrome-first hierarchy (100% explicit hex tokens, zero xterm-256 indexes, every text token >=4.5:1 WCAG AA): neutral headings, links, bullets, tool titles, and keywords; subtle slate-blue inline code; quiet hairline borders; sparing semantic colors for errors, success/diffs, warnings, and a calm steel-blue prompt accent distinct from error red.
+- Quiet noisy TUI renderer tokens: normal context meter (<70%) renders in `muted` instead of `accent`, `Ctrl+O` hints and settled subagent durations render in `muted`, subagent box frames use the hairline `border` token unless errored, git commit milestones render in `muted`, and failure details use a single error glyph instead of walls of red text.
+
 ## 0.49.8 (2026-12-01)
 
 - Collapse completed subagent runs into the compact tool burst steps instead of leaving finished bordered cards in scrollback, and deduplicate repeated `ultraterm_hub` status/wait polls for the same `runId` across interleaved tools and turns so at most one live subagent box ever renders per active run (full card still available via `Ctrl+O` or `/tools verbose`).

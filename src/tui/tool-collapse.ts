@@ -424,7 +424,7 @@ function renderSingleCollapsed(
       : `${pad}${palette.error("!")} ${palette.error(s.verb)} ${palette.text(s.target)}`;
     const lines = [withRightHint(head, "ctrl+o", width, palette)];
     if (s.errorLine) {
-      lines.push(clampLine(`${pad}  ${palette.dim("└")} ${palette.error(s.errorLine)}`, width));
+      lines.push(clampLine(`${pad}  ${palette.dim("└")} ${palette.muted(s.errorLine)}`, width));
     }
     return lines;
   }
@@ -497,7 +497,7 @@ function buildHeaderParts(stats: BurstStats, palette: ToolPalette, width: number
     prioritized.push({ priority: 1, text: palette.text(plural(stats.files.length, "file")) });
   }
   for (const milestone of stats.gitMilestones.slice(0, 2)) {
-    prioritized.push({ priority: 1, text: palette.success(milestone) });
+    prioritized.push({ priority: 1, text: palette.muted(milestone) });
   }
   if (stats.unresolvedFailures.length > 0) {
     prioritized.push({ priority: 2, text: palette.error(`${stats.unresolvedFailures.length} failed`) });
@@ -642,11 +642,11 @@ function renderCollapsedBurst(
       ? truncateToWidth(latestFail.summary.target, 24, "…")
       : latestFail.toolName;
     if (latestFail.summary.errorLine) {
-      details.push(`${palette.error("!")} ${palette.error(label)}: ${palette.error(latestFail.summary.errorLine)}`);
+      details.push(`${palette.error("!")} ${palette.text(label)}: ${palette.muted(latestFail.summary.errorLine)}`);
     } else if (latestFail.toolName === "bash") {
-      details.push(`${palette.error("!")} ${palette.error(label)} ${palette.muted("failed")}`);
+      details.push(`${palette.error("!")} ${palette.text(label)} ${palette.muted("failed")}`);
     } else {
-      details.push(`${palette.error("!")} ${palette.error(label)}: ${palette.error(latestFail.summary.target)}`);
+      details.push(`${palette.error("!")} ${palette.text(label)}: ${palette.muted(latestFail.summary.target)}`);
     }
   } else if (stats.notableCommand) {
     const outcomePart = stats.notableCommand.outcome;

@@ -109,12 +109,12 @@ describe("subagent render", () => {
     expect(rows[0]).toMatch(/^\{error\}╭/);
     expect(rows.at(-1)).toMatch(/^\{error\}╰/);
     expect(rows[1]).toContain("{error}Subagents · call refused");
-    expect(rows[2]).toContain("{error}Dispatch validation failed: tasks required");
-    expect(rows[3]).toContain("{error}Input: {}");
+    expect(rows[2]).toContain("{muted}Dispatch validation failed: tasks required");
+    expect(rows[3]).toContain("{muted}Input: {}");
     expect(rows.join("\n")).not.toContain("Live progress");
     // The same result without the flag is an ordinary text result with a neutral border.
     const plain = renderSubagentResult(refused, { expanded: false }, themeProbe, piContext()).render(80);
-    expect(plain[0]).toMatch(/^\{dim\}╭/);
+    expect(plain[0]).toMatch(/^\{border\}╭/);
     expect(plain.join("\n")).not.toContain("call refused");
     // An error flag on the envelope (not how Pi delivers it) is honoured too.
     expect(renderSubagentResult({ ...refused, isError: true }, undefined, themeProbe).render(80).join("\n")).toContain("call refused");
@@ -338,9 +338,10 @@ describe("subagent render readability", () => {
     expect(expanded).toContain("Ctrl+O · collapse task details");
   });
 
-  it("uses the accent for actionable hints and readable muted stats, never dim", () => {
+  it("uses calm muted text for hints and stats, never dim or loud accent", () => {
     const collapsed = renderSubagentResult({ details: { run: runView } }, { expanded: false }, themeProbe).render(80).join("\n");
-    expect(collapsed).toContain("{accent}Ctrl+O");
+    expect(collapsed).toContain("{muted}Ctrl+O");
+    expect(collapsed).not.toContain("{accent}Ctrl+O");
     expect(collapsed).not.toContain("{dim}Ctrl+O");
     const expanded = renderSubagentResult({ details: { run: runView } }, { expanded: true }, themeProbe).render(80).join("\n");
     expect(expanded).toContain("{muted}  · turns");

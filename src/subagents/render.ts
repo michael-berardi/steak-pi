@@ -9,7 +9,7 @@ export const width = visibleWidth;
 export function truncate(text: string, columns: number): string {
   return columns > 0 ? stripTerminalSequences(truncateToWidth(sanitize(text), Math.floor(columns), "…")) : "";
 }
-type Tone = "accent" | "muted" | "dim" | "success" | "warning" | "error" | "text";
+type Tone = "accent" | "border" | "muted" | "dim" | "success" | "warning" | "error" | "text";
 /** A task row: glyph + name on the left, the model in a quieter tone after it, status and elapsed time on the right. */
 type TaskCells = { icon: string; name: string; meta?: string; metaShort?: string; iconTone?: Tone; nameTone?: Tone };
 type Row = { text: string; right?: string; tone?: Tone; rightTone?: Tone; cells?: TaskCells };
@@ -78,7 +78,8 @@ function taskRow(task: RecordLike, run: RecordLike, observedAt: number, fallback
   const state = sanitize(task.state) || "unknown";
   const mark = stateStyle(state);
   const elapsed = duration(task.startedAt, task.endedAt ?? observedAt);
-  return { text: "", tone: mark.tone, rightTone: mark.tone,
+  const rightTone: Tone | undefined = state === "done" ? "muted" : mark.tone;
+  return { text: "", tone: mark.tone, rightTone,
     right: `${stateLabel(state)}${elapsed ? ` · ${elapsed}` : ""}`,
     cells: { icon: mark.icon, name: sanitize(task.label) || fallbackName, ...modelMeta(task, run), iconTone: mark.tone, nameTone: mark.tone === "error" || mark.tone === "warning" ? mark.tone : "text" } };
 }
@@ -109,7 +110,7 @@ function component(build: (columns: number) => Row[], theme?: Theme): Component 
       const colored = theme.fg(tone, text);
       return (tone === "error" || tone === "warning") && theme.bold ? theme.bold(colored) : colored;
     };
-    const border = (text: string) => paint(rows[0].tone === "error" ? "error" : "dim", text);
+    const border = (text: string) => paint(rows[0].tone === "error" ? "error" : "border", text);
     const body = rows.map(({ text, right, tone, rightTone, cells }) => {
       const rhs = right ? truncate(right, Math.floor(inner / 2)) : "";
       const available = Math.max(0, inner - (rhs ? visibleWidth(rhs) + 2 : 0));
@@ -178,7 +179,7 @@ function runRows(raw: unknown, expanded: boolean, observedAt: number): Row[] {
     for (const line of lines.slice(0, 12)) rows.push({ text: `    ${sanitize(line)}` });
     if (lines.length > 12 || task.truncated) rows.push({ text: "    … report shortened; inspect hub status for retained output", tone: "muted" });
   });
-  rows.push({ text: expanded ? "Ctrl+O · collapse task details" : "Ctrl+O · expand task details", tone: "accent" });
+  rows.push({ text: expanded ? "Ctrl+O · collapse task details" : "Ctrl+O · expand task details", tone: "muted" });
   return rows;
 }
 
@@ -263,9 +264,9 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
       rows.push({ text: "Subagents · call refused", tone: "error" });
       for (const entry of array(envelope.content, 8)) {
         const text = record(entry).text;
-        if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, options?.expanded ? 40 : 8)) rows.push({ text: line, tone: "error" });
+        if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, options?.expanded ? 40 : 8)) rows.push({ text: line, tone: "muted" });
       }
-      if (options?.expanded) rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+      if (options?.expanded) rows.push({ text: "Ctrl+O · collapse details", tone: "muted" });
     } else if (Array.isArray(details.runs)) {
       const runs = array(details.runs, 66);
       rows.push({ text: `Subagents · ${counted(runs.length, "run")}`, tone: "accent" });
@@ -278,14 +279,14 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
           iconTone: mark.tone, nameTone: "text" } });
       }
       if (runs.length > (options?.expanded ? 50 : 8)) rows.push({ text: "… expand for more history", tone: "muted" });
-      if (options?.expanded) rows.push({ text: "Ctrl+O · collapse run history", tone: "accent" });
+      if (options?.expanded) rows.push({ text: "Ctrl+O · collapse run history", tone: "muted" });
     } else if (details.action === "routes") {
       if (options?.expanded) {
         for (const entry of array(envelope.content, 8)) {
           const text = record(entry).text;
           if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, 40)) rows.push({ text: line });
         }
-        rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+        rows.push({ text: "Ctrl+O · collapse details", tone: "muted" });
       } else {
         const reports = array(details.reports, 64);
         const records = count(record(details.store).records);
@@ -293,7 +294,7 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
           text: `Subagents · route evidence · ${counted(reports.length, "class", "classes")} · ${counted(records, "record")}`,
           tone: "muted",
         });
-        rows.push({ text: "Ctrl+O · expand route evidence", tone: "accent" });
+        rows.push({ text: "Ctrl+O · expand route evidence", tone: "muted" });
       }
     } else if (details.action === "record-outcome") {
       if (options?.expanded) {
@@ -301,7 +302,7 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
           const text = record(entry).text;
           if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, 40)) rows.push({ text: line });
         }
-        rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+        rows.push({ text: "Ctrl+O · collapse details", tone: "muted" });
       } else {
         const recorded = details.recorded === true;
         const runId = sanitize(details.runId);
@@ -318,7 +319,7 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
           const text = record(entry).text;
           if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, 40)) rows.push({ text: line });
         }
-        rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+        rows.push({ text: "Ctrl+O · collapse details", tone: "muted" });
       } else {
         const diag = record(details.diagnostics);
         const runId = sanitize(diag.runId);
@@ -342,7 +343,7 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
         if (warnings > 0) issues.push(counted(warnings, "warning"));
         if (readOnly) issues.push("read-only");
         if (issues.length > 0) rows.push({ text: issues.join(" · "), tone: "warning" });
-        rows.push({ text: "Ctrl+O · expand diagnostics", tone: "accent" });
+        rows.push({ text: "Ctrl+O · expand diagnostics", tone: "muted" });
       }
     } else {
       const texts = array(envelope.content, 8)
@@ -352,12 +353,12 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
       if (looksLikeJson) {
         const actionName = sanitize(details.action);
         rows.push({ text: `Subagents · ${actionName || "details"}`, tone: "muted" });
-        rows.push({ text: "Ctrl+O · expand details", tone: "accent" });
+        rows.push({ text: "Ctrl+O · expand details", tone: "muted" });
       } else {
         for (const text of texts) {
           for (const line of text.split(/\r?\n/).slice(0, options?.expanded ? 40 : 8)) rows.push({ text: line });
         }
-        if (options?.expanded) rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+        if (options?.expanded) rows.push({ text: "Ctrl+O · collapse details", tone: "muted" });
       }
     }
     if (!rows.length) rows.push({ text: "Subagents · no details", tone: "muted" });
