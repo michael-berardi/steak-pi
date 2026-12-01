@@ -15,9 +15,9 @@
  */
 
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { RateLimitInfo } from "./billing.ts";
 
 // The router promises a JSON answer within ~8s (even refusals); this is only the safety net for a loaded machine.
@@ -97,10 +97,92 @@ async function readStatus(id: string, call: RouterCall): Promise<any> {
   }
 }
 
-/** The account this session or worker spends on, when the launcher named one. */
-export function reservedAccountId(env: Env): string | undefined {
+interface AccountRegistryEntry {
+  id: string;
+  configDir: string;
+  hasReserve: boolean;
+}
+
+function expandHomeDir(raw: string, home: string | undefined): string {
+  const trimmed = raw.trim();
+  if (home && (trimmed === "~" || trimmed.startsWith("~/"))) {
+    return resolve(home, trimmed.slice(2));
+  }
+  return resolve(trimmed);
+}
+
+function canonicalDir(dirPath: string): string {
+  try {
+    return realpathSync(dirPath);
+  } catch {
+    return resolve(dirPath);
+  }
+}
+
+function readAccountRegistry(env: Env): AccountRegistryEntry[] {
+  const accountsPath = env.ULTRATERM_CLAUDE_ACCOUNTS_PATH
+    ?? (env.HOME ? join(env.HOME, ".config", "ultraterm", "claude-accounts.json") : undefined);
+  if (!accountsPath || !existsSync(accountsPath)) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(accountsPath, "utf8"));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const home = env.HOME || homedir();
+  const entries: AccountRegistryEntry[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string" || !ACCOUNT_RE.test(rec.id)) continue;
+    if (typeof rec.configDir !== "string" || !rec.configDir.trim()) continue;
+    entries.push({
+      id: rec.id,
+      configDir: expandHomeDir(rec.configDir, home),
+      hasReserve: Boolean(rec.reserve && typeof rec.reserve === "object"),
+    });
+  }
+  return entries;
+}
+
+function matchAccountByConfigDir(env: Env, rawDir: string): AccountRegistryEntry | undefined {
+  const entries = readAccountRegistry(env);
+  if (entries.length === 0) return undefined;
+  const home = env.HOME || homedir();
+  const resolvedTarget = expandHomeDir(rawDir, home);
+  const canonicalTarget = canonicalDir(resolvedTarget);
+  return entries.find((entry) =>
+    entry.configDir === resolvedTarget || canonicalDir(entry.configDir) === canonicalTarget,
+  );
+}
+
+/**
+ * The account this session or worker spends on.
+ *
+ * When PI_CLAUDE_CODE_CONFIG_DIR or CLAUDE_CONFIG_DIR is set and matches an
+ * entry in the operator's account registry, that config directory is what the
+ * CLI actually authenticates against, so it takes precedence even when
+ * ULTRATERM_PROVIDER_ACCOUNT is unset or inherited from a different account.
+ * Otherwise ULTRATERM_PROVIDER_ACCOUNT is used; when neither is set, an
+ * explicit default-directory match is returned if `includeUnreservedDefault`
+ * is true (for usage ingestion) or if the default account declares a reserve.
+ */
+export function reservedAccountId(env: Env, options?: { includeUnreservedDefault?: boolean }): string | undefined {
+  const explicitDir = env.PI_CLAUDE_CODE_CONFIG_DIR?.trim() || env.CLAUDE_CONFIG_DIR?.trim() || undefined;
+  if (explicitDir) {
+    const matched = matchAccountByConfigDir(env, explicitDir);
+    if (matched) return matched.id;
+  }
   const id = env.ULTRATERM_PROVIDER_ACCOUNT;
-  return id && ACCOUNT_RE.test(id) ? id : undefined;
+  if (id && ACCOUNT_RE.test(id)) return id;
+  if (!explicitDir && env.HOME) {
+    const matched = matchAccountByConfigDir(env, join(env.HOME, ".claude"));
+    if (matched && (options?.includeUnreservedDefault || matched.hasReserve)) {
+      return matched.id;
+    }
+  }
+  return undefined;
 }
 
 export class AccountReserveError extends Error {
@@ -150,7 +232,7 @@ export function rateLimitIngestPayload(account: string, info: RateLimitInfo, ses
  */
 export async function reportRateLimit(env: Env, info: RateLimitInfo | undefined, sessionId?: string,
   call: RouterCall | undefined = defaultRouter(env)): Promise<string | undefined> {
-  const id = reservedAccountId(env);
+  const id = reservedAccountId(env, { includeUnreservedDefault: true });
   if (!id || !call || !info) return undefined;
   const payload = rateLimitIngestPayload(id, info, sessionId);
   if (!payload) return undefined;

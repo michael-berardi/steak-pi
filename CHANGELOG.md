@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.4 — 2026-12-01
+
+- Resolve the Claude account router id from `PI_CLAUDE_CODE_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` (or default `~/.claude` for usage ingestion) via `~/.config/ultraterm/claude-accounts.json` whenever `ULTRATERM_PROVIDER_ACCOUNT` is unset or inherited from another account, so owner reserves and live `rate_limit_event` usage reporting stay active for every `CLAUDE_CONFIG_DIR` invocation.
+
 ## 0.49.3 — 2026-12-01
 
 - **Activity-aware ACP inactivity watchdog (`extensions/agy/acp/jsonrpc.ts`, `session.ts`, `tool-loop.ts`, `stream.ts`):** Replaced the fixed 30-minute wall-clock timeout on `session/prompt` (which killed actively streaming multi-step turns mid-sentence with `no ACP response within 1800000ms`) with a 10-minute inactivity watchdog (`STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS`) that resets on every inbound ACP frame and pauses while Pi executes a parked MCP tool call, while still timing out and recycling genuinely hung sessions.

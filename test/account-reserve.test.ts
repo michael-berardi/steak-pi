@@ -1,8 +1,8 @@
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { AccountReserveError, assertAccountReserve, rateLimitIngestPayload, reportRateLimit, type RouterCall } from "../extensions/claude-code/account-reserve.ts";
+import { AccountReserveError, assertAccountReserve, rateLimitIngestPayload, reportRateLimit, reservedAccountId, type RouterCall } from "../extensions/claude-code/account-reserve.ts";
 import { parseClaudeStreamLine } from "../src/subagents/claude-worker.ts";
 
 function router(reserve: unknown, calls: Array<{ args: string[]; stdin?: string }> = []): RouterCall {
@@ -244,5 +244,67 @@ describe("router call robustness", () => {
     const path = script("echo 'lock busy' >&2; exit 3");
     const error = await assertAccountReserve({ ...env, ULTRATERM_ACCOUNT_ROUTER: path }).catch((e) => e);
     expect(String(error.message)).toMatch(/account router status exited with code 3; no JSON output; stderr: lock busy/);
+  });
+});
+
+describe("resolving account id from CLAUDE_CONFIG_DIR via operator registry", () => {
+  function setupRegistry(entries: unknown[]) {
+    const home = mkdtempSync(join(tmpdir(), "acct-reg-"));
+    const cfgDir = join(home, ".config", "ultraterm");
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, "claude-accounts.json"), JSON.stringify(entries), "utf8");
+    return home;
+  }
+
+  it("resolves CLAUDE_CONFIG_DIR when ULTRATERM_PROVIDER_ACCOUNT is unset, enforcing reserve and reporting rate limits", async () => {
+    const home = setupRegistry([
+      { id: "own", configDir: "~/.claude" },
+      { id: "lent", configDir: "~/.claude-lent", reserve: { floorPercent: 20 } },
+    ]);
+    const lentDir = join(home, ".claude-lent");
+    const env = { HOME: home, CLAUDE_CONFIG_DIR: lentDir };
+    expect(reservedAccountId(env)).toBe("lent");
+
+    const calls: Array<{ args: string[]; stdin?: string }> = [];
+    await expect(assertAccountReserve(env, router({ ok: false, why: "at floor" }))).rejects.toBeInstanceOf(AccountReserveError);
+    expect(await reportRateLimit(env, info, "0b8a2f8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b", router({ ok: true }, calls))).toBeUndefined();
+    expect(calls[0].args).toEqual(["ingest", "--provider", "claude", "--account", "lent"]);
+  });
+
+  it("overrides a stale inherited ULTRATERM_PROVIDER_ACCOUNT when CLAUDE_CONFIG_DIR points to another configured account", async () => {
+    const home = setupRegistry([
+      { id: "own", configDir: "~/.claude" },
+      { id: "lent", configDir: "~/.claude-lent", reserve: { floorPercent: 20 } },
+    ]);
+    const env = { HOME: home, ULTRATERM_PROVIDER_ACCOUNT: "own", CLAUDE_CONFIG_DIR: `${join(home, ".claude-lent")}/` };
+    expect(reservedAccountId(env)).toBe("lent");
+    const calls: Array<{ args: string[]; stdin?: string }> = [];
+    await reportRateLimit(env, info, undefined, router({ ok: true }, calls));
+    expect(calls[0].args).toEqual(["ingest", "--provider", "claude", "--account", "lent"]);
+  });
+
+  it("prefers PI_CLAUDE_CODE_CONFIG_DIR over CLAUDE_CONFIG_DIR and resolves symlinks", () => {
+    const home = setupRegistry([
+      { id: "own", configDir: "~/.claude" },
+      { id: "lent", configDir: "~/.claude-lent", reserve: { floorPercent: 20 } },
+    ]);
+    const realDir = join(home, ".claude-lent");
+    const linkDir = join(home, "lent-link");
+    mkdirSync(realDir, { recursive: true });
+    symlinkSync(realDir, linkDir);
+    expect(reservedAccountId({ HOME: home, CLAUDE_CONFIG_DIR: join(home, ".claude"), PI_CLAUDE_CODE_CONFIG_DIR: linkDir })).toBe("lent");
+  });
+
+  it("reports default ~/.claude usage without requiring ULTRATERM_PROVIDER_ACCOUNT, and enforces reserve if declared", async () => {
+    const homeUnreserved = setupRegistry([{ id: "own", configDir: "~/.claude" }]);
+    expect(reservedAccountId({ HOME: homeUnreserved })).toBeUndefined();
+    expect(reservedAccountId({ HOME: homeUnreserved }, { includeUnreservedDefault: true })).toBe("own");
+
+    const calls: Array<{ args: string[]; stdin?: string }> = [];
+    await reportRateLimit({ HOME: homeUnreserved }, info, undefined, router({ ok: true }, calls));
+    expect(calls[0].args).toEqual(["ingest", "--provider", "claude", "--account", "own"]);
+
+    const homeReserved = setupRegistry([{ id: "own", configDir: "~/.claude", reserve: { floorPercent: 15 } }]);
+    expect(reservedAccountId({ HOME: homeReserved })).toBe("own");
   });
 });
