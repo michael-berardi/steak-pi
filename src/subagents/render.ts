@@ -279,6 +279,39 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
       }
       if (runs.length > (options?.expanded ? 50 : 8)) rows.push({ text: "… expand for more history", tone: "muted" });
       if (options?.expanded) rows.push({ text: "Ctrl+O · collapse run history", tone: "accent" });
+    } else if (details.action === "routes") {
+      if (options?.expanded) {
+        for (const entry of array(envelope.content, 8)) {
+          const text = record(entry).text;
+          if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, 40)) rows.push({ text: line });
+        }
+        rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+      } else {
+        const reports = array(details.reports, 64);
+        const records = count(record(details.store).records);
+        rows.push({
+          text: `Subagents · route evidence · ${counted(reports.length, "class", "classes")} · ${counted(records, "record")}`,
+          tone: "muted",
+        });
+        rows.push({ text: "Ctrl+O · expand route evidence", tone: "accent" });
+      }
+    } else if (details.action === "record-outcome") {
+      if (options?.expanded) {
+        for (const entry of array(envelope.content, 8)) {
+          const text = record(entry).text;
+          if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, 40)) rows.push({ text: line });
+        }
+        rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+      } else {
+        const recorded = details.recorded === true;
+        const runId = sanitize(details.runId);
+        rows.push({
+          text: recorded
+            ? `Subagents · recorded outcome${runId ? ` · ${runId}` : ""}`
+            : `Subagents · no classed evidence${runId ? ` · ${runId}` : ""}`,
+          tone: recorded ? "success" : "muted",
+        });
+      }
     } else {
       for (const entry of array(envelope.content, 8)) {
         const text = record(entry).text;

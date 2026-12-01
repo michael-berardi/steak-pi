@@ -25,7 +25,7 @@ import {
   setThinkingCollapsePredicate,
   uninstallThinkingCollapse,
 } from "../src/tui/thinking-collapse.ts";
-import { ToolBurstStore, registerCompactBurstProbe } from "../src/tui/tool-collapse.ts";
+import { ToolBurstStore, isQuietHubAction, registerCompactBurstProbe } from "../src/tui/tool-collapse.ts";
 
 const COMPACT_WRAPPER_TAG = Symbol.for("steak-pi.compact-tools.wrapper.v1");
 import { extractResultText, sanitizeInline } from "../src/tui/tool-summary.ts";
@@ -200,7 +200,9 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
       const tagged = rawNext as (ToolRenderers & { [COMPACT_WRAPPER_TAG]?: ToolRenderers | undefined }) | undefined;
       const fallback = tagged && COMPACT_WRAPPER_TAG in tagged ? tagged[COMPACT_WRAPPER_TAG] : rawNext;
 
-      // Consecutive `ultraterm_hub` status/wait polls for the same runId collapse to the latest card.
+      // Consecutive `ultraterm_hub` status/wait polls for the same runId collapse to the latest card,
+      // and quiet bookkeeping actions (`routes`, `record-outcome`) stay hidden in compact mode unless
+      // expanded (`ctrl+o`) or failed.
       if (toolName === "ultraterm_hub") {
         return {
           renderShell: "self",
@@ -208,11 +210,15 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
             syncGlobalExpanded();
             store.registerHubCall(context.toolCallId, args, context.invalidate);
             const callId = context.toolCallId;
+            const action = asRecord(args).action;
             const fallbackCtx = { ...context, lastComponent: undefined };
             let cachedFallback: Component | undefined;
             return {
               render(width: number): string[] {
-                if (store.isCompactEnabled() && !store.isHubAnchor(callId)) return [];
+                if (store.isCompactEnabled()) {
+                  if (!store.isHubAnchor(callId)) return [];
+                  if (!store.isGlobalExpanded() && (!sanitizeInline(action) || isQuietHubAction(action))) return [];
+                }
                 if (!cachedFallback) {
                   try {
                     cachedFallback = fallback?.renderCall ? fallback.renderCall(args, theme, fallbackCtx) : EMPTY_COMPONENT;
@@ -228,11 +234,19 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
           renderResult(result, options, theme, context): Component {
             syncGlobalExpanded();
             const callId = context.toolCallId;
+            const envelope = asRecord(result);
+            const detailsAction = asRecord(envelope.details).action;
+            const failed = envelope.isError === true || context.isError === true;
+            if (isQuietHubAction(detailsAction)) {
+              store.registerHubCall(callId, { action: detailsAction }, context.invalidate);
+            }
             const fallbackCtx = { ...context, lastComponent: undefined };
             let cachedFallback: Component | undefined;
             return {
               render(width: number): string[] {
-                if (store.isCompactEnabled() && !store.isHubAnchor(callId)) return [];
+                if (store.isCompactEnabled() && !options?.expanded && !failed) {
+                  if (!store.isHubAnchor(callId) || isQuietHubAction(detailsAction)) return [];
+                }
                 if (!cachedFallback) {
                   try {
                     cachedFallback = fallback?.renderResult ? fallback.renderResult(result, options, theme, fallbackCtx) : EMPTY_COMPONENT;

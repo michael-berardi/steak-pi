@@ -585,4 +585,33 @@ describe("tool-collapse", () => {
     expect(settledLines).not.toContain("◆ Thinking");
     expect(settledLines).toContain("! Ran");
   });
+
+  it("keeps quiet ultraterm_hub bookkeeping calls (routes, record-outcome) hidden in compact mode without sealing the active burst", () => {
+    const store = new ToolBurstStore(true);
+    const invHub = vi.fn();
+    store.registerCall("t1", "read", { path: "/repo/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("t1", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+
+    // Streaming empty args then quiet action must not seal the open burst or render a box in compact mode.
+    store.registerHubCall("h-routes", {}, invHub);
+    expect(store.hasOpenBurst()).toBe(true);
+    expect(store.registerHubCall("h-routes", { action: "routes" }, invHub)).toBe(false);
+    expect(store.isQuietHubCall("h-routes")).toBe(true);
+    expect(store.isHubAnchor("h-routes")).toBe(false);
+    expect(store.hasOpenBurst()).toBe(true);
+
+    // Subsequent regular tool call stays in the same burst.
+    store.registerCall("t2", "ls", { path: "/repo" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("t2", { content: [{ type: "text", text: "a.ts" }] }, { isError: false, isPartial: false });
+    expect(store.renderForToolCall("t1", 80)).toEqual([]);
+    const combined = store.renderForToolCall("t2", 80).map(stripAnsi).join("\n");
+    expect(combined).toContain("1 file");
+    expect(combined).toContain("1 listing");
+
+    // Global expand (Ctrl+O) reveals the quiet hub call and invalidates it.
+    invHub.mockClear();
+    store.setGlobalExpanded(true);
+    expect(store.isHubAnchor("h-routes")).toBe(true);
+    expect(invHub).toHaveBeenCalledTimes(1);
+  });
 });

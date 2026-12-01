@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.7 — 2026-12-01
+
+- **Hide noisy `ultraterm_hub` route-evidence boxes in compact TUI (`src/tui/tool-collapse.ts`, `extensions/compact-tools.ts`, `src/subagents/render.ts`):** Treat internal `ultraterm_hub` bookkeeping actions (`routes`, `record-outcome`) as quiet in compact mode so they no longer break active tool bursts or dump raw `Route evidence: …` / `timeWeight` diagnostics into the terminal; `Ctrl+O` expansion, `/tools verbose`, and error results still show full details, and standalone collapsed `renderSubagentResult` summarizes `routes` and `record-outcome` in one line.
+
 ## 0.49.6 — 2026-12-01
 
 - **Keep every Pi tool eager in `agy acp` (`extensions/agy/acp/mcp-bridge.ts`, `stream.ts`):** Compact oversized Pi MCP tool schemas below `agy`'s ~640-byte per-tool eager ceiling (so `pi_read`, `pi_edit`, `pi_grep`, `pi_todo`, `pi_ultracompress_recall`, `pi_ultraterm_hub`, and `pi_ultraterm_subagents` are never silently dropped to inaccessible lazy tools in ACP mode) while emitting a concise `[Pi tool schemas]` reference in the system instructions for any compacted tool.

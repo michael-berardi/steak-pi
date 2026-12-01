@@ -434,4 +434,79 @@ describe("compact-tools extension integration", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("hides quiet ultraterm_hub routes calls in compact mode while preserving error, Ctrl+O, and verbose output", async () => {
+    delete process.env.STEAK_PI_COMPACT_TOOLS;
+    const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+    const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
+    const resolvers: Array<(name: string, next: () => ToolRenderers | undefined) => ToolRenderers | undefined> = [];
+
+    const pi = {
+      on(name: string, handler: (event: any, ctx: any) => unknown) {
+        const list = handlers.get(name) ?? [];
+        list.push(handler);
+        handlers.set(name, list);
+      },
+      registerToolRenderer(resolver: any) {
+        resolvers.push(resolver);
+      },
+      registerCommand(name: string, opts: any) {
+        commands.set(name, opts);
+      },
+    } as unknown as ExtensionAPI;
+
+    compactToolsExtension(pi);
+    const theme = makeTheme();
+    const ctx = {
+      cwd: process.cwd(),
+      mode: "tui",
+      ui: { getToolsExpanded: () => false, notify: vi.fn(), theme },
+      sessionManager: { getBranch: () => [], getEntries: () => [], getSessionId: () => "hub-routes-test" },
+    };
+    for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
+
+    const hubFallback: ToolRenderers = {
+      renderShell: "self",
+      renderCall: () => ({ render: () => ["Subagents · routes"], invalidate() {} }),
+      renderResult: (_result: any, opts: { expanded?: boolean }) => ({
+        render: () => [opts?.expanded ? "Route evidence: 2066 task record(s)" : "Subagents · route evidence · 2 classes · 2066 records"],
+        invalidate() {},
+      }),
+    };
+    const wrapped = resolvers[0]("ultraterm_hub", () => hubFallback)!;
+    const routesResult = {
+      content: [{ type: "text" as const, text: "Route evidence: 2066 task record(s)" }],
+      details: { action: "routes", store: { path: "/tmp/re.jsonl", records: 2066, lastError: null }, reports: [] },
+    };
+    const baseCtx = {
+      state: {},
+      invalidate: vi.fn(),
+      cwd: process.cwd(),
+      executionStarted: true,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      showImages: true,
+      isError: false,
+      args: { action: "routes" },
+      lastComponent: undefined,
+    };
+
+    const callComp = wrapped.renderCall!({ action: "routes" }, theme, { ...baseCtx, toolCallId: "h-routes-1" });
+    const resComp = wrapped.renderResult!(routesResult as never, { expanded: false, isPartial: false }, theme, { ...baseCtx, toolCallId: "h-routes-1" });
+
+    expect(callComp.render(90)).toEqual([]);
+    expect(resComp.render(90)).toEqual([]);
+
+    const expandedRes = wrapped.renderResult!(routesResult as never, { expanded: true, isPartial: false }, theme, { ...baseCtx, toolCallId: "h-routes-1", expanded: true });
+    expect(expandedRes.render(90).join("\n")).toContain("Route evidence: 2066 task record(s)");
+
+    const errRes = wrapped.renderResult!({ ...routesResult, isError: true } as never, { expanded: false, isPartial: false }, theme, { ...baseCtx, toolCallId: "h-routes-err", isError: true });
+    expect(errRes.render(90).length).toBeGreaterThan(0);
+
+    await commands.get("tools")!.handler("verbose", ctx);
+    expect(resComp.render(90).join("\n")).toContain("Subagents · route evidence");
+
+    for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
+  });
 });

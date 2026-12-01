@@ -354,4 +354,36 @@ describe("subagent render readability", () => {
     expect(rows.length).toBeGreaterThan(1);
     for (const row of rows) expect(row.length).toBeLessThanOrEqual(12);
   });
+
+  it("summarizes route-evidence and record-outcome hub results cleanly when collapsed and expands on Ctrl+O", () => {
+    const rawText = [
+      "Route evidence: 2066 task record(s) in /Users/example/.pi/agent/route-evidence.jsonl.",
+      "class agentic-fix · timeWeight 0.0005 · floor 0.6 · explore 0.05",
+      "  provider/model-a: healthy · p(pass) 0.90",
+    ].join("\n");
+    const routesResult = {
+      content: [{ type: "text", text: rawText }],
+      details: {
+        action: "routes",
+        store: { path: "/Users/example/.pi/agent/route-evidence.jsonl", records: 2066, lastError: null },
+        reports: [{ taskClass: "agentic-fix" }, { taskClass: "hard-codegen" }],
+      },
+    };
+    const collapsed = renderSubagentResult(routesResult, { expanded: false }).render(80).join("\n");
+    expect(collapsed).toContain("Subagents · route evidence · 2 classes · 2066 records");
+    expect(collapsed).toContain("Ctrl+O · expand route evidence");
+    expect(collapsed).not.toContain("timeWeight");
+    expect(collapsed).not.toContain("route-evidence.jsonl");
+
+    const expanded = renderSubagentResult(routesResult, { expanded: true }).render(80).join("\n");
+    expect(expanded).toContain("Route evidence: 2066 task record(s)");
+    expect(expanded).toContain("timeWeight 0.0005");
+    expect(expanded).toContain("Ctrl+O · collapse details");
+
+    const outcomeCollapsed = renderSubagentResult(
+      { content: [{ type: "text", text: "Recorded pass for run-1" }], details: { action: "record-outcome", recorded: true, runId: "run-1", tasks: 1 } },
+      { expanded: false },
+    ).render(80).join("\n");
+    expect(outcomeCollapsed).toContain("Subagents · recorded outcome · run-1");
+  });
 });

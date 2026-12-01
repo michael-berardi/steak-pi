@@ -129,6 +129,11 @@ const CLICK_EXPAND_MAX_ROWS = 18;
 const CLICK_EXPAND_HEAD_ROWS = 2;
 const CLICK_EXPAND_TAIL_ROWS = 13;
 const HUB_COALESCABLE_ACTIONS = new Set(["status", "wait", "list", "inbox"]);
+export const QUIET_HUB_ACTIONS = new Set(["routes", "record-outcome"]);
+
+export function isQuietHubAction(action: unknown): boolean {
+  return QUIET_HUB_ACTIONS.has(sanitizeInline(action).toLowerCase());
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -894,6 +899,7 @@ export class ToolBurstStore {
   // Separate tracker for consecutive `ultraterm_hub` polls of the same runId.
   private hubGroups = new Map<number, { id: number; runKey: string; callIds: string[] }>();
   private hubCallToGroup = new Map<string, { groupId: number; invalidate?: () => void }>();
+  private quietHubCalls = new Map<string, { invalidate?: () => void }>();
   private openHubGroupId?: number;
 
   constructor(compactEnabled = true) {
@@ -980,6 +986,7 @@ export class ToolBurstStore {
     this.openBurstId = undefined;
     this.hubGroups.clear();
     this.hubCallToGroup.clear();
+    this.quietHubCalls.clear();
     this.openHubGroupId = undefined;
   }
 
@@ -1112,6 +1119,31 @@ export class ToolBurstStore {
 
   /** Track consecutive `ultraterm_hub` read-only polls of the same runId. */
   registerHubCall(toolCallId: string, args: unknown, invalidate?: () => void): boolean {
+    const params = asRecord(args);
+    const action = sanitizeInline(params.action).toLowerCase();
+
+    // Internal routing-evidence lookups/verdicts (`routes`, `record-outcome`) stay quiet in
+    // compact mode instead of breaking the active burst or printing a raw diagnostic box.
+    if (QUIET_HUB_ACTIONS.has(action)) {
+      const prev = this.quietHubCalls.get(toolCallId);
+      this.quietHubCalls.set(toolCallId, { invalidate: invalidate ?? prev?.invalidate });
+      const prevGroupEntry = this.hubCallToGroup.get(toolCallId);
+      if (prevGroupEntry) {
+        this.hubCallToGroup.delete(toolCallId);
+        const prevGroup = this.hubGroups.get(prevGroupEntry.groupId);
+        if (prevGroup) {
+          prevGroup.callIds = prevGroup.callIds.filter((id) => id !== toolCallId);
+        }
+      }
+      return this.globalExpanded;
+    }
+
+    const existingQuiet = this.quietHubCalls.get(toolCallId);
+    if (existingQuiet) {
+      if (invalidate) existingQuiet.invalidate = invalidate;
+      return this.globalExpanded;
+    }
+
     const existing = this.hubCallToGroup.get(toolCallId);
     if (existing) {
       if (invalidate) existing.invalidate = invalidate;
@@ -1119,11 +1151,14 @@ export class ToolBurstStore {
       return Boolean(group && group.callIds[group.callIds.length - 1] === toolCallId);
     }
 
+    // Do not seal the active burst while tool arguments are still streaming without an action.
+    if (!action) {
+      return !this.compactEnabled || this.globalExpanded;
+    }
+
     // A hub call ends any preceding regular tool burst (clearing thinkingAfter & refreshing anchor).
     this.sealRegularBurst();
 
-    const params = asRecord(args);
-    const action = sanitizeInline(params.action).toLowerCase();
     const runId = sanitizeInline(params.runId);
     const coalescable = HUB_COALESCABLE_ACTIONS.has(action) && !this.globalExpanded;
     const runKey = coalescable ? `${action === "list" ? "list" : runId || action}` : "";
@@ -1143,7 +1178,12 @@ export class ToolBurstStore {
     return group.callIds[group.callIds.length - 1] === toolCallId;
   }
 
+  isQuietHubCall(toolCallId: string): boolean {
+    return this.quietHubCalls.has(toolCallId);
+  }
+
   isHubAnchor(toolCallId: string): boolean {
+    if (this.quietHubCalls.has(toolCallId)) return this.globalExpanded;
     const entry = this.hubCallToGroup.get(toolCallId);
     if (!entry) return true;
     const group = this.hubGroups.get(entry.groupId);
@@ -1535,6 +1575,9 @@ export class ToolBurstStore {
       call.invalidate?.();
     }
     for (const entry of this.hubCallToGroup.values()) {
+      entry.invalidate?.();
+    }
+    for (const entry of this.quietHubCalls.values()) {
       entry.invalidate?.();
     }
   }
