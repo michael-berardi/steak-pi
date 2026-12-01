@@ -251,6 +251,19 @@ describe("the Claude login an unpinned launch runs on", () => {
     const busyRow = { configured: true, eligible: false, id: "primary", label: "Claude 1", configDir: `${home}/.claude`, launchEnv: { unset: ["CLAUDE_CONFIG_DIR"] }, ineligibleReason: "all slots busy", windows: [] };
     expect(claudeLoginBlock(await read(registry(busyRow)), {}, home)).toBeUndefined();
   });
+
+  it("propagates router reserve metadata onto QuotaAccount rows without marking unreserved accounts", async () => {
+    const own = account("primary", "Claude 1", `${home}/.claude`, { eligible: false, usedPercent: 100 });
+    const lent = account("lent", "Claude (Reserve)", `${home}/.claude-r`, {
+      eligible: true,
+      usedPercent: 2,
+      reserve: { floor: 35, ok: true, remaining: 98, why: "" },
+    });
+    const snap = await read(registry(own, lent));
+    const rows = snap.providers.claude?.rows ?? [];
+    expect(rows.find((r) => r.id === "primary")?.reserve).toBeUndefined();
+    expect(rows.find((r) => r.id === "lent")?.reserve).toBe(true);
+  });
 });
 
 describe("provider usage-limit wording", () => {

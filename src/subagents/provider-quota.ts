@@ -53,6 +53,9 @@ export interface QuotaAccount {
   /** True only when the router's `spill` block says this lent account is draining its green
    * allowance down to pace parity and wants it to take automatic launches first. */
   draining?: boolean;
+  /** True when the router reports an owner `reserve` block for this account (a lent/reserve
+   * account used only as last-resort spill, not own capacity for `onlyWhen` checks). */
+  reserve?: boolean;
   /** The router's usage windows for this account (for example `seven_day`). */
   windows?: ReadonlyArray<{ name?: string; usedPercent?: number; resetAt?: number }>;
   /** The account's config folder as the router reported it (`~/.claude`, `~/.claude-b`, ...). Used to map
@@ -173,6 +176,7 @@ function evaluateProvider(provider: QuotaProvider, block: unknown, now: number):
       // The spill signal is trusted only when the router says exactly `draining: true`; any
       // other shape (absent, null, non-boolean) is treated as not draining.
       draining: spill?.draining === true,
+      reserve: record(account.reserve),
     };
   });
   const exhausted = rows.every((row) => row.evidence !== undefined);
@@ -189,6 +193,7 @@ function evaluateProvider(provider: QuotaProvider, block: unknown, now: number):
     ...(row.resetAt !== undefined ? { resetAt: row.resetAt } : {}), ...(row.windows !== undefined ? { windows: row.windows } : {}),
     ...(row.configDir !== undefined ? { configDir: row.configDir } : {}), ...(row.defaultLogin ? { defaultLogin: true } : {}),
     ...(row.draining ? { draining: true } : {}),
+    ...(row.reserve ? { reserve: true } : {}),
     exhausted: row.evidence !== undefined,
     why: row.eligible === true ? "" : row.evidence?.detail ?? (row.eligible === false ? row.why : "the router did not report it eligible"),
   }));

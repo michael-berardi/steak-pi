@@ -334,6 +334,67 @@ describe("route() semantics", () => {
     // Accounts healthy: the conditional step is held back and the next step serves.
     expect((await routeUp(request({}))).model.provider).toBe("probe-b");
   });
+
+  it("user: an onlyWhen step ignores lent/reserve accounts when every own account is short", async () => {
+    setRoutingConfigOverride({
+      interactiveChainModel: VIRTUAL,
+      textWorkerChain: [
+        { provider: "probe-a", id: SLOT_ID, onlyWhen: { provider: "router-x", everyAccount: { remainingBelow: 20, behindPaceAbove: 15 } } },
+        `probe-b/${SLOT_ID}`,
+      ],
+    });
+    const ownExhaustedReserveFull = {
+      known: true,
+      providers: {
+        "router-x": {
+          provider: "router-x",
+          accounts: 3,
+          rows: [
+            { id: "own-1", label: "Own 1", exhausted: true, eligible: false, usedPercent: 100, why: "cooling down" },
+            { id: "own-2", label: "Own 2", exhausted: false, eligible: false, usedPercent: 99, why: "near limit" },
+            { id: "lent", label: "Reserve", exhausted: false, eligible: true, usedPercent: 2, reserve: true, why: "" },
+          ],
+          exhausted: false,
+          unconfigured: false,
+          ineligible: false,
+          cause: "",
+        },
+      },
+    };
+    const route = createInteractiveChainRoute({ registry: registryFor(true) as never, quotaSnapshot: async () => ownExhaustedReserveFull as never });
+    // Every own account is short; the lent reserve account does not hold back the conditional step.
+    expect((await route(request({}))).model.provider).toBe("probe-a");
+
+    // If an own account still has ample room, the conditional step stays held back.
+    const ownHealthy = {
+      known: true,
+      providers: {
+        "router-x": {
+          ...ownExhaustedReserveFull.providers["router-x"],
+          rows: [
+            { id: "own-1", label: "Own 1", exhausted: false, eligible: true, usedPercent: 30, why: "" },
+            { id: "lent", label: "Reserve", exhausted: false, eligible: true, usedPercent: 2, reserve: true, why: "" },
+          ],
+        },
+      },
+    };
+    const routeHeld = createInteractiveChainRoute({ registry: registryFor(true) as never, quotaSnapshot: async () => ownHealthy as never });
+    expect((await routeHeld(request({}))).model.provider).toBe("probe-b");
+
+    // Fail-safe: if every configured account is marked reserve, evaluate them normally.
+    const reserveOnly = {
+      known: true,
+      providers: {
+        "router-x": {
+          ...ownExhaustedReserveFull.providers["router-x"],
+          accounts: 1,
+          rows: [{ id: "lent", label: "Reserve", exhausted: false, eligible: true, usedPercent: 2, reserve: true, why: "" }],
+        },
+      },
+    };
+    const routeReserveOnly = createInteractiveChainRoute({ registry: registryFor(true) as never, quotaSnapshot: async () => reserveOnly as never });
+    expect((await routeReserveOnly(request({}))).model.provider).toBe("probe-b");
+  });
 });
 
 describe("routing.json validation (steak-pi routing check uses this parser)", () => {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.12 (2026-12-01)
+
+- Exclude lent/reserve accounts (router `reserve` block) from `onlyWhen` every-account checks in `src/model-route-policy.ts` and `src/subagents/provider-quota.ts` so a healthy last-resort reserve account no longer holds back conditional fallback routes when every own account is short (falling back to evaluating all accounts if every configured account is a reserve).
+
 ## 0.49.11 (2026-12-01)
 
 - Composer TUI accents & status color: paint `● ready` (and resumed/compacted idle states) in green (`success`), paint the left composer prompt gutter (`╰─ `) in Steak Red (`accent`) across all thinking levels (preserving amber `bashMode` when in `!` bash mode), and paint the filled context progress bar (`━`) in Steak Red (`accent`) below 70% while keeping the numeric context readout calm `muted`.

@@ -693,7 +693,12 @@ export function onlyWhenSkipReason(condition: OnlyWhenCondition, options: ChainO
   const provider = snapshot.providers[condition.provider];
   if (!provider || provider.unconfigured) return `${subject}: not configured in the router`;
   if (provider.rows.length === 0) return `${subject}: no usage rows in the router`;
-  const short = provider.rows.every((row) => {
+  // Lent/reserve accounts (router `reserve` block) are last-resort spills, not own capacity:
+  // they must not hold back the next chain step when every own account is short. If every
+  // configured account is marked reserve, evaluate them normally (fail-safe).
+  const ownRows = provider.rows.filter((row) => row.reserve !== true);
+  const evaluatedRows = ownRows.length > 0 ? ownRows : provider.rows;
+  const short = evaluatedRows.every((row) => {
     // An account the router marked ineligible (signed out) cannot serve, so it is "out" too.
     if (row.eligible === false) return true;
     if (row.exhausted === true) return true;
