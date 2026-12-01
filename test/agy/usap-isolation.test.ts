@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { closeAcpSession, getAcpSession, resetAcpSessions } from "../../extensions/agy/acp/session.ts";
+import { answerPermission, closeAcpSession, getAcpSession, isDeclaredPiBridgeTool, resetAcpSessions } from "../../extensions/agy/acp/session.ts";
 import { streamAgyAcp } from "../../extensions/agy/acp/stream.ts";
 import { createAgyProvider } from "../../extensions/agy/provider.ts";
 import { createUltratermSubagentsExtension } from "../../extensions/ultraterm-subagents.ts";
@@ -117,6 +117,44 @@ describe("Antigravity ACP per-session isolation for concurrent USAP workers", ()
     const done = events.find((e) => e.type === "done");
     expect(done, `expected done event, got ${JSON.stringify(events.map((e) => e.type))}`).toBeTruthy();
     expect(events.some((e) => e.type === "error")).toBe(false);
+  });
+
+  it("forwards declared loopback pi-tools permissions while keeping native agy tools denied in headless leaves", async () => {
+    const declared = new Set(["read", "bash"]);
+    const opts = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" },
+    ];
+    expect(isDeclaredPiBridgeTool("mcp_pi-tools_pi_read", declared)).toBe(true);
+    expect(isDeclaredPiBridgeTool("mcp__pi-tools__pi_bash", declared)).toBe(true);
+    expect(isDeclaredPiBridgeTool("mcp_pi-tools_pi_write", declared)).toBe(false);
+    expect(isDeclaredPiBridgeTool("run_command", declared)).toBe(false);
+
+    // Declared Pi bridge tool is allowed through to Pi's guarded sandbox even when headless (no handler)
+    const allowed = await answerPermission(
+      { toolCall: { name: "mcp_pi-tools_pi_read", title: "Run mcp_pi-tools_pi_read" }, options: opts },
+      undefined,
+      false,
+      declared,
+    );
+    expect(allowed).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+
+    // Native agy tool or undeclared tool stays strictly denied without handler approval
+    const deniedNative = await answerPermission(
+      { toolCall: { name: "run_command", title: "Run shell" }, options: opts },
+      undefined,
+      false,
+      declared,
+    );
+    expect(deniedNative).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+
+    const deniedUndeclared = await answerPermission(
+      { toolCall: { name: "mcp_pi-tools_pi_write", title: "Write file" }, options: opts },
+      undefined,
+      false,
+      declared,
+    );
+    expect(deniedUndeclared).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
   });
 });
 

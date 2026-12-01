@@ -97,7 +97,11 @@ export class AcpSession {
         // A child that cannot start must fail the initialize request, not hang it.
         onClose: () => {},
         output: child.stdin!,
-        onRequest: async (method, params) => method === "session/request_permission" ? await answerPermission(params, self?.onPermission ?? options.onPermission ?? permissionHandler, self?.toolLoop.turn?.cancelled ?? false) : null,
+        onRequest: async (method, params) => {
+          if (method !== "session/request_permission") return null;
+          const declared = new Set((await (self?.toolLoop ?? toolLoop).source().list()).map((t) => t.name));
+          return await answerPermission(params, self?.onPermission ?? options.onPermission ?? permissionHandler, self?.toolLoop.turn?.cancelled ?? false, declared);
+        },
         onNotification: (method, params: any) => { if (method === "session/update") self?.receiveUpdate(params?.update ?? {}); },
       });
       child.once("error", (error: NodeJS.ErrnoException) => { spawnError = error; peer?.close(error); });
@@ -211,13 +215,35 @@ export class AcpSession {
   }
 }
 
-/** Answer agy's own permission requests through Pi's approval handler; never auto-allow them here. */
-async function answerPermission(params: any, handler: AcpPermissionHandler | undefined, cancelled: boolean): Promise<{ outcome: { outcome: string; optionId?: string } }> {
+/** True only when agy's permission request targets one of Steak Pi's own loopback `pi-tools` MCP tools,
+ * which Pi itself executes and guards (ownedPaths, readPaths, allowBash, interactive approvals). Native agy
+ * tools are never matched and continue to require explicit approval (or denial in headless USAP leaves). */
+export function isDeclaredPiBridgeTool(toolName: string | undefined, declaredTools: ReadonlySet<string>): boolean {
+  if (!toolName || declaredTools.size === 0) return false;
+  for (const prefix of ["mcp_pi-tools_pi_", "mcp__pi-tools__pi_"]) {
+    if (toolName.startsWith(prefix) && declaredTools.has(toolName.slice(prefix.length))) return true;
+  }
+  return false;
+}
+
+/** Answer agy's permission requests: forward declared loopback `pi-tools` calls to Pi's guarded tool loop;
+ * route every other (native agy) tool through Pi's approval handler and never auto-allow it here. */
+export async function answerPermission(
+  params: any,
+  handler: AcpPermissionHandler | undefined,
+  cancelled: boolean,
+  declaredTools: ReadonlySet<string> = new Set(),
+): Promise<{ outcome: { outcome: string; optionId?: string } }> {
   const options: AcpPermissionRequest["options"] = Array.isArray(params?.options) ? params.options : [];
   if (cancelled) return { outcome: { outcome: "cancelled" } };
+  const toolName = params?.toolCall?.name ? String(params.toolCall.name) : undefined;
+  if (isDeclaredPiBridgeTool(toolName, declaredTools)) {
+    const allowOnce = options.find((o) => String(o.kind ?? "") === "allow_once") ?? options.find((o) => String(o.kind ?? "").startsWith("allow"));
+    if (allowOnce) return { outcome: { outcome: "selected", optionId: String(allowOnce.optionId) } };
+  }
   const chosen = await handler?.({
     title: String(params?.toolCall?.title ?? params?.toolCall?.name ?? "agy tool permission"),
-    name: params?.toolCall?.name ? String(params.toolCall.name) : undefined,
+    name: toolName,
     options: options.map((o) => ({ optionId: String(o.optionId), name: o.name ? String(o.name) : undefined, kind: o.kind ? String(o.kind) : undefined })),
   });
   const selected = options.find((o) => String(o.optionId) === chosen && String(o.kind ?? "").startsWith("allow"));

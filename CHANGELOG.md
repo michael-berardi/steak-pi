@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.48.2 (2026-12-01)
+
+### Fixed
+- Forward `agy acp` `session/request_permission` calls for declared loopback `pi-tools` MCP tools (`mcp_pi-tools_pi_<tool>`) directly to Pi's guarded tool loop (`ownedPaths`, `readPaths`, `allowBash`, read-only reviewer guards), while keeping all native `agy` and undeclared tools strictly denied in headless USAP workers.
+
 ## 0.48.1 (2026-12-01)
 
 ### Fixed
