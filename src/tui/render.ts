@@ -43,6 +43,12 @@ export interface UsageTotals {
   requests?: number;
   /** Zero-cost assistant requests attributed to flat-plan routes (excludes metered messages in mixed sessions). */
   planRequests?: number;
+  /** Zero-cost flat-plan token buckets separated from metered calls for mixed-session prorating. */
+  planInput?: number;
+  planOutput?: number;
+  planCacheRead?: number;
+  planCacheWrite?: number;
+  planOccupancyFallback?: number;
 }
 
 export interface ContextSnapshot {
@@ -66,8 +72,12 @@ export interface FooterSnapshot {
   thinking?: string;
   usage: UsageTotals;
   context?: ContextSnapshot;
-  /** The active route spends flat-plan quota (see isFlatPlanRoute), so no dollar figure applies. */
+  /** The active route spends flat-plan quota (see isFlatPlanRoute). */
   planRoute?: boolean;
+  /** Prorated USD share of the active subscription plan consumed by this session (null/undefined when unknown). */
+  proratedCost?: number | null;
+  /** Suppress duplicate footer `thinking`/`tool` badge while an active compact burst already renders it above. */
+  suppressActiveStatus?: boolean;
   extensionStatuses?: readonly string[];
 }
 
@@ -132,6 +142,27 @@ export function collectUsage(entries: readonly unknown[]): UsageTotals {
         total.requests = (total.requests ?? 0) + 1;
         if (usageCost(item.message.usage) === 0) {
           total.planRequests = (total.planRequests ?? 0) + 1;
+          const u = item.message.usage as {
+            input?: unknown;
+            output?: unknown;
+            cacheRead?: unknown;
+            cacheWrite?: unknown;
+            totalTokens?: unknown;
+          } | undefined;
+          if (u && typeof u === "object") {
+            const pIn = finite(u.input);
+            const pOut = finite(u.output);
+            const pRead = finite(u.cacheRead);
+            const pWrite = finite(u.cacheWrite);
+            total.planInput = (total.planInput ?? 0) + pIn;
+            total.planOutput = (total.planOutput ?? 0) + pOut;
+            total.planCacheRead = (total.planCacheRead ?? 0) + pRead;
+            total.planCacheWrite = (total.planCacheWrite ?? 0) + pWrite;
+            if (pIn === 0 && pOut === 0 && pRead === 0 && pWrite === 0) {
+              const reported = finite(u.totalTokens);
+              if (reported > 0) total.planOccupancyFallback = Math.max(total.planOccupancyFallback ?? 0, reported);
+            }
+          }
         }
       }
     } else if (item.type === "compaction" || item.type === "branch_summary") {
@@ -333,28 +364,30 @@ function composerMetrics(
     metrics.push({ text: tight ? `c${ratio}%` : `${ratio}% cache`, paint: palette.muted });
   }
   const cost = finite(snapshot.usage.cost);
-  const formatDollars = () => {
-    const dollars = cost >= (tight ? 1e4 : 1e6) || (cost > 0 && cost < 0.0005)
-      ? scientific(cost, tight ? 1 : 2)
-      : cost.toFixed(3);
+  const formatDollars = (amount: number) => {
+    const dollars = amount >= (tight ? 1e4 : 1e6) || (amount > 0 && amount < 0.0005)
+      ? scientific(amount, tight ? 1 : 2)
+      : amount.toFixed(3);
     return `$${dollars}`;
   };
   if (snapshot.planRoute) {
-    // Flat-plan usage spends quota, not dollars: "$0.000" would read as free.
-    // Mixed sessions that also spent real metered dollars keep the dollar figure visible.
-    const requests = Math.round(finite(
-      cost > 0
-        ? (snapshot.usage.planRequests ?? 0)
-        : (snapshot.usage.planRequests ?? snapshot.usage.requests ?? 0),
-    ));
-    const plan = tight ? `plan ${requests}r` : `plan ${requests} req`;
-    metrics.push({ text: plan, paint: palette.muted });
-    if (cost > 0) {
-      metrics.push({ text: formatDollars(), paint: palette.muted });
+    // Flat-plan routes show honest prorated USD spend (matching UltraTerm's proportional window accounting).
+    // When plan pricing or quota evidence is unavailable, show a plain `plan` label rather than a bogus "$0.000".
+    const prorated = typeof snapshot.proratedCost === "number" && Number.isFinite(snapshot.proratedCost) && snapshot.proratedCost >= 0
+      ? snapshot.proratedCost
+      : null;
+    if (prorated !== null) {
+      metrics.push({ text: `~${formatDollars(prorated + cost)}`, paint: palette.muted });
+      return metrics;
     }
+    if (cost > 0) {
+      metrics.push({ text: formatDollars(cost), paint: palette.muted });
+      return metrics;
+    }
+    metrics.push({ text: "plan", paint: palette.muted });
     return metrics;
   }
-  metrics.push({ text: formatDollars(), paint: palette.muted });
+  metrics.push({ text: formatDollars(cost), paint: palette.muted });
   return metrics;
 }
 
@@ -379,10 +412,16 @@ function composerIdentity(
   snapshot: FooterSnapshot,
   palette: SemanticPalette,
 ): ComposerSegment[] {
+  const omitStatus = Boolean(
+    snapshot.suppressActiveStatus &&
+    (snapshot.state.phase === "thinking" || snapshot.state.phase === "tool"),
+  );
   const status = statusPresentation(snapshot.state);
   const paintStatus = tonePainter(palette, status.tone);
-  const statusText = oneLine(status.text);
-  if (width < 14) return [{ text: truncatePlain(statusText, width), paint: paintStatus }];
+  const statusText = omitStatus ? "" : oneLine(status.text);
+  if (width < 14) {
+    return [{ text: truncatePlain(statusText || modelLabel(snapshot), width), paint: statusText ? paintStatus : palette.text }];
+  }
 
   const thinking = oneLine(snapshot.thinking);
   const reasoning = thinking && thinking !== "off" ? thinking : "";
@@ -393,22 +432,26 @@ function composerIdentity(
       { text: " · ", paint: palette.muted },
       { text: reasoning, paint: palette.text },
     ] : []),
-    { text: " · ", paint: palette.muted },
-    { text: statusText, paint: paintStatus },
+    ...(statusText ? [
+      { text: " · ", paint: palette.muted },
+      { text: statusText, paint: paintStatus },
+    ] : []),
   ];
   if (segmentWidth(full) <= width) return full;
 
   // Keep reasoning separate from the model so a long model cannot swallow it.
-  const statusBudget = Math.min(displayWidth(statusText), Math.max(4, Math.floor(width * 0.45)));
+  const statusBudget = statusText ? Math.min(displayWidth(statusText), Math.max(4, Math.floor(width * 0.45))) : 0;
   const thinkingText = reasoning ? truncatePlain(reasoning, Math.max(1, Math.floor(width / 5))) : "";
-  const separator = width >= 40 ? " · " : " ";
+  const separator = statusText ? (width >= 40 ? " · " : " ") : "";
   const modelBudget = width - statusBudget - displayWidth(separator)
     - (thinkingText ? displayWidth(thinkingText) + 1 : 0);
   return [
     { text: truncatePlain(modelLabel(snapshot), modelBudget), paint: palette.text },
     ...(thinkingText ? [{ text: ` ${thinkingText}`, paint: palette.text }] : []),
-    { text: separator, paint: palette.muted },
-    { text: truncatePlain(statusText, statusBudget), paint: paintStatus },
+    ...(statusText ? [
+      { text: separator, paint: palette.muted },
+      { text: truncatePlain(statusText, statusBudget), paint: paintStatus },
+    ] : []),
   ];
 }
 

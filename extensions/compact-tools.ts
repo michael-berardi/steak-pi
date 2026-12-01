@@ -25,7 +25,9 @@ import {
   setThinkingCollapsePredicate,
   uninstallThinkingCollapse,
 } from "../src/tui/thinking-collapse.ts";
-import { ToolBurstStore } from "../src/tui/tool-collapse.ts";
+import { ToolBurstStore, registerCompactBurstProbe } from "../src/tui/tool-collapse.ts";
+
+const COMPACT_WRAPPER_TAG = Symbol.for("steak-pi.compact-tools.wrapper.v1");
 import { extractResultText, sanitizeInline } from "../src/tui/tool-summary.ts";
 
 type ToolRenderContext = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
@@ -84,7 +86,20 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
   const envEnabled = isCompactToolsEnvEnabled();
   const store = new ToolBurstStore(envEnabled);
   let activeCtx: ExtensionContext | undefined;
+  let probedSessionKey: object | undefined;
   let elapsedTimer: ReturnType<typeof setInterval> | undefined;
+
+  const syncBurstProbe = (ctx: ExtensionContext | undefined) => {
+    const nextKey = ctx?.sessionManager as object | undefined;
+    if (probedSessionKey && probedSessionKey !== nextKey) {
+      registerCompactBurstProbe(probedSessionKey, undefined);
+      probedSessionKey = undefined;
+    }
+    if (nextKey && envEnabled) {
+      probedSessionKey = nextKey;
+      registerCompactBurstProbe(nextKey, () => store.isLiveBurstActive());
+    }
+  };
   interface VerboseBoxSlot {
     useStockBox: boolean;
     callBuilder?: (hasFinalResult: boolean) => Component;
@@ -165,6 +180,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
         : mgr?.getEntries?.() ?? [];
     store.indexSessionBranch(entries, ctx.cwd);
     syncThinkingCollapse();
+    syncBurstProbe(ctx);
   };
 
   // Register tool renderer interceptor once at extension load.
@@ -178,7 +194,11 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
         return next();
       }
 
-      const fallback = next();
+      const rawNext = next();
+      // On cross-version /reload where two Steak Pi packages load, unwrap an earlier compact-tools
+      // wrapper so the newer release wraps Pi's stock renderer cleanly instead of double-wrapping.
+      const tagged = rawNext as (ToolRenderers & { [COMPACT_WRAPPER_TAG]?: ToolRenderers | undefined }) | undefined;
+      const fallback = tagged && COMPACT_WRAPPER_TAG in tagged ? tagged[COMPACT_WRAPPER_TAG] : rawNext;
 
       // Consecutive `ultraterm_hub` status/wait polls for the same runId collapse to the latest card.
       if (toolName === "ultraterm_hub") {
@@ -235,7 +255,8 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
         return (text: string) => theme.bg(token, text);
       };
 
-      return {
+      const wrapped: ToolRenderers & { [COMPACT_WRAPPER_TAG]?: ToolRenderers | undefined } = {
+        [COMPACT_WRAPPER_TAG]: fallback,
         renderShell: "self",
         renderCall(args: unknown, theme: Theme, context: ToolRenderContext): Component {
           syncGlobalExpanded();
@@ -379,6 +400,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
           };
         },
       };
+      return wrapped;
     });
   }
 
@@ -399,9 +421,20 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
     stopElapsedTimer();
     verboseSlots.clear();
     store.reset();
+    if (probedSessionKey) {
+      registerCompactBurstProbe(probedSessionKey, undefined);
+      probedSessionKey = undefined;
+    }
     setThinkingCollapsePredicate(undefined);
     uninstallThinkingCollapse();
     activeCtx = undefined;
+  });
+
+  pi.on("agent_start", async (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+    activeCtx = ctx;
+    syncBurstProbe(ctx);
+    store.onAgentStart();
   });
 
   // Event-driven burst topology (never derived from render order).
@@ -527,6 +560,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
     });
     if (!store.hasRunningTools()) {
       stopElapsedTimer();
+      store.onToolExecutionEnd();
     }
   });
 

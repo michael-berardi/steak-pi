@@ -143,7 +143,63 @@ describe("tool-collapse", () => {
     store.applyResult("p1", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
     expect(inv2).toHaveBeenCalled();
     const settled = store.renderForToolCall("p2", 100).map(stripAnsi).join("\n");
-    expect(settled).toContain("✓ 2 steps");
+    expect(settled).toContain("✓ 2 commands");
+    expect(settled).not.toContain("2 steps · 2 commands");
+  });
+
+  it("renders Thinking inline on the header without Working + └ Thinking duplication or tautological counts", () => {
+    const store = new ToolBurstStore(true);
+    store.onAgentStart();
+    // 4 mixed steps (2 reads, 1 edit, 1 bash) -> Thinking · 4 steps · 1 file · ... (NO Working, NO └ ◆ Thinking)
+    store.registerCall("m1", "read", { path: "/repo/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("m1", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    store.registerCall("m2", "read", { path: "/repo/b.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("m2", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    store.registerCall("m3", "edit", { path: "/repo/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("m3", { content: [{ type: "text", text: "ok" }], details: { diff: "+1 x" } }, { isError: false, isPartial: false });
+    store.registerCall("m4", "bash", { command: "npm test" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("m4", { content: [{ type: "text", text: "# pass 4\n# fail 0" }] }, { isError: false, isPartial: false });
+    store.onToolExecutionEnd();
+
+    expect(store.isLiveBurstActive()).toBe(true);
+    const thinking = store.renderForToolCall("m4", 100).map(stripAnsi).join("\n");
+    expect(thinking).toContain("◆ Thinking");
+    expect(thinking).toContain("4 steps");
+    expect(thinking).not.toContain("Working");
+    expect(thinking).not.toContain("└ ◆ Thinking");
+    expect(thinking.split("\n")[0]).not.toContain("✓");
+
+    // Once agent ends, transitions cleanly to settled ✓ with TAP pass count surfaced.
+    store.onAgentEnd();
+    expect(store.isLiveBurstActive()).toBe(false);
+    const done = store.renderForToolCall("m4", 100).map(stripAnsi).join("\n");
+    expect(done).toContain("✓ 4 steps");
+    expect(done).toContain("4 passed");
+    expect(done).not.toContain("Thinking");
+
+    // Homogeneous 14 commands while thinking -> ◆ Thinking · 14 commands (no "14 steps · 14 commands").
+    store.onAgentStart();
+    for (let i = 1; i <= 14; i += 1) {
+      store.registerCall(`c${i}`, "bash", { command: `npm run check-${i}` }, "/repo", { argsComplete: true, executionStarted: true });
+      store.applyResult(`c${i}`, { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    }
+    store.onToolExecutionEnd();
+    const allCmds = store.renderForToolCall("c14", 100).map(stripAnsi).join("\n");
+    expect(allCmds).toContain("◆ Thinking · 14 commands");
+    expect(allCmds).not.toContain("14 steps");
+    expect(allCmds).not.toContain("Working");
+    expect(allCmds).not.toContain("└ ◆ Thinking");
+
+    // Single completed call while thinking -> single line "◆ Thinking · Read ..." (no premature ✓, no child line).
+    store.onAgentEnd();
+    store.onAgentStart();
+    store.registerCall("s1", "read", { path: "/repo/only.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("s1", { content: [{ type: "text", text: "x" }] }, { isError: false, isPartial: false });
+    store.onToolExecutionEnd();
+    const singleThink = store.renderForToolCall("s1", 100).map(stripAnsi);
+    expect(singleThink).toHaveLength(1);
+    expect(singleThink[0]).toContain("◆ Thinking · Read");
+    expect(singleThink[0]).not.toContain("✓");
   });
 
   it("distinguishes single-group click expand from ctrl+o global expand and seals open bursts", () => {

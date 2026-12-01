@@ -392,30 +392,54 @@ function renderSingleCollapsed(
     tail = ` ${palette.dim("·")} ${palette.muted(s.outcome)}`;
   }
 
+  if (thinkingAfter) {
+    const head = `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Thinking"))} ${palette.dim("·")} ${palette.muted(s.verb)} ${palette.muted(s.target)}${tail}`;
+    const showHint = s.category === "command" || s.category === "edit" || s.category === "write" || s.category === "mcp";
+    return [withRightHint(head, showHint ? "ctrl+o" : "", width, palette)];
+  }
+
   const head = `${pad}${palette.success("✓")} ${palette.text(s.verb)} ${palette.muted(s.target)}${tail}`;
   const showHint = s.category === "command" || s.category === "edit" || s.category === "write" || s.category === "mcp";
-  const lines = [withRightHint(head, showHint ? "ctrl+o" : "", width, palette)];
-  if (thinkingAfter) {
-    lines.push(clampLine(`${pad}  ${palette.dim("└")} ${palette.accent("◆")} ${palette.muted("Thinking")}`, width));
+  return [withRightHint(head, showHint ? "ctrl+o" : "", width, palette)];
+}
+
+type BurstPhase = "settled" | "running" | "thinking";
+
+/** Detect a homogeneous single-category burst so we never emit tautologies like "14 steps · 14 commands". */
+function homogeneousLabel(stats: BurstStats): { kind: "commands" | "explores" | "other"; text: string } | undefined {
+  if (stats.files.length > 0 || stats.todos > 0) return undefined;
+  if (stats.commands === stats.total && stats.explores === 0 && stats.otherTools === 0) {
+    return { kind: "commands", text: plural(stats.commands, "command") };
   }
-  return lines;
+  if (stats.explores === stats.total && stats.commands === 0 && stats.otherTools === 0) {
+    return { kind: "explores", text: stats.reads === stats.explores ? plural(stats.reads, "read") : `${stats.explores} explored` };
+  }
+  if (stats.otherTools === stats.total && stats.commands === 0 && stats.explores === 0) {
+    return { kind: "other", text: plural(stats.otherTools, "tool") };
+  }
+  return undefined;
 }
 
 /** Build the header tokens for a multi-call burst with priority trimming for narrow panes. */
-function buildHeaderParts(stats: BurstStats, palette: ToolPalette, width: number, running: boolean): string {
+function buildHeaderParts(stats: BurstStats, palette: ToolPalette, width: number, phase: BurstPhase): string {
   const pad = " ";
-  const lead = running
-    ? `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Working"))}`
-    : stats.unresolvedFailures.length > 0
-      ? `${pad}${palette.error("!")} ${palette.bold(palette.text(plural(stats.total, "step")))}`
-      : stats.interruptedCount > 0
-        ? `${pad}${palette.warning("⊘")} ${palette.bold(palette.text(plural(stats.total, "step")))}`
-        : `${pad}${palette.success("✓")} ${palette.bold(palette.text(plural(stats.total, "step")))}`;
+  const isActive = phase !== "settled";
+  const singleKind = homogeneousLabel(stats);
+  const settledLeadText = singleKind ? singleKind.text : plural(stats.total, "step");
+  const lead = phase === "thinking"
+    ? `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Thinking"))}`
+    : phase === "running"
+      ? `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Working"))}`
+      : stats.unresolvedFailures.length > 0
+        ? `${pad}${palette.error("!")} ${palette.bold(palette.text(settledLeadText))}`
+        : stats.interruptedCount > 0
+          ? `${pad}${palette.warning("⊘")} ${palette.bold(palette.text(settledLeadText))}`
+          : `${pad}${palette.success("✓")} ${palette.bold(palette.text(settledLeadText))}`;
 
   // Priority order (highest stays longest on narrow panes):
-  // 1. files changed, 2. git milestones, 3. failures, 4. commands, 5. steps (if running), 6. exploration/other/recovered.
+  // 1. files changed, 2. git milestones, 3. failures, 4. commands, 5. steps (if active & mixed), 6. exploration/other/recovered.
   const prioritized: Array<{ priority: number; text: string }> = [];
-  if (running) {
+  if (isActive && !singleKind) {
     prioritized.push({ priority: 4, text: palette.muted(plural(stats.total, "step")) });
   }
   if (stats.files.length > 0) {
@@ -429,13 +453,13 @@ function buildHeaderParts(stats: BurstStats, palette: ToolPalette, width: number
   } else if (stats.recoveredCount > 0) {
     prioritized.push({ priority: 6, text: palette.dim(`${stats.recoveredCount} recovered`) });
   }
-  if (stats.commands > 0) {
+  if (stats.commands > 0 && (isActive || singleKind?.kind !== "commands")) {
     prioritized.push({ priority: 3, text: palette.muted(plural(stats.commands, "command")) });
   }
-  if (stats.explores > 0) {
+  if (stats.explores > 0 && (isActive || singleKind?.kind !== "explores")) {
     prioritized.push({ priority: 5, text: palette.muted(stats.reads === stats.explores ? plural(stats.reads, "read") : `${stats.explores} explored`) });
   }
-  if (stats.otherTools > 0) {
+  if (stats.otherTools > 0 && (isActive || singleKind?.kind !== "other")) {
     prioritized.push({ priority: 5, text: palette.muted(plural(stats.otherTools, "tool")) });
   }
 
@@ -531,14 +555,14 @@ function renderCollapsedBurst(
   }
 
   const stats = analyzeBurst(calls);
-  const running = stats.activeCalls.length > 0 || thinkingAfter;
+  const phase: BurstPhase = stats.activeCalls.length > 0 ? "running" : thinkingAfter ? "thinking" : "settled";
 
-  if (stats.pureExploration && !running) {
+  if (stats.pureExploration && phase === "settled") {
     return renderPureExploration(stats, width, palette);
   }
 
   const pad = " ";
-  const headerRaw = buildHeaderParts(stats, palette, width - (width >= 68 ? 8 : 0), running);
+  const headerRaw = buildHeaderParts(stats, palette, width - (width >= 68 ? 8 : 0), phase);
   const header = withRightHint(headerRaw, "ctrl+o", width, palette);
   const details: string[] = [];
   const detailBudget = Math.max(10, width - 6);
@@ -557,9 +581,7 @@ function renderCollapsedBurst(
     const activeTarget = primary.status === "preparing"
       ? `${primary.summary.activeVerb}${primary.summary.target && primary.summary.target !== "…" ? ` ${primary.summary.target}` : ""}…`
       : `${primary.summary.activeVerb} ${primary.summary.target}`;
-    details.push(`${palette.accent("◆")} ${palette.muted(activeTarget)}${suffix}${more}`);
-  } else if (thinkingAfter) {
-    details.push(`${palette.accent("◆")} ${palette.muted("Thinking")}`);
+    details.push(`${palette.muted(activeTarget)}${suffix}${more}`);
   } else if (stats.unresolvedFailures.length > 0) {
     const latestFail = stats.unresolvedFailures[stats.unresolvedFailures.length - 1];
     const label = latestFail.toolName === "bash"
@@ -641,8 +663,8 @@ function renderClickExpandedBurst(
   now: number,
 ): string[] {
   const stats = analyzeBurst(calls);
-  const running = stats.activeCalls.length > 0 || thinkingAfter;
-  const headerRaw = buildHeaderParts(stats, palette, width - (width >= 68 ? 19 : 0), running);
+  const phase: BurstPhase = stats.activeCalls.length > 0 ? "running" : thinkingAfter ? "thinking" : "settled";
+  const headerRaw = buildHeaderParts(stats, palette, width - (width >= 68 ? 19 : 0), phase);
   const header = withRightHint(headerRaw, "click to collapse", width, palette);
   const lines = [header];
 
@@ -683,16 +705,12 @@ function renderClickExpandedBurst(
     const breakdown = omittedParts.length > 0 ? ` (${omittedParts.join(", ")})` : "";
     lines.push(clampLine(`   ${palette.dim("├")} ${palette.dim(`… ${omitted.length} more${breakdown}`)}`, width));
     for (let idx = tailStart; idx < calls.length; idx += 1) {
-      renderIdx(idx, idx === calls.length - 1 && !thinkingAfter);
+      renderIdx(idx, idx === calls.length - 1);
     }
   } else {
     calls.forEach((_call, idx) => {
-      renderIdx(idx, idx === calls.length - 1 && !thinkingAfter);
+      renderIdx(idx, idx === calls.length - 1);
     });
-  }
-
-  if (thinkingAfter) {
-    lines.push(clampLine(`   ${palette.dim("└")} ${palette.accent("◆")} ${palette.muted("Thinking")}`, width));
   }
   return lines;
 }
@@ -803,7 +821,7 @@ function renderGlobalExpandedBurst(
     return renderNativeDetail(calls[0], width, theme, palette, now, invalidateAnchor);
   }
   const stats = analyzeBurst(calls);
-  const headerRaw = buildHeaderParts(stats, palette, width - (width >= 68 ? 20 : 0), stats.activeCalls.length > 0);
+  const headerRaw = buildHeaderParts(stats, palette, width - (width >= 68 ? 20 : 0), stats.activeCalls.length > 0 ? "running" : "settled");
   const lines: string[] = [withRightHint(headerRaw, "ctrl+o to collapse", width, palette)];
   calls.forEach((call, idx) => {
     if (idx > 0) lines.push(clampLine(` ${palette.dim("─".repeat(Math.max(4, Math.min(36, width - 2))))}`, width));
@@ -837,9 +855,36 @@ export function renderBurst(
  * Driven by lifecycle events and session branch pre-indexing; renderer components
  * read from it without mutating topology.
  */
+const ACTIVE_BURST_PROBES = Symbol.for("steak-pi.compact-tools.active-state.v1");
+
+function activeBurstProbes(): Map<object, () => boolean> {
+  const holder = globalThis as unknown as Record<symbol, Map<object, () => boolean> | undefined>;
+  if (!holder[ACTIVE_BURST_PROBES]) holder[ACTIVE_BURST_PROBES] = new Map();
+  return holder[ACTIVE_BURST_PROBES]!;
+}
+
+/** Register a session's active compact-burst probe so the companion statusline avoids duplicating live status. */
+export function registerCompactBurstProbe(sessionKey: object | undefined, probe: (() => boolean) | undefined): void {
+  if (!sessionKey) return;
+  const map = activeBurstProbes();
+  if (probe) map.set(sessionKey, probe);
+  else map.delete(sessionKey);
+}
+
+/** True when compact tools is currently displaying a live Thinking/Working burst directly above the composer. */
+export function isCompactBurstActive(sessionKey: object | undefined): boolean {
+  if (!sessionKey) return false;
+  try {
+    return activeBurstProbes().get(sessionKey)?.() === true;
+  } catch {
+    return false;
+  }
+}
+
 export class ToolBurstStore {
   private compactEnabled = true;
   private globalExpanded = false;
+  private agentActive = false;
   private nextBurstId = 1;
   private bursts = new Map<number, ToolBurst>();
   private calls = new Map<string, ToolCallRecord>();
@@ -897,10 +942,37 @@ export class ToolBurstStore {
     return false;
   }
 
+  /** True when compact mode is active and an open burst is currently showing live Working/Thinking status. */
+  isLiveBurstActive(): boolean {
+    if (!this.compactEnabled || this.globalExpanded) return false;
+    if (this.openBurstId === undefined) return false;
+    const burst = this.bursts.get(this.openBurstId);
+    if (!burst || burst.sealed || burst.callIds.length === 0) return false;
+    if (burst.thinkingAfter) return true;
+    for (const id of burst.callIds) {
+      const rec = this.calls.get(id);
+      if (rec && (rec.status === "preparing" || rec.status === "running")) return true;
+    }
+    return false;
+  }
+
+  onAgentStart(): void {
+    this.agentActive = true;
+  }
+
+  /** Keep an open burst in Thinking state between tool calls while the agent turn is still running (no premature ✓). */
+  onToolExecutionEnd(): void {
+    if (!this.agentActive || this.hasRunningTools()) return;
+    if (this.hasOpenBurst()) {
+      this.setThinkingAfterOpenBurst(true);
+    }
+  }
+
   reset(): void {
     for (const call of this.calls.values()) {
       this.clearFallbackTimers(call);
     }
+    this.agentActive = false;
     this.bursts.clear();
     this.calls.clear();
     this.openBurstId = undefined;
@@ -1279,6 +1351,7 @@ export class ToolBurstStore {
 
   /** On agent_end, mark any still-pending calls without results as interrupted and seal open burst. */
   onAgentEnd(): void {
+    this.agentActive = false;
     for (const call of this.calls.values()) {
       this.clearFallbackTimers(call);
       if (call.status === "preparing" || call.status === "running") {

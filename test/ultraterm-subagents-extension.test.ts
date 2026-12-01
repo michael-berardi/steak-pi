@@ -1754,6 +1754,36 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     await owner.handlers.get("session_shutdown")!({}, owner.ctx);
   });
 
+  it("adopts the live checkpoint store cleanly when a cross-version /reload loads two instances into the same AgentSession", async () => {
+    const root = mkdtempSync(join(tmpdir(), "usap-crossver-reload-")); dirs.push(root);
+    const durable = { root: join(root, "checkpoints"), parent: join(root, "parent.jsonl"), prefix: "xver" };
+    const runner = vi.fn(async () => ({ state: "done" as const, output: "ok", turns: 1, usage: emptyUsage() }));
+    const oldPkg = harness(() => runner, durable);
+    const newPkg = harness(() => runner, durable);
+    // Cross-version /reload inside one Pi AgentSession shares the exact same sessionManager reference.
+    newPkg.ctx.sessionManager = oldPkg.ctx.sessionManager;
+
+    await oldPkg.handlers.get("session_start")!({}, oldPkg.ctx);
+    const statuses: Array<[string, string | undefined]> = [];
+    const origSetStatus = newPkg.ctx.ui.setStatus;
+    newPkg.ctx.ui.setStatus = (key: string, value: string | undefined) => {
+      statuses.push([key, value]);
+      origSetStatus?.(key, value);
+    };
+    await expect(newPkg.handlers.get("session_start")!({}, newPkg.ctx)).resolves.toBeUndefined();
+    expect(statuses.some(([k, v]) => k === "usap-checkpoint" && typeof v === "string" && /memory-only/i.test(v))).toBe(false);
+    const res = await newPkg.tools.get("ultraterm_subagents").execute(
+      "a",
+      { goal: "post-reload", background: true, tasks: [{ label: "one", task: "one" }] },
+      undefined,
+      undefined,
+      newPkg.ctx,
+    );
+    expect(res.details.persistence).toBe("checkpointed");
+    await newPkg.handlers.get("session_shutdown")!({}, newPkg.ctx);
+    await expect(oldPkg.handlers.get("session_shutdown")!({}, oldPkg.ctx)).resolves.toBeUndefined();
+  });
+
   it("fails closed on a live cross-host checkpoint lock and never rewrites or removes it", async () => {
     const root = mkdtempSync(join(tmpdir(), "usap-crosshost-")); dirs.push(root);
     const durable = { root: join(root, "checkpoints"), parent: join(root, "parent.jsonl"), prefix: "cross" };

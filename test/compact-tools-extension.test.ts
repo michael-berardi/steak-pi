@@ -165,7 +165,8 @@ describe("compact-tools extension integration", () => {
     expect(inv1).toHaveBeenCalled();
     expect(c1.render(80)).toEqual([]);
     const stacked = c2.render(80).map(stripAnsi).join("\n");
-    expect(stacked).toContain("2 steps");
+    expect(stacked).toContain("2 commands");
+    expect(stacked).not.toContain("2 steps · 2 commands");
     expect(stacked).toContain("12 passed");
 
     // Toggle to `/tools verbose`: renders stock Box containing bash call AND result together!
@@ -181,7 +182,7 @@ describe("compact-tools extension integration", () => {
     expect(notifications.at(-1)).toContain("compact");
     expect(c1.render(80)).toEqual([]);
     expect(r1.render(80)).toEqual([]);
-    expect(c2.render(80).map(stripAnsi).join("\n")).toContain("2 steps");
+    expect(c2.render(80).map(stripAnsi).join("\n")).toContain("2 commands");
 
     await emit("session_shutdown");
   });

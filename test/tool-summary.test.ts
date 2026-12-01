@@ -375,4 +375,27 @@ describe("tool-summary", () => {
     expect(isReadOnlyBashCommand("awk '{print >> \"out.txt\"}' in.txt")).toBe(false);
     expect(isReadOnlyBashCommand("awk '{print | \"sh\"}' in.txt")).toBe(false);
   });
+  it("extracts node --test TAP pass summaries (# pass N / # fail 0)", () => {
+    const pass = summarizeToolStep({
+      toolName: "bash",
+      args: { command: "npm test" },
+      result: { content: [{ type: "text", text: "TAP version 13\n# tests 4\n# pass 4\n# fail 0" }] },
+      isError: false,
+      argsComplete: true,
+      cwd: "/repo",
+    });
+    expect(pass.outcome).toBe("4 passed");
+    expect(pass.isFailure).toBe(false);
+
+    const fail = summarizeToolStep({
+      toolName: "bash",
+      args: { command: "npm test" },
+      result: { content: [{ type: "text", text: "# tests 4\n# pass 3\n# fail 1" }] },
+      isError: false,
+      argsComplete: true,
+      cwd: "/repo",
+    });
+    expect(fail.outcome).toBeUndefined();
+  });
+
 });

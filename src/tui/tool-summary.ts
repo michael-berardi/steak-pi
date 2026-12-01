@@ -501,6 +501,12 @@ function extractBashOutcome(
   }
   const cargoPass = clean.match(/test result:\s*ok\.\s*(\d+)\s+passed/i);
   if (cargoPass) return { outcome: `${cargoPass[1]} passed`, isFailure: false };
+  // Node built-in test runner / TAP summary: `# pass 4` with `# fail 0` (or no nonzero fail).
+  const tapPass = clean.match(/^#\s+pass\s+(\d+)\b/m);
+  const tapFail = clean.match(/^#\s+fail\s+(\d+)\b/m);
+  if (tapPass && Number(tapPass[1]) > 0 && (!tapFail || Number(tapFail[1]) === 0)) {
+    return { outcome: `${tapPass[1]} passed`, isFailure: false };
+  }
 
   return { isFailure: false };
 }

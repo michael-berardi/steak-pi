@@ -63,13 +63,37 @@ describe("footer layout never overflows the pane", () => {
 });
 
 describe("flat-plan routes show plan usage instead of $0.000", () => {
-  it("labels a plan route with its session request count and no dollar figure", () => {
+  it("shows prorated USD spend on a plan route when available and falls back to plain plan without $0.000", () => {
     for (const width of WIDTHS) {
-      const output = rowsAt(width, snapshot({ planRoute: true })).join("\n");
-      expect(output, `${width}`).toContain("plan");
-      expect(output, `${width}`).toMatch(/plan (?:· )?12 req|plan 12r/);
-      expect(output, `${width}`).not.toContain("$");
+      const priced = rowsAt(width, snapshot({ planRoute: true, proratedCost: 0.039 })).join("\n");
+      expect(priced, `${width}`).toContain("~$0.039");
+      expect(priced, `${width}`).not.toMatch(/plan \d+\s*req/i);
+
+      const unpriced = rowsAt(width, snapshot({ planRoute: true, proratedCost: null })).join("\n");
+      expect(unpriced, `${width}`).toContain("plan");
+      expect(unpriced, `${width}`).not.toMatch(/plan \d+\s*req/i);
+      expect(unpriced, `${width}`).not.toContain("$");
     }
+  });
+
+  it("suppresses duplicate footer thinking/tool badge when suppressActiveStatus is set", () => {
+    const active = rowsAt(120, snapshot({ suppressActiveStatus: true })).join("\n");
+    expect(active).not.toContain("thinking");
+    expect(active).toContain("qwen-sample-model");
+    expect(active).toContain("high");
+
+    const toolState = rowsAt(120, snapshot({
+      suppressActiveStatus: true,
+      state: { ...initialCompanionState(), phase: "tool", activeTools: { t1: "bash" } },
+    })).join("\n");
+    expect(toolState).not.toContain("tool bash");
+
+    // Non-duplicate phases stay visible even with suppressActiveStatus.
+    const complete = rowsAt(120, snapshot({
+      suppressActiveStatus: true,
+      state: { ...initialCompanionState(), phase: "complete" },
+    })).join("\n");
+    expect(complete).toContain("✓ complete");
   });
 
   it("keeps the dollar figure for metered routes, including a zero-cost metered route", () => {
@@ -134,7 +158,8 @@ describe("plan classification reuses subscriptionRouteChecks", () => {
     expect(occupancyOnly.planRequests).toBe(2);
     const occOut = rowsAt(120, snapshot({ planRoute: true, usage: occupancyOnly })).join("\n");
     expect(occOut).toContain("190k tok");
-    expect(occOut).toContain("plan 2 req");
+    expect(occOut).toContain("plan");
+    expect(occOut).not.toMatch(/plan \d+\s*req/i);
     expect(occOut).not.toContain("$0.000");
 
     // Once granular buckets arrive (e.g. after a transcript flush race), granular buckets alone drive tok (zero double-counting).
@@ -156,8 +181,13 @@ describe("plan classification reuses subscriptionRouteChecks", () => {
     expect(mixed.requests).toBe(3);
     expect(mixed.planRequests).toBe(2);
     expect(mixed.cost).toBeCloseTo(0.42, 6);
-    const out = rowsAt(140, snapshot({ planRoute: true, usage: mixed })).join("\n");
-    expect(out).toContain("plan 2 req");
-    expect(out).toContain("$0.420");
+    expect(mixed.planInput).toBe(4000);
+    expect(mixed.planOutput).toBe(500);
+    expect(mixed.planCacheRead).toBe(6000);
+    const unpricedOut = rowsAt(140, snapshot({ planRoute: true, usage: mixed })).join("\n");
+    expect(unpricedOut).toContain("$0.420");
+    expect(unpricedOut).not.toMatch(/plan \d+\s*req/i);
+    const pricedOut = rowsAt(140, snapshot({ planRoute: true, proratedCost: 0.039, usage: mixed })).join("\n");
+    expect(pricedOut).toContain("~$0.459");
   });
 });

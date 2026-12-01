@@ -35,6 +35,8 @@ import {
 } from "../src/tui/render.ts";
 import { contextPressure } from "../src/tui/context-pressure.ts";
 import { ensureThinkingCollapseInstalled, registerActiveTui } from "../src/tui/thinking-collapse.ts";
+import { isCompactBurstActive } from "../src/tui/tool-collapse.ts";
+import { ProratedSpendTracker } from "../src/tui/prorated-spend.ts";
 import { isFlatPlanRoute } from "../src/subscription-first-routing.ts";
 import { effectiveAgyContextWindow } from "./agy/acp/options.ts";
 
@@ -121,6 +123,7 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
   let usageDirty = true;
   let cachedUsage = emptyUsage();
   let cachedRouted: string | undefined;
+  let spendTracker = new ProratedSpendTracker({ onUpdate: () => requestRender() });
 
   let signalMode = "";
   const signalActivity = createActivitySignal(
@@ -184,21 +187,30 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         return cachedUsage;
       })();
       const routed = model?.api === "pi-virtual" ? cachedRouted : undefined;
+      const routedProvider = model?.api === "pi-virtual" && routed && routed.includes("/")
+        ? routed.slice(0, routed.indexOf("/"))
+        : undefined;
+      const effectiveProvider = routedProvider ?? model?.provider;
       const planRoute = (() => {
         if (!ctx.model) return false;
-        if (model?.api === "pi-virtual" && routed) {
-          const slash = routed.indexOf("/");
-          if (slash > 0) {
-            const routedProvider = routed.slice(0, slash);
-            const routedId = routed.slice(slash + 1);
-            const physical = ctx.modelRegistry?.find?.(routedProvider, routedId);
-            if (physical) return isFlatPlanRoute(physical);
-            if (routedProvider === "agy") return isFlatPlanRoute({ provider: "agy", baseUrl: "process://agy" });
-            if (routedProvider === "claude-code") return isFlatPlanRoute({ provider: "claude-code", baseUrl: "process://claude-code" });
-          }
+        if (routedProvider && routed) {
+          const routedId = routed.slice(routedProvider.length + 1);
+          const physical = ctx.modelRegistry?.find?.(routedProvider, routedId);
+          if (physical) return isFlatPlanRoute(physical);
+          if (routedProvider === "agy") return isFlatPlanRoute({ provider: "agy", baseUrl: "process://agy" });
+          if (routedProvider === "claude-code") return isFlatPlanRoute({ provider: "claude-code", baseUrl: "process://claude-code" });
         }
         return isFlatPlanRoute(ctx.model);
       })();
+      const proratedCost = planRoute && effectiveProvider
+        ? (spendTracker.estimate(effectiveProvider, {
+            input: usage.cost > 0 ? (usage.planInput ?? 0) : usage.input,
+            output: usage.cost > 0 ? (usage.planOutput ?? 0) : usage.output,
+            cacheRead: usage.cost > 0 ? (usage.planCacheRead ?? 0) : usage.cacheRead,
+            cacheWrite: usage.cost > 0 ? (usage.planCacheWrite ?? 0) : usage.cacheWrite,
+            occupancyFallback: usage.cost > 0 ? usage.planOccupancyFallback : usage.occupancyFallback,
+          })?.usd ?? null)
+        : undefined;
       return {
         state,
         cwd: ctx.cwd,
@@ -213,6 +225,8 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         usage,
         context: contextSnapshot(ctx, pi),
         planRoute,
+        proratedCost,
+        suppressActiveStatus: isCompactBurstActive(ctx.sessionManager as object | undefined),
       };
     };
 
@@ -308,10 +322,15 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
       (tui, theme, keybindings) => new SteakBandEditor(tui, theme, keybindings),
     );
     if (startupDraft) ctx.ui.setEditorText(startupDraft);
+    spendTracker.dispose();
+    spendTracker = new ProratedSpendTracker({ onUpdate: () => requestRender() });
+    const startProvider = (ctx.model as { provider?: string } | undefined)?.provider;
+    if (startProvider) spendTracker.refresh(startProvider, true);
     requestRender();
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    spendTracker.dispose();
     signalMode = ctx.mode;
     signalActivity("idle", true);
   });
@@ -377,7 +396,12 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
     requestRender();
   });
   pi.on("agent_settled", async (_event, ctx) => update({ type: "settled" }, ctx));
-  pi.on("model_select", async (_event, _ctx) => { usageDirty = true; requestRender(); });
+  pi.on("model_select", async (_event, ctx) => {
+    usageDirty = true;
+    const provider = (ctx.model as { provider?: string } | undefined)?.provider;
+    if (provider) spendTracker.refresh(provider, true);
+    requestRender();
+  });
   pi.on("thinking_level_select", async (_event, _ctx) => requestRender());
   pi.on("session_info_changed", async (_event, _ctx) => requestRender());
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.49.1 (2026-12-01)
+
+### Fixed
+- **Prorated subscription spend in the companion footer (`src/tui/prorated-spend.ts`, `extensions/statusline.ts`, `src/tui/render.ts`):** Replaced `plan N req` on flat-plan routes with honest prorated USD spend (`~$0.036`) matching UltraTerm's proportional governing-window accounting (`window_seconds / cycle_seconds`), reading operator-configured plan prices from `~/.ultraterm/spend.json` and optional `~/.config/ultraterm/spend-plans.json` plus local non-PII quota/telemetry snapshots (falling back to `plan` when pricing or quota data is unavailable).
+- **Eliminated `Working` + `└ ◆ Thinking` + footer `◆ thinking` duplication and premature checkmarks (`src/tui/tool-collapse.ts`, `extensions/compact-tools.ts`, `src/tui/render.ts`):**
+  - While the model is thinking mid-burst, the burst header renders directly as `◆ Thinking · 4 steps` (or `◆ Thinking · 14 commands` for homogeneous bursts) instead of stacking `◆ Working` over a redundant `└ ◆ Thinking` child line, and suppresses the duplicate `· ◆ thinking` / `· ◆ tool` suffix on the composer band directly below it.
+  - Drops tautological counts like `14 steps · 14 commands` (showing `14 commands` directly), removes the redundant second `◆` glyph on active child rows, keeps active bursts in `◆ Thinking` between tool calls so green `✓` never flashes mid-turn, and extracts Node built-in test runner TAP pass counts (`# pass N`).
+- **Fixed cross-version `/reload` USAP checkpoint collisions (`extensions/ultraterm-subagents.ts`, `extensions/compact-tools.ts`):** When `/reload` runs after a Steak Pi upgrade while a pane still carries an older CLI `--extension` path, the newer release now adopts the existing `CheckpointStore` for the same Pi `AgentSession` (matching `ctx.sessionManager`) instead of degrading to `USAP checkpoints memory-only`, and unwraps any earlier `compact-tools` renderer wrapper cleanly. Distinct duplicate hosts still fail closed read-only.
+
 ## 0.49.0 (2026-12-01)
 
 ### Added

@@ -1776,7 +1776,7 @@ export function createUltratermSubagentsExtension(
 
     const destroyRuntime = async (ctx?: ExtensionContext, persist = true): Promise<void> => {
       const current = runtime;
-      if (!current) {
+      if (!current || current.closed) {
         ctx?.ui.setStatus("usap", undefined);
         return;
       }
@@ -1962,6 +1962,9 @@ export function createUltratermSubagentsExtension(
       parked.agentIdle = ctx.isIdle?.() ?? true;
       parked.telemetryWritable = true;
       liveRuntimes().set(parked.owner, parked);
+      if (parked.store && !parked.checkpointHealth.blocked) {
+        try { ctx.ui.setStatus("usap-checkpoint", undefined); } catch { /* UI may not be attached yet. */ }
+      }
       setStatus(parked, ctx);
       reclaimLostSteers(parked);
       flushCompletions(parked);
@@ -1973,11 +1976,20 @@ export function createUltratermSubagentsExtension(
       if (!owner) throw new Error("USAP requires a native session identity; access refused.");
       const [ownerSessionId, ownerSessionFile] = JSON.parse(owner) as [string, string | null];
       // A predecessor instance of this same session (a /reload in this process,
-      // with or without a shutdown event) may still own the live runtime and its
-      // checkpoint lock. Adopt it instead of claiming a second store.
+      // or a cross-version /reload where an older CLI --extension package and a
+      // newer settings.json package both load into the same AgentSession sharing
+      // ctx.sessionManager) may already own the live runtime and its checkpoint
+      // lock. Adopt it instead of colliding and degrading to memory-only.
+      // Distinct hosts with separate sessionManager instances still collide and
+      // degrade read-only as required.
       if (!runtime || runtime.closed) {
         const parked = liveRuntimes().get(owner);
-        if (parked && !parked.closed && parked.handedOver) return adoptRuntime(parked, ctx);
+        const sameSessionHost = Boolean(
+          ctx.sessionManager && parked?.statusContext?.sessionManager === ctx.sessionManager,
+        );
+        if (parked && !parked.closed && (parked.handedOver || sameSessionHost)) {
+          return adoptRuntime(parked, ctx);
+        }
       }
       if (runtime && !runtime.closed) {
         if (runtime.owner !== owner) throw new Error("USAP session ownership mismatch; access refused until the session lifecycle is initialized.");
@@ -2140,7 +2152,9 @@ export function createUltratermSubagentsExtension(
         startupWatchers: new Set(),
       };
       runtime = created;
-      liveRuntimes().set(owner, created);
+      if (!created.checkpointDegraded || !liveRuntimes().has(owner)) {
+        liveRuntimes().set(owner, created);
+      }
       if (store) adoptStore(store, ctx);
       // Surface a retained lease (and its refusal of new work) in live status.
       const warning = sessionWarning(created);

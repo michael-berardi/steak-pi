@@ -63,9 +63,12 @@ usage is shown as zero; an unavailable cache ratio is not invented.
 
 The band leaves its last pane column blank, so the stats end inside the pane
 edge and an edge-hugging pane cannot clip the cost. On a flat-plan route (a
-non-OAuth `subscriptionRouteChecks` endpoint) the cost atom reads `plan N req`,
-the session's request count, instead of `$0.000`, because that usage spends plan
-quota rather than dollars. Metered routes keep the dollar figure.
+subscription CLI adapter or configured non-OAuth `subscriptionRouteChecks`
+endpoint) the cost atom shows the session's prorated share of the configured
+plan (`~$0.036`), calculated from the governing quota window's proportional
+cycle price and observed window usage (falling back to `plan` when pricing or
+quota evidence is unavailable, never `$0.000`). Metered routes keep the exact
+dollar figure.
 
 Native terminal captures with example data, cropped to the status band:
 
@@ -134,9 +137,12 @@ collapse into one outcome-focused block (1–3 lines) using Pi's native
 Built-in subscription CLI adapters (`claude-code` on `process://claude-code` and
 `agy` on `process://agy`) — including virtual models routed to them — are
 classified as flat-plan routes alongside configured non-OAuth
-`subscriptionRouteChecks`, so the composer band displays `plan N req` instead
-of `$0.000` (while still showing metered dollar spend if earlier turns in the
-same session spent dollars). Session token totals sum granular buckets when
+`subscriptionRouteChecks`. Instead of `$0.000`, the composer band shows the
+session's prorated USD share (`~$0.036`) computed from operator-configured plan
+pricing (`~/.ultraterm/spend.json` and optional `~/.config/ultraterm/spend-plans.json`)
+and local quota/telemetry snapshots (combined with any metered spend in mixed
+sessions, or falling back honestly to `plan` when pricing or quota data is
+unavailable). Session token totals sum granular buckets when
 present and fall back to a high-water `usage.totalTokens` watermark only when no
 granular buckets exist, `agy acp` records per-step usage on both tool-use and
 final turns, and server-learned ACP context windows persist in the shared probe
