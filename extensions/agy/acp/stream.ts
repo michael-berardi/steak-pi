@@ -5,6 +5,7 @@ import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessa
 import { AgyError, cleanAgyText } from "../errors.ts";
 import { agyBin } from "../process.ts";
 import { ASSUMED_CONTEXT_WINDOW } from "../models.ts";
+import { readCachedContextWindows, recordLearnedContextWindow, resolveAgyBinary } from "../probe-cache.ts";
 import { PROMPT_MAX_BYTES, tailBytes } from "../prompt.ts";
 import { streamAgy } from "../stream.ts";
 import { learnedContextWindows, learnedEfforts, thinkingLevelMapFromOptions } from "./options.ts";
@@ -162,11 +163,19 @@ export function streamAgyAcp(
         return;
       }
       session.toolLoop.setTools(tools);
-      const window = session.contextWindow ?? contextWindowForModel(model);
-      if (window && window > 0) {
-        learnedContextWindows.set(model.id, window);
-        if (!Object.isFrozen(model) && Object.isExtensible(model)) model.contextWindow = window;
-      }
+      const binaryKey = resolveAgyBinary(agyBin(env), env);
+      const syncContextWindow = (learned?: number) => {
+        const serverWindow = learned && learned > 0 ? learned : session.contextWindow;
+        const w = serverWindow && serverWindow > 0 ? serverWindow : contextWindowForModel(model, binaryKey, env);
+        if (w && w > 0) {
+          learnedContextWindows.set(model.id, w);
+          if (serverWindow && serverWindow > 0) {
+            recordLearnedContextWindow(binaryKey, model.id, serverWindow, env);
+          }
+          if (!Object.isFrozen(model) && Object.isExtensible(model)) model.contextWindow = w;
+        }
+      };
+      syncContextWindow();
       const thinkingMap = thinkingLevelMapFromOptions([...session.configOptions]);
       if (Object.values(thinkingMap).some(Boolean)) {
         learnedEfforts.set(model.id, thinkingMap);
@@ -197,6 +206,7 @@ export function streamAgyAcp(
         const content = update.content as { type?: string; text?: string } | undefined;
         if (update.sessionUpdate === "agent_message_chunk" && content?.type === "text") delta("text", content.text ?? "");
         else if (update.sessionUpdate === "agent_thought_chunk" && content?.type === "text") delta("thinking", content.text ?? "");
+        else if (update.sessionUpdate === "usage_update" && typeof update.size === "number" && update.size > 0) syncContextWindow(update.size);
         // tool_call updates are not Pi tool blocks: the bridge's parked MCP call is the authoritative request.
       };
       unsubscribe = turn.subscribe(handleUpdate, turn.consumed);
@@ -262,6 +272,9 @@ export function streamAgyAcp(
       }
       if (outcome.kind === "call") {
         if (!emitParkedCalls()) throw new Error("ACP tool call had no parked Pi tool call");
+        syncContextWindow();
+        const stepUsage = session.takeStepUsage();
+        if (stepUsage) output.usage = stepUsage;
         endBlocks();
         output.stopReason = "toolUse";
         output.rawStopReason = "tool_use";
@@ -273,6 +286,9 @@ export function streamAgyAcp(
       // agy finished before Pi ran a parked tool: still hand the tool to Pi so the transcript stays consistent.
       turn.failCalls(end.error ? "ACP turn failed" : "ACP turn ended before the tool result arrived");
       if (emitParkedCalls()) {
+        syncContextWindow();
+        const stepUsage = session.takeStepUsage();
+        if (stepUsage) output.usage = stepUsage;
         endBlocks();
         output.stopReason = "toolUse";
         stream.push({ type: "done", reason: "toolUse", message: output });
@@ -289,11 +305,9 @@ export function streamAgyAcp(
         return;
       }
       // ACP can announce the real window on first inference (usage_update), after the pre-prompt configuration.
-      if (session.contextWindow && session.contextWindow > 0) {
-        learnedContextWindows.set(model.id, session.contextWindow);
-        if (!Object.isFrozen(model) && Object.isExtensible(model)) model.contextWindow = session.contextWindow;
-      }
-      if (session.lastUsage) output.usage = session.lastUsage;
+      syncContextWindow();
+      const finalUsage = session.takeStepUsage(true);
+      if (finalUsage) output.usage = finalUsage;
       endBlocks();
       if (end.stopReason === "max_tokens" || end.stopReason === "max_output_tokens") { output.stopReason = "length"; output.rawStopReason = end.stopReason; }
       else if (end.stopReason === "refusal") throw new AgyError("failed", "agy refused this ACP turn");
@@ -319,8 +333,9 @@ export function streamAgyAcp(
   return stream;
 }
 
-function contextWindowForModel(model: Model<any>): number | undefined {
-  return learnedContextWindows.get(model.id) ?? (model.contextWindow && model.contextWindow !== ASSUMED_CONTEXT_WINDOW ? model.contextWindow : undefined);
+function contextWindowForModel(model: Model<any>, binaryKey?: string, env: Record<string, string | undefined> = process.env): number | undefined {
+  const cached = binaryKey ? readCachedContextWindows(binaryKey, env)[model.id] : undefined;
+  return learnedContextWindows.get(model.id) ?? cached ?? (model.contextWindow && model.contextWindow !== ASSUMED_CONTEXT_WINDOW ? model.contextWindow : undefined);
 }
 
 export { forwardHeadless };

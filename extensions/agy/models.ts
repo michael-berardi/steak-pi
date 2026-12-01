@@ -4,7 +4,7 @@ import type { Model } from "@earendil-works/pi-ai";
 import { learnedContextWindows, learnedEfforts } from "./acp/options.ts";
 import { AgyError, cleanAgyText, errorFromResult } from "./errors.ts";
 import { agyBin, runAgy } from "./process.ts";
-import { clearProbeCache, resolveAgyBinary, sharedModelsProbe, THROTTLE_FLOOR_MS, THROTTLED, type ProbeOutcome, type ProbeResult } from "./probe-cache.ts";
+import { clearProbeCache, readCachedContextWindows, resolveAgyBinary, sharedModelsProbe, THROTTLE_FLOOR_MS, THROTTLED, type ProbeOutcome, type ProbeResult } from "./probe-cache.ts";
 
 export const PROVIDER_ID = "agy";
 export const API_ID = "agy-stream-json";
@@ -60,6 +60,7 @@ export async function listAgyModels(env: Record<string, string | undefined> = pr
 }
 
 export function toPiModel(m: AgyModel): Model<typeof API_ID> {
+  const cachedWindow = readCachedContextWindows(resolveAgyBinary(agyBin(process.env), process.env), process.env)[m.id];
   return {
     id: m.id,
     name: m.name,
@@ -71,7 +72,7 @@ export function toPiModel(m: AgyModel): Model<typeof API_ID> {
     // Used through the signed-in account's plan, not billed per token by Steak Pi.
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     // Real values learned from the ACP server replace the pre-first-turn guess.
-    contextWindow: learnedContextWindows.get(m.id) ?? ASSUMED_CONTEXT_WINDOW,
+    contextWindow: learnedContextWindows.get(m.id) ?? cachedWindow ?? ASSUMED_CONTEXT_WINDOW,
     thinkingLevelMap: learnedEfforts.get(m.id),
     maxTokens: ASSUMED_MAX_OUTPUT,
   };

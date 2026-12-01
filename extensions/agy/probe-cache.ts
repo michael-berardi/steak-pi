@@ -42,6 +42,8 @@ export interface ProbeEntry {
   at: number;
   ok: boolean;
   models?: ProbeModel[];
+  /** Real context windows learned from ACP server updates, keyed by model id. */
+  contextWindows?: Record<string, number>;
   error?: { kind: AgyErrorKind; message: string };
   /** Consecutive failed probes; 0 after a success. */
   failures: number;
@@ -88,14 +90,15 @@ const backoffFor = (failures: number) => Math.min(FAILURE_BACKOFF_START_MS * 2 *
 
 /** The entry a finished probe leaves behind. */
 export function nextEntry(previous: ProbeEntry | undefined, outcome: ProbeOutcome, now: number): ProbeEntry {
+  const contextWindows = previous?.contextWindows;
   if (outcome.ok) {
     const models = outcome.models.slice(0, MAX_MODELS).map((m) => ({ id: m.id.slice(0, 128), name: cleanAgyText(m.name, 200) }));
-    return { at: now, ok: true, models, failures: 0, nextProbeAt: now + SUCCESS_TTL_MS };
+    return { at: now, ok: true, models, ...(contextWindows ? { contextWindows } : {}), failures: 0, nextProbeAt: now + SUCCESS_TTL_MS };
   }
   const failures = (previous && !previous.ok ? previous.failures : 0) + 1;
   const wait = outcome.throttled ? Math.max(backoffFor(failures), THROTTLE_FLOOR_MS) : backoffFor(failures);
   return {
-    at: now, ok: false, failures, throttled: outcome.throttled || undefined, nextProbeAt: now + wait,
+    at: now, ok: false, ...(contextWindows ? { contextWindows } : {}), failures, throttled: outcome.throttled || undefined, nextProbeAt: now + wait,
     error: { kind: outcome.error.kind, message: cleanAgyText(outcome.error.message, 600) },
   };
 }
@@ -138,10 +141,24 @@ function answer(entry: ProbeEntry, reason: Reason, now: number, warning?: string
 
 // ---- the shared file ----
 
-interface CacheFile { version: 1; entries: Record<string, ProbeEntry> }
+interface CacheFile { version: 1; entries: Record<string, ProbeEntry>; contextWindows?: Record<string, Record<string, number>> }
 
 const KINDS = new Set<AgyErrorKind>(["missing", "signed-out", "model-unavailable", "timeout", "cancelled", "interrupted", "failed", "protocol", "throttled"]);
 const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const MAX_CONTEXT_WINDOW = 100_000_000;
+
+function validContextWindows(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_MODELS) break;
+    if (!k || k.length > 128 || !num(v) || v <= 0 || v > MAX_CONTEXT_WINDOW) continue;
+    out[k] = Math.floor(v);
+    count++;
+  }
+  return count > 0 ? out : undefined;
+}
 
 /** A valid entry, clamped so a damaged file cannot block probing for longer than the backoff cap; otherwise undefined. */
 function validEntry(raw: unknown, now: number): ProbeEntry | undefined {
@@ -150,15 +167,16 @@ function validEntry(raw: unknown, now: number): ProbeEntry | undefined {
   if (!num(e.at) || !num(e.nextProbeAt) || typeof e.ok !== "boolean" || e.at > now + PROBE_FLOOR_MS) return undefined;
   const failures = num(e.failures) ? Math.max(0, Math.min(Math.floor(e.failures), 1000)) : 0;
   const nextProbeAt = Math.min(e.nextProbeAt, e.at + FAILURE_BACKOFF_CAP_MS);
+  const contextWindows = validContextWindows(e.contextWindows);
   if (e.ok) {
     if (!Array.isArray(e.models)) return undefined;
     const models = e.models.slice(0, MAX_MODELS).filter((m): m is ProbeModel => !!m && typeof m.id === "string" && typeof m.name === "string")
       .map((m) => ({ id: m.id.slice(0, 128), name: cleanAgyText(m.name, 200) }));
-    return models.length ? { at: e.at, ok: true, models, failures: 0, nextProbeAt } : undefined;
+    return models.length ? { at: e.at, ok: true, models, ...(contextWindows ? { contextWindows } : {}), failures: 0, nextProbeAt } : undefined;
   }
   const err = e.error as Record<string, unknown> | undefined;
   if (!err || typeof err.message !== "string" || !KINDS.has(err.kind as AgyErrorKind)) return undefined;
-  return { at: e.at, ok: false, failures, throttled: e.throttled === true || undefined, nextProbeAt, error: { kind: err.kind as AgyErrorKind, message: cleanAgyText(err.message, 600) } };
+  return { at: e.at, ok: false, ...(contextWindows ? { contextWindows } : {}), failures, throttled: e.throttled === true || undefined, nextProbeAt, error: { kind: err.kind as AgyErrorKind, message: cleanAgyText(err.message, 600) } };
 }
 
 /** The parsed file, or an empty one when it is missing, not ours, too big or corrupt. */
@@ -167,9 +185,23 @@ function readCacheFile(file: string): CacheFile {
     const stat = lstatSync(file);
     const uid = process.getuid?.();
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES || (uid !== undefined && stat.uid !== uid)) return { version: 1, entries: {} };
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { entries?: unknown };
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as { entries?: unknown; contextWindows?: unknown };
     const entries = parsed && typeof parsed.entries === "object" && parsed.entries && !Array.isArray(parsed.entries) ? parsed.entries as Record<string, unknown> : {};
-    return { version: 1, entries: entries as Record<string, ProbeEntry> };
+    const rawWindows = parsed && typeof parsed.contextWindows === "object" && parsed.contextWindows && !Array.isArray(parsed.contextWindows)
+      ? parsed.contextWindows as Record<string, unknown>
+      : undefined;
+    let contextWindows: Record<string, Record<string, number>> | undefined;
+    if (rawWindows) {
+      const cleaned: Record<string, Record<string, number>> = {};
+      let keyCount = 0;
+      for (const [k, v] of Object.entries(rawWindows)) {
+        if (keyCount >= MAX_ENTRIES) break;
+        const valid = validContextWindows(v);
+        if (valid) { cleaned[k] = valid; keyCount++; }
+      }
+      if (keyCount > 0) contextWindows = cleaned;
+    }
+    return { version: 1, entries: entries as Record<string, ProbeEntry>, ...(contextWindows ? { contextWindows } : {}) };
   } catch { return { version: 1, entries: {} }; }
 }
 
@@ -192,7 +224,7 @@ function sweepTemps(file: string, now: number): void {
   } catch { /* hygiene only */ }
 }
 
-const OPEN_NEW = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
+const openNewFlags = () => constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 
 /** Merge one entry into the file atomically (temp file at 0600, then rename). Throws the cause when it cannot. */
 function writeEntry(file: string, key: string, entry: ProbeEntry, now: number): void {
@@ -203,10 +235,14 @@ function writeEntry(file: string, key: string, entry: ProbeEntry, now: number): 
   for (const [k, v] of Object.entries(data.entries)) { const valid = validEntry(v, now); if (valid && k !== key) entries[k] = valid; }
   entries[key] = entry;
   const kept = Object.entries(entries).sort((a, b) => b[1].at - a[1].at).slice(0, MAX_ENTRIES);
-  const text = `${JSON.stringify({ version: 1, entries: Object.fromEntries(kept) })}\n`;
+  const mergedWindows = { ...(data.contextWindows ?? {}) };
+  if (entry.contextWindows) mergedWindows[key] = { ...(mergedWindows[key] ?? {}), ...entry.contextWindows };
+  const hasWindows = Object.keys(mergedWindows).length > 0;
+  const payload: CacheFile = { version: 1, entries: Object.fromEntries(kept), ...(hasWindows ? { contextWindows: mergedWindows } : {}) };
+  const text = `${JSON.stringify(payload)}\n`;
   const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    const fd = openSync(temp, OPEN_NEW, 0o600);
+    const fd = openSync(temp, openNewFlags(), 0o600);
     try { writeSync(fd, text); } finally { closeSync(fd); }
     renameSync(temp, file);
   } catch (error) {
@@ -250,7 +286,7 @@ function tryClaim(file: string, now: number): ClaimAttempt {
   for (let attempt = 0; attempt < 2; attempt++) {
     const token = randomBytes(8).toString("hex");
     try {
-      const fd = openSync(lock, OPEN_NEW, 0o600);
+      const fd = openSync(lock, openNewFlags(), 0o600);
       try { writeSync(fd, JSON.stringify({ pid: process.pid, at: now, token })); } finally { closeSync(fd); }
       return { token };
     } catch (error) {
@@ -276,10 +312,11 @@ function releaseClaim(file: string, token: string): void {
 // ---- the in-process layer ----
 
 const memory = new Map<string, ProbeEntry>();
+const memoryContextWindows = new Map<string, Record<string, number>>();
 const inflight = new Map<string, { force: boolean; promise: Promise<ProbeResult> }>();
 
 /** Forget this process's answers only (the shared file stays). Tests use it to stand in for a second Pi process. */
-export function forgetInProcessProbes(): void { memory.clear(); inflight.clear(); resolvedBins.clear(); }
+export function forgetInProcessProbes(): void { memory.clear(); memoryContextWindows.clear(); inflight.clear(); resolvedBins.clear(); }
 
 /** Forget everything: this process's answers, and the shared file and claim at the configured path. */
 export function clearProbeCache(env: Record<string, string | undefined> = process.env): void {
@@ -359,4 +396,65 @@ export function sharedModelsProbe(key: string, run: () => Promise<ProbeOutcome>,
     signal.addEventListener("abort", onAbort, { once: true });
     flight!.promise.then(resolvePromise, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
+}
+
+/** Context windows previously learned from ACP server updates for this binary (best-effort, no probe). */
+export function readCachedContextWindows(key: string, env: Record<string, string | undefined> = process.env): Record<string, number> {
+  const now = Date.now();
+  const file = modelsCachePath(env);
+  const data = readCacheFile(file);
+  const entry = newest(memory.get(key), validEntry(data.entries[key], now));
+  return {
+    ...(data.contextWindows?.[key] ?? {}),
+    ...(entry?.contextWindows ?? {}),
+    ...(memoryContextWindows.get(key) ?? {}),
+  };
+}
+
+/** Persist one server-learned context window in the shared probe cache so fresh panes start with the real window,
+ * even when no models-probe entry exists yet or the previous probe failed/throttled. */
+export function recordLearnedContextWindow(
+  key: string,
+  modelId: string,
+  window: number,
+  env: Record<string, string | undefined> = process.env,
+): void {
+  if (!modelId || modelId.length > 128 || !num(window) || window <= 0 || window > MAX_CONTEXT_WINDOW) return;
+  const normalized = Math.floor(window);
+  const now = Date.now();
+  const file = modelsCachePath(env);
+  const prevMem = memoryContextWindows.get(key);
+  const data = readCacheFile(file);
+  const existing = newest(memory.get(key), validEntry(data.entries[key], now));
+  const merged = { ...(data.contextWindows?.[key] ?? {}), ...(existing?.contextWindows ?? {}), ...(prevMem ?? {}) };
+  if (merged[modelId] === normalized && data.contextWindows?.[key]?.[modelId] === normalized) {
+    memoryContextWindows.set(key, merged);
+    return;
+  }
+  const nextWindows = { ...merged, [modelId]: normalized };
+  memoryContextWindows.set(key, nextWindows);
+  if (existing) {
+    const updated: ProbeEntry = { ...existing, contextWindows: nextWindows };
+    memory.set(key, updated);
+    try { writeEntry(file, key, updated, now); } catch { /* best-effort cache */ }
+    return;
+  }
+  try {
+    ensureDir(dirname(file));
+    sweepTemps(file, now);
+    const entries: Record<string, ProbeEntry> = {};
+    for (const [k, v] of Object.entries(data.entries)) { const valid = validEntry(v, now); if (valid) entries[k] = valid; }
+    const allWindows = { ...(data.contextWindows ?? {}), [key]: nextWindows };
+    const keptWindows = Object.fromEntries(Object.entries(allWindows).slice(-MAX_ENTRIES));
+    const text = `${JSON.stringify({ version: 1, entries, contextWindows: keptWindows })}\n`;
+    const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      const fd = openSync(temp, openNewFlags(), 0o600);
+      try { writeSync(fd, text); } finally { closeSync(fd); }
+      renameSync(temp, file);
+    } catch (error) {
+      try { unlinkSync(temp); } catch { /* never created */ }
+      throw error;
+    }
+  } catch { /* best-effort cache */ }
 }

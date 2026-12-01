@@ -34,7 +34,9 @@ import {
   type SemanticPalette,
 } from "../src/tui/render.ts";
 import { contextPressure } from "../src/tui/context-pressure.ts";
+import { ensureThinkingCollapseInstalled, registerActiveTui } from "../src/tui/thinking-collapse.ts";
 import { isFlatPlanRoute } from "../src/subscription-first-routing.ts";
+import { effectiveAgyContextWindow } from "./agy/acp/options.ts";
 
 /**
  * Steak Pi companion UI.
@@ -69,11 +71,22 @@ function sessionHint(reason: string, hasConversation: boolean, sessionFile?: str
 function contextSnapshot(ctx: ExtensionContext, pi: ExtensionAPI): ContextSnapshot | undefined {
   const usage = ctx.getContextUsage();
   if (!usage) return undefined;
+  let contextWindow = usage.contextWindow;
+  let percent = usage.percent ?? null;
+  let effectiveModel = ctx.model;
+  if (ctx.model?.provider === "agy" && typeof ctx.model.id === "string") {
+    const learned = effectiveAgyContextWindow(ctx.model.id);
+    if (learned && learned > 0 && learned !== contextWindow) {
+      contextWindow = learned;
+      percent = usage.tokens !== null ? (usage.tokens / learned) * 100 : null;
+      effectiveModel = { ...ctx.model, contextWindow: learned };
+    }
+  }
   return {
-    percent: usage.percent ?? null,
-    contextWindow: usage.contextWindow,
+    percent,
+    contextWindow,
     tokens: usage.tokens,
-    pressure: contextPressure(usage.tokens, usage.contextWindow, ctx.model, pi.getSettings()),
+    pressure: contextPressure(usage.tokens, contextWindow, effectiveModel, pi.getSettings()),
   };
 }
 
@@ -147,12 +160,16 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
     emitActivity(ctx, true);
     usageDirty = true;
 
-    ctx.ui.setHeader((_tui, theme) => ({
-      invalidate() {},
-      render(width: number) {
-        return renderCompanionHeader(width, paletteFor(theme));
-      },
-    }));
+    ctx.ui.setHeader((tui, theme) => {
+      registerActiveTui(tui);
+      return {
+        invalidate() {},
+        render(width: number) {
+          ensureThinkingCollapseInstalled();
+          return renderCompanionHeader(width, paletteFor(theme));
+        },
+      };
+    });
 
     let footerData: ReadonlyFooterDataProvider | undefined;
     const snapshot = () => {
@@ -166,6 +183,22 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         }
         return cachedUsage;
       })();
+      const routed = model?.api === "pi-virtual" ? cachedRouted : undefined;
+      const planRoute = (() => {
+        if (!ctx.model) return false;
+        if (model?.api === "pi-virtual" && routed) {
+          const slash = routed.indexOf("/");
+          if (slash > 0) {
+            const routedProvider = routed.slice(0, slash);
+            const routedId = routed.slice(slash + 1);
+            const physical = ctx.modelRegistry?.find?.(routedProvider, routedId);
+            if (physical) return isFlatPlanRoute(physical);
+            if (routedProvider === "agy") return isFlatPlanRoute({ provider: "agy", baseUrl: "process://agy" });
+            if (routedProvider === "claude-code") return isFlatPlanRoute({ provider: "claude-code", baseUrl: "process://claude-code" });
+          }
+        }
+        return isFlatPlanRoute(ctx.model);
+      })();
       return {
         state,
         cwd: ctx.cwd,
@@ -175,11 +208,11 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         provider: model?.provider,
         // Under a virtual selection the band shows the virtual name plus the physical
         // route that answered the latest assistant message; cost stays per-message.
-        routed: model?.api === "pi-virtual" ? cachedRouted : undefined,
+        routed,
         thinking: ctx.thinkingLevel,
         usage,
         context: contextSnapshot(ctx, pi),
-        planRoute: ctx.model ? isFlatPlanRoute(ctx.model) : false,
+        planRoute,
       };
     };
 

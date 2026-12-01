@@ -98,6 +98,10 @@ export function isSubscriptionOrLocalRoute(model: Pick<Model, "provider" | "base
  * which auth the session uses; an unproven route keeps the metered `$` label. Local endpoints
  * are free but are not plan quota, so they are excluded. */
 export function isFlatPlanRoute(model: Pick<Model, "provider" | "baseUrl">): boolean {
+  // Built-in CLI adapters spend the operator's own subscription plan by construction
+  // (never per-token API keys), matching isSubscriptionOrLocalRoute above.
+  if (model.provider === "claude-code" && model.baseUrl === "process://claude-code") return true;
+  if (model.provider === "agy" && model.baseUrl === "process://agy") return true;
   return subscriptionRouteChecks().some((check) => !check.oauth && matchesSubscriptionCheck(check, model));
 }
 

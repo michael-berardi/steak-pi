@@ -1,11 +1,13 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearModelCache } from "../../extensions/agy/models.ts";
 import { AcpSession, resetAcpSessions, setAcpPermissionHandler } from "../../extensions/agy/acp/session.ts";
 import { constantTimeEqual, startMcpBridge } from "../../extensions/agy/acp/mcp-bridge.ts";
-import { effortForAcp, normalizeAcpUsage } from "../../extensions/agy/acp/options.ts";
+import { effortForAcp, learnedContextWindows, normalizeAcpUsage, readAgyTranscriptUsageDelta } from "../../extensions/agy/acp/options.ts";
+import { forgetInProcessProbes, MODELS_CACHE_ENV, readCachedContextWindows, recordLearnedContextWindow, resolveAgyBinary } from "../../extensions/agy/probe-cache.ts";
+import { toPiModel } from "../../extensions/agy/models.ts";
 import { acpLogs, clearAcpLog, probeAcpSupport, resolveTransport, setAcpLog } from "../../extensions/agy/acp/transport.ts";
 import { streamAgyAcp } from "../../extensions/agy/acp/stream.ts";
 import { normalizeContext } from "@earendil-works/pi-ai";
@@ -221,5 +223,60 @@ describe("session lifecycle", () => {
     expect(resumed.message.stopReason).toBe("stop");
     expect(entries().filter((e) => e.event === "session/new").length).toBeGreaterThan(sessionsBefore);
     await resetAcpSessions();
+  });
+
+  it("reads incremental per-step usage from agy's local brain transcript without double-counting", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "agy-transcript-usage-"));
+    const sessionId = "12345678-1234-4abc-8def-1234567890ab";
+    const logsDir = join(fakeHome, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
+    writeFileSync(join(fakeHome, ".keep"), "");
+    // Create transcript dir and write step 1
+    mkdirSync(logsDir, { recursive: true });
+    const transcript = join(logsDir, "transcript.jsonl");
+    writeFileSync(transcript, [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT" }),
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", input_tokens: 41647, cache_read_tokens: 0, output_tokens: 1569 }),
+    ].join("\n") + "\n");
+    const cursor = { offset: 0, seenSteps: new Set<number>() };
+    const first = readAgyTranscriptUsageDelta(sessionId, cursor, { HOME: fakeHome });
+    expect(first).toMatchObject({ input: 41647, cacheRead: 0, output: 1569, totalTokens: 43216 });
+    // Re-reading with no new lines returns undefined (no double counting).
+    expect(readAgyTranscriptUsageDelta(sessionId, cursor, { HOME: fakeHome })).toBeUndefined();
+    // Append step 3 and verify only the delta is returned.
+    appendFileSync(transcript, JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", input_tokens: 5600, cache_read_tokens: 41648, output_tokens: 299 }) + "\n");
+    const second = readAgyTranscriptUsageDelta(sessionId, cursor, { HOME: fakeHome });
+    expect(second).toMatchObject({ input: 5600, cacheRead: 41648, output: 299, totalTokens: 47547 });
+    // Non-UUID session ids are safely ignored.
+    expect(readAgyTranscriptUsageDelta("../../../etc/passwd", { offset: 0, seenSteps: new Set() }, { HOME: fakeHome })).toBeUndefined();
+  });
+
+  it("persists learned ACP context windows in the shared probe cache for fresh processes", () => {
+    const cacheFile = join(mkdtempSync(join(tmpdir(), "agy-ctx-cache-")), "models-cache.json");
+    const env = { ...process.env, STEAK_PI_AGY_BIN: FAKE, [MODELS_CACHE_ENV]: cacheFile };
+    const key = resolveAgyBinary(FAKE, env);
+    const now = Date.now();
+    writeFileSync(cacheFile, JSON.stringify({
+      version: 1,
+      entries: {
+        [key]: { at: now, ok: true, models: [{ id: "synthetic-model", name: "Synthetic" }], failures: 0, nextProbeAt: now + 60_000 },
+      },
+    }) + "\n");
+    recordLearnedContextWindow(key, "synthetic-model", 1_048_576, env);
+    // Simulate a brand-new process with empty in-memory maps.
+    learnedContextWindows.delete("synthetic-model");
+    forgetInProcessProbes();
+    expect(readCachedContextWindows(key, env)["synthetic-model"]).toBe(1_048_576);
+    process.env[MODELS_CACHE_ENV] = cacheFile;
+    expect(toPiModel({ id: "synthetic-model", name: "Synthetic" }).contextWindow).toBe(1_048_576);
+  });
+
+  it("persists learned ACP context windows even before any models probe has succeeded", () => {
+    const cacheFile = join(mkdtempSync(join(tmpdir(), "agy-ctx-no-probe-")), "models-cache.json");
+    const env = { ...process.env, STEAK_PI_AGY_BIN: FAKE, [MODELS_CACHE_ENV]: cacheFile };
+    const key = resolveAgyBinary(FAKE, env);
+    recordLearnedContextWindow(key, "cold-start-model", 1_048_576, env);
+    learnedContextWindows.delete("cold-start-model");
+    forgetInProcessProbes();
+    expect(readCachedContextWindows(key, env)["cold-start-model"]).toBe(1_048_576);
   });
 });

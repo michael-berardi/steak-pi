@@ -12,8 +12,10 @@ owns three bounded surfaces exposed by Pi's extension API:
 
 The composer extends Pi's `CustomEditor`; Pi still owns text editing, IME,
 autocomplete, history, mouse positioning, paste handling, submission, and all
-application keybindings. Pi also continues to own the transcript, Markdown,
-tool cards, selectors, scrolling, compaction notices, and session restore. This
+application keybindings. Pi continues to own the transcript, Markdown, selectors, scrolling, compaction
+notices, and session restore, while Steak Pi registers a compact contextual
+tool-call renderer (`extensions/compact-tools.ts`) through Pi's native
+`registerToolRenderer` API. This
 preserves upstream behavior while giving Steak Pi a purpose-built entry surface.
 
 Long pastes remain collapsed visually, but editor snapshots expose their full
@@ -101,6 +103,44 @@ The bundled `ultraterm-ui` bridge exposes the current Pi model scope and saved-s
 In UltraTerm UI Mode, `/session` opens the saved-session picker, as does `/resume`. Native Pi's `/session` command still shows session statistics. The picker supports filtering and preview; its search input has no focus ring or glow.
 
 Selecting a model does not authorize paid inference. A metered route is admitted only when the operator's `~/.pi/agent/paid-routes.json` allowlist carries that exact provider, model and endpoint; an explicit paid selection also accepts the approved launch flag. Default workers follow the operator's configured `textWorkerChain`; a metered tier launches only while its exact route is reviewed and allowed in paid-routes.json.
+
+## Compact stacked tool calls
+
+Consecutive tool calls between user messages, assistant prose, or subagent cards
+collapse into one outcome-focused block (1–3 lines) using Pi's native
+`registerToolRenderer` + `renderShell: "self"` API:
+
+```text
+ ✓ 7 steps · 3 files · committed a7c3e91 · 1 recovered · 3 commands         ctrl+o
+   ├ src/ip-guard.ts 142 lines · src/web-fetch.ts +5 -2 · src/config.ts +1 -1
+   └ ✓ npx vitest run test/web-fetch.test.ts · 48 passed
+```
+
+- **Outcome-first hierarchy:** modified files (deduplicated with net `+/-` diff
+  stats or written line counts), git commits/pushes, unresolved failures (with
+  recovered retries dimmed), and test/command summaries take priority over raw
+  command dumps or 600-line `write` previews.
+- **Zero scrollback churn:** only the last call in an open burst renders; earlier
+  members return `[]` and never mutate again once superseded.
+- **Repeated `Thinking...` suppression:** `ctrl+t` reveals thinking; per-block
+  placeholders on tool-only turns inside bursts are hidden.
+- **Inspection on demand:** click a collapsed burst for a 1-line-per-step tree,
+  or press `ctrl+o` for full native tool output and syntax-highlighted diffs.
+- **Toggle / opt-out:** run `/tools verbose` or `/tools compact` in-session, or
+  launch with `STEAK_PI_COMPACT_TOOLS=0` to keep stock Pi tool boxes.
+
+## Flat-plan and ACP usage normalization
+
+Built-in subscription CLI adapters (`claude-code` on `process://claude-code` and
+`agy` on `process://agy`) — including virtual models routed to them — are
+classified as flat-plan routes alongside configured non-OAuth
+`subscriptionRouteChecks`, so the composer band displays `plan N req` instead
+of `$0.000` (while still showing metered dollar spend if earlier turns in the
+same session spent dollars). Session token totals sum granular buckets when
+present and fall back to a high-water `usage.totalTokens` watermark only when no
+granular buckets exist, `agy acp` records per-step usage on both tool-use and
+final turns, and server-learned ACP context windows persist in the shared probe
+cache across new panes (and apply in the footer even on frozen model objects).
 
 ## Theme neutrality
 

@@ -1,6 +1,6 @@
 {
   "name": "steak-pi",
-  "version": "0.48.5",
+  "version": "0.49.0",
   "bin": {
     "steak-pi": "bin/steak-pi"
   },
@@ -64,7 +64,7 @@
   "scripts": {
     "test": "vitest run",
     "usap:claude-api": "node scripts/usap-claude-api.ts",
-    "test:tui": "./scripts/test-pi-tui-smoke.sh && ./scripts/test-pi-startup-paste.sh",
+    "test:tui": "./scripts/test-pi-tui-smoke.sh && ./scripts/test-pi-startup-paste.sh && ./scripts/test-pi-compact-tools-smoke.sh",
     "typecheck": "tsc --noEmit",
     "check:identity": "node scripts/check-commit-identity.mjs",
     "ui:simulate": "node --experimental-strip-types src/tui/simulator.ts",

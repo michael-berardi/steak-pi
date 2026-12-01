@@ -1,5 +1,10 @@
 // Values learned from the ACP server instead of guessed by Steak Pi: context size, model ids and effort levels.
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { AssistantMessage, ModelThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
+import { agyBin } from "../process.ts";
+import { readCachedContextWindows, resolveAgyBinary } from "../probe-cache.ts";
 
 /** Windows and effort levels learned from the server, reused for model listing before the next ACP session exists. */
 export const learnedContextWindows = new Map<string, number>();
@@ -94,4 +99,120 @@ export function contextWindowFromOptions(options: AcpConfigOption[]): number | u
   if (!match) return undefined;
   const tokens = Number(match[1]) * (match[2] === "k" ? 1_000 : match[2] === "m" ? 1_000_000 : 1);
   return Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : undefined;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TRANSCRIPT_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_SCAN_BYTES = 64 * 1024 * 1024;
+
+/** Server-learned or cached context window for an agy model (works even when the Model object is frozen). */
+export function effectiveAgyContextWindow(
+  modelId: string,
+  env: Record<string, string | undefined> = process.env,
+): number | undefined {
+  if (!modelId) return undefined;
+  const inMemory = learnedContextWindows.get(modelId);
+  if (inMemory && inMemory > 0) return inMemory;
+  const key = resolveAgyBinary(agyBin(env), env);
+  const cached = readCachedContextWindows(key, env)[modelId];
+  return cached && cached > 0 ? cached : undefined;
+}
+
+export interface TranscriptUsageCursor {
+  offset: number;
+  seenSteps: Set<number>;
+}
+
+/**
+ * Incrementally read per-step token counts (`input_tokens`, `cache_read_tokens`, `output_tokens`)
+ * from agy's local session transcript for `sessionId`.
+ *
+ * ACP's `usage_update` only carries aggregate occupancy (`used`/`size`) and typically arrives at
+ * turn end rather than on every tool-use step. When agy writes its standard local transcript under
+ * `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl`, reading newly
+ * appended `PLANNER_RESPONSE` lines gives exact per-step input, cache-read, and output totals.
+ * Returns undefined when unavailable so callers fall back cleanly to ACP `usage_update`.
+ */
+export function readAgyTranscriptUsageDelta(
+  sessionId: string,
+  cursor: TranscriptUsageCursor,
+  env: Record<string, string | undefined> = process.env,
+): AssistantMessage["usage"] | undefined {
+  if (!UUID_RE.test(sessionId)) return undefined;
+  const home = env.HOME?.trim() || homedir();
+  if (!home) return undefined;
+  const transcriptPath = join(home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+  let fd: number | undefined;
+  try {
+    fd = openSync(transcriptPath, "r");
+    const size = fstatSync(fd).size;
+    if (size < cursor.offset) {
+      cursor.offset = 0;
+      cursor.seenSteps.clear();
+    }
+    if (size - cursor.offset <= 0) return undefined;
+    let input = 0;
+    let cacheRead = 0;
+    let output = 0;
+    let lastOccupancy = 0;
+    let matched = 0;
+    let scanned = 0;
+    while (cursor.offset < size && scanned < MAX_TRANSCRIPT_SCAN_BYTES) {
+      const remaining = size - cursor.offset;
+      const toRead = Math.min(remaining, TRANSCRIPT_CHUNK_BYTES, MAX_TRANSCRIPT_SCAN_BYTES - scanned);
+      if (toRead <= 0) break;
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, cursor.offset);
+      if (bytesRead <= 0) break;
+      const slice = buf.subarray(0, bytesRead);
+      const lastNewline = slice.lastIndexOf(0x0a);
+      if (lastNewline < 0) {
+        // Single line exceeds chunk size: skip past it if EOF was not reached, else wait for writer to finish the line.
+        if (bytesRead < TRANSCRIPT_CHUNK_BYTES) break;
+        cursor.offset += bytesRead;
+        scanned += bytesRead;
+        continue;
+      }
+      const advance = lastNewline + 1;
+      const chunk = slice.subarray(0, advance).toString("utf8");
+      cursor.offset += advance;
+      scanned += advance;
+      for (const line of chunk.split("\n")) {
+        if (!line || !line.includes("PLANNER_RESPONSE")) continue;
+        let parsed: Record<string, unknown>;
+        try { parsed = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+        if (parsed.type !== "PLANNER_RESPONSE") continue;
+        if (typeof parsed.step_index === "number" && Number.isFinite(parsed.step_index)) {
+          if (cursor.seenSteps.has(parsed.step_index)) continue;
+          cursor.seenSteps.add(parsed.step_index);
+        }
+        const stepIn = num(parsed.input_tokens);
+        const stepCacheRead = num(parsed.cache_read_tokens);
+        const stepOut = num(parsed.output_tokens);
+        if (stepIn === 0 && stepCacheRead === 0 && stepOut === 0) continue;
+        input += stepIn;
+        cacheRead += stepCacheRead;
+        output += stepOut;
+        lastOccupancy = stepIn + stepCacheRead + stepOut;
+        matched++;
+      }
+    }
+    if (matched === 0) return undefined;
+    return {
+      input,
+      output,
+      cacheRead,
+      cacheWrite: 0,
+      reasoning: 0,
+      // Single-call occupancy for context-window tracking; equals input+cacheRead+output on 1:1 steps.
+      totalTokens: lastOccupancy,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
 }

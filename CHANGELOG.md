@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.49.0 (2026-12-01)
+
+### Added
+- **Compact contextual tool-call collapsing (`extensions/compact-tools.ts`, `src/tui/tool-collapse.ts`, `src/tui/tool-summary.ts`):** Consecutive tool calls stack and collapse into a concise 1–3 line outcome-focused summary via Pi's native `registerToolRenderer` (`renderShell: "self"`), keeping prompts and assistant prose on screen instead of flooding the terminal with giant tool boxes.
+- **Outcome-focused summaries:** Deduplicates edited/written files with accumulated `+/-` diff stats, surfaces git commits/pushes and test pass counts, shortens multi-line shell commands/heredocs, classifies read-only shell checks and `grep`/`rg` exit-1 no-matches cleanly, surfaces unresolved failures while marking later-passing retries as recovered, coalesces consecutive `ultraterm_hub` polls for the same run, keeps `ultraterm_subagents` cards and inline images intact, and adapts cleanly down to narrow split panes (20–64 columns).
+- **Repeated `Thinking...` suppression (`src/tui/thinking-collapse.ts`):** Suppresses repeated hidden-thinking placeholders on tool-only turns inside bursts while `ctrl+t` reveals thinking and visible assistant prose stays intact (per-block placeholders inside bursts are hidden).
+- **Click vs `ctrl+o` expansion and `/tools` toggle:** Clicking a collapsed burst opens a 1-line-per-step tree; pressing `ctrl+o` expands full native tool output and diffs; `/tools [compact|verbose|status]` toggles live in-session, and `STEAK_PI_COMPACT_TOOLS=0` opts out at launch.
+
+### Fixed
+- **Normalized `agy` / flat-plan token counts, context window, and plan footer readout:**
+  - Built-in flat-plan CLI adapters (`process://agy` and `process://claude-code`) and virtual selections routed to them now classify as flat-plan routes in `isFlatPlanRoute`, rendering `plan N req` instead of `$0.000` while preserving real metered dollar spend in mixed sessions.
+  - `collectUsage`, the composer band, and `usageSummary` use granular token buckets when present and fall back to a high-water `usage.totalTokens` occupancy watermark only when no granular buckets exist (fixing `0 tok` without ever summing occupancy across steps or double-counting on flush races).
+  - `agy acp` now records per-step usage on every `toolUse` and `stop` turn (reading exact incremental `input_tokens`/`cache_read_tokens`/`output_tokens` across multi-chunk local transcripts when present and clamping whole-turn `session/prompt` fallback `totalTokens` to single-call occupancy) and persists server-learned context windows in the shared probe cache even before a models probe succeeds, honoring learned windows in the footer even for frozen `Model` objects.
+
 ## 0.48.5 (2026-12-01)
 
 ### Fixed

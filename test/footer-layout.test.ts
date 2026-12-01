@@ -115,4 +115,49 @@ describe("plan classification reuses subscriptionRouteChecks", () => {
     setRoutingConfigOverride({});
     expect(isFlatPlanRoute({ provider: "provider-a", baseUrl: "https://plan.example.test/v1" })).toBe(false);
   });
+
+  it("marks built-in flat-plan CLI adapters (claude-code and agy) as plan routes without config", () => {
+    setRoutingConfigOverride({});
+    expect(isFlatPlanRoute({ provider: "claude-code", baseUrl: "process://claude-code" })).toBe(true);
+    expect(isFlatPlanRoute({ provider: "agy", baseUrl: "process://agy" })).toBe(true);
+    expect(isFlatPlanRoute({ provider: "agy", baseUrl: "https://api.example.test/v1" })).toBe(false);
+  });
+
+  it("uses occupancyFallback only when granular buckets are all zero (never double-counts across steps)", () => {
+    // Pure occupancy-only messages (e.g. transcript unavailable): take high-water mark, never sum occupancy across turns.
+    const occupancyOnly = collectUsage([
+      { type: "message", message: { role: "assistant", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 120_000, cost: { total: 0 } } } },
+      { type: "message", message: { role: "assistant", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 190_000, cost: { total: 0 } } } },
+    ]);
+    expect(occupancyOnly.occupancyFallback).toBe(190_000);
+    expect(occupancyOnly.requests).toBe(2);
+    expect(occupancyOnly.planRequests).toBe(2);
+    const occOut = rowsAt(120, snapshot({ planRoute: true, usage: occupancyOnly })).join("\n");
+    expect(occOut).toContain("190k tok");
+    expect(occOut).toContain("plan 2 req");
+    expect(occOut).not.toContain("$0.000");
+
+    // Once granular buckets arrive (e.g. after a transcript flush race), granular buckets alone drive tok (zero double-counting).
+    const flushed = collectUsage([
+      { type: "message", message: { role: "assistant", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 42_000, cost: { total: 0 } } } },
+      { type: "message", message: { role: "assistant", usage: { input: 10_000, output: 500, cacheRead: 35_000, cacheWrite: 0, totalTokens: 45_500, cost: { total: 0 } } } },
+    ]);
+    const flushedOut = rowsAt(120, snapshot({ planRoute: true, usage: flushed })).join("\n");
+    expect(flushedOut).toContain("45.5k tok");
+    expect(flushedOut).not.toContain("87.5k");
+  });
+
+  it("preserves metered dollar spend and separates planRequests in mixed sessions", () => {
+    const mixed = collectUsage([
+      { type: "message", message: { role: "assistant", usage: { input: 5000, output: 500, cacheRead: 0, cacheWrite: 0, cost: { total: 0.42 } } } },
+      { type: "message", message: { role: "assistant", usage: { input: 3000, output: 300, cacheRead: 2000, cacheWrite: 0, cost: { total: 0 } } } },
+      { type: "message", message: { role: "assistant", usage: { input: 1000, output: 200, cacheRead: 4000, cacheWrite: 0, cost: { total: 0 } } } },
+    ]);
+    expect(mixed.requests).toBe(3);
+    expect(mixed.planRequests).toBe(2);
+    expect(mixed.cost).toBeCloseTo(0.42, 6);
+    const out = rowsAt(140, snapshot({ planRoute: true, usage: mixed })).join("\n");
+    expect(out).toContain("plan 2 req");
+    expect(out).toContain("$0.420");
+  });
 });

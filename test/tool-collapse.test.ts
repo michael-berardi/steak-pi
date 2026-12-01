@@ -1,0 +1,514 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { createEditToolDefinition, initTheme, type Theme } from "@earendil-works/pi-coding-agent";
+import { Text, visibleWidth } from "@earendil-works/pi-tui";
+import { stripAnsi } from "../src/tui/format.ts";
+import { ToolBurstStore } from "../src/tui/tool-collapse.ts";
+
+const VALID_TOKENS = new Set([
+  "accent",
+  "text",
+  "muted",
+  "dim",
+  "success",
+  "warning",
+  "error",
+  "toolDiffAdded",
+  "toolDiffRemoved",
+]);
+
+function makeSpyTheme() {
+  const seenTokens = new Set<string>();
+  const theme = {
+    fg(token: string, text: string) {
+      seenTokens.add(token);
+      return `\x1b[38;5;7m${text}\x1b[0m`;
+    },
+    bold(text: string) {
+      return `\x1b[1m${text}\x1b[0m`;
+    },
+  } as unknown as Theme;
+  return { theme, seenTokens };
+}
+
+describe("tool-collapse", () => {
+  it("keeps earlier members completely stable (0 lines, never invalidated) across a 60-tool burst", () => {
+    const store = new ToolBurstStore(true);
+    const invalidations = new Map<string, number>();
+
+    for (let i = 1; i <= 60; i += 1) {
+      const id = `call-${i}`;
+      invalidations.set(id, 0);
+      store.registerCall(id, i % 5 === 0 ? "edit" : "bash", i % 5 === 0
+        ? { path: `/repo/src/file-${i % 3}.ts`, oldText: "a", newText: "b" }
+        : { command: `echo step ${i}\nline 2\nline 3` }, "/repo", {
+        argsComplete: true,
+        executionStarted: true,
+        invalidate: () => invalidations.set(id, (invalidations.get(id) ?? 0) + 1),
+      });
+      store.applyResult(id, i % 5 === 0
+        ? { content: [{ type: "text", text: "edited" }], details: { diff: "+10 new\n-2 old" } }
+        : { content: [{ type: "text", text: `step ${i}` }] }, {
+        isError: false,
+        isPartial: false,
+      });
+
+      // Every call before the previous anchor must remain untouched once it became non-anchor.
+      if (i >= 3) {
+        const earlierId = `call-${i - 2}`;
+        expect(store.renderForToolCall(earlierId, 100)).toEqual([]);
+      }
+    }
+
+    // Each non-anchor was invalidated AT MOST once (when its immediate successor took over as anchor).
+    for (let i = 1; i <= 59; i += 1) {
+      expect(invalidations.get(`call-${i}`)).toBe(1);
+      expect(store.renderForToolCall(`call-${i}`, 100)).toEqual([]);
+    }
+
+    // Anchor renders the entire 60-tool burst in <= 3 concise lines!
+    const anchorLines = store.renderForToolCall("call-60", 100);
+    expect(anchorLines.length).toBeGreaterThanOrEqual(1);
+    expect(anchorLines.length).toBeLessThanOrEqual(3);
+    const joined = anchorLines.map(stripAnsi).join("\n");
+    expect(joined).toContain("60 steps");
+    expect(joined).toContain("3 files");
+    expect(joined).toContain("+4");
+    expect(joined).toContain("-4");
+  });
+
+  it("collapses a pure exploration burst to one crisp line", () => {
+    const store = new ToolBurstStore(true);
+    const calls = [
+      { id: "r1", name: "read", args: { path: "/repo/src/model.ts" } },
+      { id: "r2", name: "read", args: { path: "/repo/src/render.ts" } },
+      { id: "g1", name: "grep", args: { pattern: "ToolBurst", path: "/repo/src" } },
+      { id: "b1", name: "bash", args: { command: "git status -sb" } },
+    ];
+    for (const c of calls) {
+      store.registerCall(c.id, c.name, c.args, "/repo", { argsComplete: true, executionStarted: true });
+      store.applyResult(c.id, { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    }
+    const lines = store.renderForToolCall("b1", 100);
+    expect(lines).toHaveLength(1);
+    const plain = stripAnsi(lines[0]);
+    expect(plain).toContain("Explored");
+    expect(plain).toContain("2 files");
+    expect(plain).toContain("1 search");
+    expect(plain).toContain("ctrl+o");
+  });
+
+  it("surfaces unresolved failures and marks later-passing retries as recovered", () => {
+    const store = new ToolBurstStore(true);
+    store.registerCall("t1", "bash", { command: "npm test" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("t1", { content: [{ type: "text", text: "FAIL test/a.test.ts: boom" }] }, { isError: true, isPartial: false });
+    store.registerCall("t2", "edit", { path: "/repo/src/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("t2", { content: [{ type: "text", text: "ok" }], details: { diff: "+2 fix\n-1 bug" } }, { isError: false, isPartial: false });
+
+    // Before recovery: unresolved failure is surfaced loudly.
+    const failing = store.renderForToolCall("t2", 100).map(stripAnsi).join("\n");
+    expect(failing).toContain("1 failed");
+    expect(failing).toContain("FAIL test/a.test.ts: boom");
+
+    // After running the same command and passing: failure is recovered!
+    store.registerCall("t3", "bash", { command: "npm test" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("t3", { content: [{ type: "text", text: "Tests 42 passed" }] }, { isError: false, isPartial: false });
+
+    const recovered = store.renderForToolCall("t3", 100).map(stripAnsi).join("\n");
+    expect(recovered).not.toContain("1 failed");
+    expect(recovered).toContain("1 recovered");
+    expect(recovered).toContain("42 passed");
+  });
+
+  it("keeps anchor on the last parallel tool call in assistant message order", () => {
+    const store = new ToolBurstStore(true);
+    const inv2 = vi.fn();
+    store.registerCall("p1", "bash", { command: "npm run lint" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.registerCall("p2", "bash", { command: "npm run typecheck" }, "/repo", {
+      argsComplete: true,
+      executionStarted: true,
+      invalidate: inv2,
+    });
+
+    // p2 finishes first, p1 is still running: p2 remains anchor and shows p1 still running!
+    store.applyResult("p2", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    expect(store.renderForToolCall("p1", 100)).toEqual([]);
+    const whileP1Runs = store.renderForToolCall("p2", 100).map(stripAnsi).join("\n");
+    expect(whileP1Runs).toContain("Working");
+    expect(whileP1Runs).toContain("npm run lint");
+
+    // Now p1 finishes: p2 (anchor) is invalidated and transitions to settled!
+    store.applyResult("p1", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    expect(inv2).toHaveBeenCalled();
+    const settled = store.renderForToolCall("p2", 100).map(stripAnsi).join("\n");
+    expect(settled).toContain("✓ 2 steps");
+  });
+
+  it("distinguishes single-group click expand from ctrl+o global expand and seals open bursts", () => {
+    const store = new ToolBurstStore(true);
+    const { theme } = makeSpyTheme();
+    const nativeFallback = {
+      renderCall: () => new Text("NATIVE CALL DETAIL", 0, 0),
+      renderResult: () => new Text("NATIVE RESULT DETAIL", 0, 0),
+    };
+
+    store.registerCall("c1", "read", { path: "/repo/a.ts" }, "/repo", {
+      argsComplete: true,
+      executionStarted: true,
+      fallbackRenderers: nativeFallback,
+    });
+    store.applyResult("c1", { content: [{ type: "text", text: "const a = 1;" }] }, { isError: false, isPartial: false });
+
+    store.registerCall("c2", "edit", { path: "/repo/a.ts" }, "/repo", {
+      argsComplete: true,
+      executionStarted: true,
+      fallbackRenderers: nativeFallback,
+    });
+    store.applyResult("c2", { content: [{ type: "text", text: "ok" }], details: { diff: "+1 x\n-1 y" } }, { isError: false, isPartial: false });
+
+    // Click on anchor only (c1.expanded stays false, c2.expanded becomes true): 1-line-per-step breakdown!
+    store.registerCall("c2", "edit", { path: "/repo/a.ts" }, "/repo", { expanded: true });
+    expect(store.renderForToolCall("c1", 100, theme)).toEqual([]);
+    const clickView = store.renderForToolCall("c2", 100, theme).map(stripAnsi).join("\n");
+    expect(clickView).toContain("click to collapse");
+    expect(clickView).toContain("Read a.ts");
+    expect(clickView).toContain("Edited a.ts");
+    expect(clickView).not.toContain("NATIVE CALL DETAIL");
+
+    // Because expanding sealed the open burst, a new call starts a fresh burst below!
+    store.registerCall("c3", "bash", { command: "npm test" }, "/repo", { argsComplete: true, executionStarted: true });
+    expect(store.getBursts()).toHaveLength(2);
+
+    // Global ctrl+o: anchor delegates to native detail renderers; new calls do not group!
+    store.setGlobalExpanded(true);
+    store.registerCall("c1", "read", { path: "/repo/a.ts" }, "/repo", { expanded: true });
+    store.registerCall("c2", "edit", { path: "/repo/a.ts" }, "/repo", { expanded: true });
+    expect(store.renderForToolCall("c1", 100, theme)).toEqual([]);
+    const globalView = store.renderForToolCall("c2", 100, theme).map(stripAnsi).join("\n");
+    expect(globalView).toContain("NATIVE CALL DETAIL");
+    expect(globalView).toContain("NATIVE RESULT DETAIL");
+
+    // While globalExpanded is true, consecutive new calls get separate 1-call bursts.
+    store.registerCall("c4", "read", { path: "/repo/b.ts" }, "/repo", { argsComplete: true });
+    store.registerCall("c5", "read", { path: "/repo/c.ts" }, "/repo", { argsComplete: true });
+    expect(store.getCall("c4")?.burstId).not.toBe(store.getCall("c5")?.burstId);
+  });
+
+  it("isolates tool calls that return inline images so images are never hidden", () => {
+    const store = new ToolBurstStore(true);
+    store.registerCall("a", "read", { path: "/repo/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("a", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+
+    store.registerCall("img", "read", { path: "/repo/shot.png" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("img", { content: [{ type: "image", data: "abc", mimeType: "image/png" }] }, { isError: false, isPartial: false, supportsImages: true });
+
+    store.registerCall("b", "read", { path: "/repo/b.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("b", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+
+    // All three are separate anchors so `img` keeps its own header above its rendered image!
+    expect(store.renderForToolCall("a", 80).length).toBe(1);
+    expect(store.renderForToolCall("img", 80).length).toBe(1);
+    expect(store.renderForToolCall("b", 80).length).toBe(1);
+  });
+
+  it("coalesces consecutive ultraterm_hub status/wait polls for the same runId", () => {
+    const store = new ToolBurstStore(true);
+    const inv1 = vi.fn();
+    expect(store.registerHubCall("h1", { action: "status", runId: "run-1" }, inv1)).toBe(true);
+    expect(store.registerHubCall("h2", { action: "wait", runId: "run-1" })).toBe(true);
+    expect(inv1).toHaveBeenCalledTimes(1);
+    expect(store.isHubAnchor("h1")).toBe(false);
+    expect(store.isHubAnchor("h2")).toBe(true);
+
+    // Different runId starts a new hub group.
+    expect(store.registerHubCall("h3", { action: "status", runId: "run-2" })).toBe(true);
+    expect(store.isHubAnchor("h2")).toBe(true);
+    expect(store.isHubAnchor("h3")).toBe(true);
+  });
+
+  it("replays compaction-aware context entries identically to live execution (H2: compaction seals, never drops kept entries)", () => {
+    const contextEntries = [
+      { type: "compaction", summary: "compacted" },
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "kept", name: "read", arguments: { path: "/repo/kept.ts" } }] } },
+      { type: "message", message: { role: "toolResult", toolCallId: "kept", content: [{ type: "text", text: "kept" }], isError: false } },
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "fix the bug" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "hmm" }, { type: "toolCall", id: "m1", name: "read", arguments: { path: "/repo/src/a.ts" } }] } },
+      { type: "message", message: { role: "toolResult", toolCallId: "m1", content: [{ type: "text", text: "code" }], isError: false } },
+      { type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "now edit" }, { type: "toolCall", id: "m2", name: "edit", arguments: { path: "/repo/src/a.ts" } }] } },
+      { type: "message", message: { role: "toolResult", toolCallId: "m2", content: [{ type: "text", text: "ok" }], details: { diff: "+4 ok\n-2 bad" }, isError: false } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Fixed it." }] } },
+    ];
+
+    const replayed = new ToolBurstStore(true);
+    replayed.indexSessionBranch(contextEntries, "/repo");
+
+    const live = new ToolBurstStore(true);
+    live.registerCall("m1", "read", { path: "/repo/src/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    live.applyResult("m1", { content: [{ type: "text", text: "code" }] }, { isError: false, isPartial: false });
+    live.registerCall("m2", "edit", { path: "/repo/src/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    live.applyResult("m2", { content: [{ type: "text", text: "ok" }], details: { diff: "+4 ok\n-2 bad" } }, { isError: false, isPartial: false });
+    live.sealOpenBurst();
+
+    // Kept entry is indexed in its own sealed burst (not dropped and not merged with post-prompt calls).
+    expect(replayed.getCall("kept")).toBeDefined();
+    expect(replayed.getCall("kept")?.burstId).not.toBe(replayed.getCall("m1")?.burstId);
+    expect(replayed.renderForToolCall("m1", 80)).toEqual([]);
+    expect(replayed.renderForToolCall("m2", 80)).toEqual(live.renderForToolCall("m2", 80));
+  });
+
+  it("enforces visibleWidth(line) <= width across 20..192 cols and uses only semantic theme tokens", () => {
+    const store = new ToolBurstStore(true);
+    const { theme, seenTokens } = makeSpyTheme();
+
+    store.registerCall("e1", "edit", { path: "/repo/src/very/deeply/nested/module/long-filename-component.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("e1", { content: [{ type: "text", text: "ok" }], details: { diff: "+24 added\n-7 removed" } }, { isError: false, isPartial: false });
+    store.registerCall("w1", "write", { path: "/repo/src/another-super-long-module-name.ts", content: "a\n".repeat(120) }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("w1", { content: [{ type: "text", text: "wrote" }] }, { isError: false, isPartial: false });
+    store.registerCall("b1", "bash", { command: "npm run verify:extremely-long-script-name -- --flag-one --flag-two" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("b1", { content: [{ type: "text", text: "FAIL test/width-check.test.ts: rendered line exceeded terminal columns by 14 cells" }] }, { isError: true, isPartial: false });
+
+    const widths = [20, 24, 32, 40, 64, 80, 120, 192];
+    for (const width of widths) {
+      const lines = store.renderForToolCall("b1", width, theme);
+      expect(lines.length).toBeGreaterThanOrEqual(1);
+      expect(lines.length).toBeLessThanOrEqual(3);
+      for (const line of lines) {
+        expect(visibleWidth(line), `overflow at width=${width}: ${stripAnsi(line)}`).toBeLessThanOrEqual(width);
+      }
+      // Narrow panes drop ctrl+o hint.
+      if (width < 68) {
+        expect(stripAnsi(lines[0])).not.toContain("ctrl+o");
+      }
+    }
+
+    for (const token of seenTokens) {
+      expect(VALID_TOKENS.has(token), `unexpected theme token: ${token}`).toBe(true);
+    }
+  });
+
+  it("marks unfinished calls as interrupted on agent_end and hides streaming write bodies", () => {
+    const store = new ToolBurstStore(true);
+    store.registerCall("w1", "write", { path: "/repo/src/huge.ts", content: "line\n".repeat(500) }, "/repo", {
+      argsComplete: false,
+      executionStarted: false,
+    });
+    const streaming = store.renderForToolCall("w1", 80).map(stripAnsi);
+    expect(streaming).toHaveLength(1);
+    expect(streaming[0]).toContain("Preparing write");
+    expect(streaming[0]).not.toContain("line");
+
+    store.onAgentEnd();
+    const aborted = store.renderForToolCall("w1", 80).map(stripAnsi);
+    expect(aborted).toHaveLength(1);
+    expect(aborted[0]).toContain("Interrupted");
+  });
+
+  it("preserves write+edit file stats, uses unambiguous overflow suffixes, and invalidates cache on theme swap", () => {
+    const store = new ToolBurstStore(true);
+    store.registerCall("w1", "write", { path: "/repo/src/a.ts", content: "a\n".repeat(84) }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("w1", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    store.registerCall("e1", "edit", { path: "/repo/src/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("e1", { content: [{ type: "text", text: "ok" }], details: { diff: "+1 a\n+2 b\n+3 c\n-1 old" } }, { isError: false, isPartial: false });
+    store.registerCall("e2", "edit", { path: "/repo/src/b.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("e2", { content: [{ type: "text", text: "ok" }], details: { diff: "+2 x\n-1 y" } }, { isError: false, isPartial: false });
+    store.registerCall("e3", "edit", { path: "/repo/src/c.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("e3", { content: [{ type: "text", text: "ok" }], details: { diff: "+5 z" } }, { isError: false, isPartial: false });
+
+    const wide = store.renderForToolCall("e3", 120).map(stripAnsi).join("\n");
+    expect(wide).toContain("86 lines");
+    expect(wide).not.toContain("86L +3");
+
+    const narrow = store.renderForToolCall("e3", 48).map(stripAnsi);
+    expect(narrow[1]).toMatch(/… \d+ more/);
+    for (const line of narrow) expect(visibleWidth(line)).toBeLessThanOrEqual(48);
+
+    const themeA = { fg: (_t: string, s: string) => `\x1b[32m${s}\x1b[0m`, bold: (s: string) => s } as any;
+    const themeB = { fg: (_t: string, s: string) => `\x1b[35m${s}\x1b[0m`, bold: (s: string) => s } as any;
+    const renderedA = store.renderForToolCall("e3", 80, themeA).join("\n");
+    const renderedB = store.renderForToolCall("e3", 80, themeB).join("\n");
+    expect(renderedA).toContain("\x1b[32m");
+    expect(renderedB).toContain("\x1b[35m");
+    expect(renderedB).not.toContain("\x1b[32m");
+  });
+
+  it("covers H1/H3/M2/M3/M4/M6/M7/M9/L5/L8/L10 regressions", () => {
+    // H1: registerHubCall clears thinkingAfter and refreshes the sealed burst anchor
+    const s1 = new ToolBurstStore(true);
+    const invAnchor = vi.fn();
+    s1.registerCall("t1", "read", { path: "/repo/a.ts" }, "/repo", { argsComplete: true, executionStarted: true, invalidate: invAnchor });
+    s1.applyResult("t1", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    s1.setThinkingAfterOpenBurst(true);
+    expect(s1.renderForToolCall("t1", 80).map(stripAnsi).join("\n")).toContain("Thinking");
+    invAnchor.mockClear();
+    s1.registerHubCall("h1", { action: "status", runId: "r1" });
+    expect(invAnchor).toHaveBeenCalledTimes(1);
+    expect(s1.renderForToolCall("t1", 80).map(stripAnsi).join("\n")).not.toContain("Thinking");
+
+    // H3: relative and absolute paths for the same file merge into 1 file
+    const s2 = new ToolBurstStore(true);
+    s2.registerCall("w1", "write", { path: "/repo/src/a.ts", content: "a\nb\nc\n" }, "/repo", { argsComplete: true, executionStarted: true });
+    s2.applyResult("w1", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    s2.registerCall("e1", "edit", { path: "src/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    s2.applyResult("e1", { content: [{ type: "text", text: "ok" }], details: { diff: "+2 x\n+3 z\n-1 y" } }, { isError: false, isPartial: false });
+    const mergedText = s2.renderForToolCall("e1", 90).map(stripAnsi).join("\n");
+    expect(mergedText).toContain("1 file");
+    expect(mergedText).toContain("4 lines");
+
+    // M2: streaming update never downgrades argsComplete / executionStarted
+    const s3 = new ToolBurstStore(true);
+    s3.registerCall("m1", "edit", { path: "/repo/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    s3.registerCall("m1", "edit", { path: "/repo/a.ts" }, "/repo", { argsComplete: false, executionStarted: false });
+    expect(s3.getCall("m1")?.argsComplete).toBe(true);
+    expect(s3.getCall("m1")?.executionStarted).toBe(true);
+
+    // M3 + M4: ctrl+o shows full native output (>80 lines), routes native invalidate to anchor, and clears fallbackState.interval
+    const s4 = new ToolBurstStore(true);
+    const anchorInv = vi.fn();
+    let capturedNativeInvalidate: (() => void) | undefined;
+    const fakeInterval = setInterval(() => {}, 60_000);
+    const nativeRenderers = {
+      renderCall: (_args: unknown, _theme: unknown, ctx: any) => {
+        capturedNativeInvalidate = ctx.invalidate;
+        ctx.state.interval = fakeInterval;
+        return { render: () => Array.from({ length: 120 }, (_, i) => `line-${i + 1}`), invalidate() {} };
+      },
+    };
+    const fakeTheme = { fg: (_t: string, s: string) => s, bold: (s: string) => s } as any;
+    s4.registerCall("n1", "bash", { command: "echo big" }, "/repo", { argsComplete: true, executionStarted: true, expanded: true, fallbackRenderers: nativeRenderers as any });
+    s4.registerCall("n2", "bash", { command: "echo two" }, "/repo", { argsComplete: true, executionStarted: true, expanded: true, invalidate: anchorInv });
+    s4.setGlobalExpanded(true, false);
+    const full = s4.renderForToolCall("n2", 80, fakeTheme);
+    expect(full.length).toBeGreaterThan(100);
+    capturedNativeInvalidate?.();
+    expect(anchorInv).toHaveBeenCalledTimes(1);
+    s4.applyResult("n1", { content: [{ type: "text", text: "done" }] }, { isError: false, isPartial: false });
+    expect(s4.getCall("n1")?.fallbackState.interval).toBeUndefined();
+
+    // M6: display:false custom_message does not split burst
+    const s5 = new ToolBurstStore(true);
+    s5.indexSessionBranch([
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "x1", name: "read", arguments: { path: "/repo/a.ts" } }] } },
+      { type: "message", message: { role: "toolResult", toolCallId: "x1", content: [{ type: "text", text: "a" }], isError: false } },
+      { type: "custom_message", display: false, content: "hidden nudge" },
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "x2", name: "read", arguments: { path: "/repo/b.ts" } }] } },
+      { type: "message", message: { role: "toolResult", toolCallId: "x2", content: [{ type: "text", text: "b" }], isError: false } },
+    ], "/repo");
+    expect(s5.getCall("x1")?.burstId).toBe(s5.getCall("x2")?.burstId);
+
+    // M7: resumed pending tool without toolResult becomes interrupted and sealed
+    const s6 = new ToolBurstStore(true);
+    s6.indexSessionBranch([
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "p1", name: "bash", arguments: { command: "sleep 99" } }] } },
+    ], "/repo");
+    expect(s6.getCall("p1")?.status).toBe("interrupted");
+    expect(s6.hasOpenBurst()).toBe(false);
+    expect(s6.renderForToolCall("p1", 80).map(stripAnsi).join("\n")).toContain("Interrupted");
+
+    // M9: aborted bash result maps to interrupted (⊘), not red failure
+    const s7 = new ToolBurstStore(true);
+    s7.registerCall("ab1", "bash", { command: "npm test" }, "/repo", { argsComplete: true, executionStarted: true });
+    s7.applyResult("ab1", { content: [{ type: "text", text: "partial\nCommand aborted" }] }, { isError: true, isPartial: false });
+    expect(s7.getCall("ab1")?.status).toBe("interrupted");
+    expect(s7.renderForToolCall("ab1", 80).map(stripAnsi).join("\n")).toContain("⊘");
+
+    // L5: right-aligned hint leaves the final column blank (visibleWidth <= width - 1)
+    const headerLine = stripAnsi(s2.renderForToolCall("e1", 90)[0]);
+    expect(headerLine.length).toBeLessThanOrEqual(89);
+
+    // L8: images do NOT split bursts when terminal lacks image support
+    const s8 = new ToolBurstStore(true);
+    s8.registerCall("i1", "read", { path: "/repo/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    s8.applyResult("i1", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false, supportsImages: false });
+    s8.registerCall("i2", "read", { path: "/repo/shot.png" }, "/repo", { argsComplete: true, executionStarted: true });
+    s8.applyResult("i2", { content: [{ type: "image", data: "abc", mimeType: "image/png" }] }, { isError: false, isPartial: false, supportsImages: false });
+    expect(s8.getCall("i1")?.burstId).toBe(s8.getCall("i2")?.burstId);
+
+    // L10: long click-expanded burst caps rows with `… N more (...)`
+    const s9 = new ToolBurstStore(true);
+    for (let i = 0; i < 40; i += 1) {
+      s9.registerCall(`k${i}`, "read", { path: `/repo/f${i}.ts` }, "/repo", { argsComplete: true, executionStarted: true });
+      s9.applyResult(`k${i}`, { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    }
+    s9.registerCall("k39", "read", { path: "/repo/f39.ts" }, "/repo", { expanded: true });
+    const clickExpanded = s9.renderForToolCall("k39", 90).map(stripAnsi);
+    expect(clickExpanded.length).toBeLessThanOrEqual(20);
+    expect(clickExpanded.join("\n")).toContain("… 25 more");
+  });
+
+  it("renders a finished edit's real diff (not an async stale-file error) in ctrl+o expanded view", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "steak-pi-edit-ctrlo-"));
+    try {
+      const targetFile = join(dir, "README.md");
+      // Simulate post-edit state on disk: oldText is already gone!
+      writeFileSync(targetFile, "# Steak Pi\n", "utf8");
+
+      initTheme("dark");
+      const editDef = createEditToolDefinition(dir);
+      const editRenderers = {
+        renderShell: editDef.renderShell,
+        renderCall: editDef.renderCall,
+        renderResult: editDef.renderResult,
+      };
+      const bgCalls: string[] = [];
+      const mockTheme = {
+        fg: (_token: string, s: string) => s,
+        bg: (token: string, s: string) => {
+          bgCalls.push(token);
+          return s;
+        },
+        bold: (s: string) => s,
+      } as any;
+
+      let invalidated = 0;
+      const store = new ToolBurstStore(true);
+      store.registerCall(
+        "ed1",
+        "edit",
+        { path: "README.md", oldText: "# Old title", newText: "# Steak Pi" },
+        dir,
+        {
+          argsComplete: true,
+          executionStarted: true,
+          invalidate: () => { invalidated += 1; },
+          fallbackRenderers: editRenderers as any,
+        },
+      );
+      store.applyResult(
+        "ed1",
+        {
+          content: [{ type: "text", text: "Successfully replaced text in README.md." }],
+          details: { diff: "-1 # Old title\n+1 # Steak Pi\n", firstChangedLine: 1 },
+        },
+        { isError: false, isPartial: false },
+      );
+
+      store.setGlobalExpanded(true, false);
+      store.registerCall(
+        "ed1",
+        "edit",
+        { path: "README.md", oldText: "# Old title", newText: "# Steak Pi" },
+        dir,
+        { expanded: true },
+      );
+      const firstRender = store.renderForToolCall("ed1", 90, mockTheme).map(stripAnsi).join("\n");
+      expect(firstRender).toContain("edit");
+      expect(firstRender).toContain("Old title");
+      expect(firstRender).toContain("Steak Pi");
+      expect(firstRender).not.toContain("Could not find");
+      expect(bgCalls).toContain("toolSuccessBg");
+      expect(bgCalls).not.toContain("toolErrorBg");
+
+      // Wait longer than Pi's async disk preview to ensure no stale computeEditsDiff error replaces the diff.
+      await new Promise((r) => setTimeout(r, 150));
+      const laterRender = store.renderForToolCall("ed1", 90, mockTheme).map(stripAnsi).join("\n");
+      expect(laterRender).toContain("Old title");
+      expect(laterRender).toContain("Steak Pi");
+      expect(laterRender).not.toContain("Could not find");
+      expect(invalidated).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

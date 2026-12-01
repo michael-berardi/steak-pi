@@ -40,7 +40,7 @@ If the installer prints a PATH instruction, apply it before continuing.
 Already have Pi? Install the current package directly:
 
 ```sh
-pi install git:github.com/michael-berardi/steak-pi@v0.48.3
+pi install git:github.com/michael-berardi/steak-pi@v0.49.0
 ```
 
 Requires Node.js 22.19+ and Pi 0.87+; development checks use Pi 1.0.4.
@@ -74,7 +74,7 @@ projects and review [the security model](SECURITY.md) before granting access.
 | Session plan | Keep phased todos visible and saved with the session |
 | Write guard | Require a read before replacing an existing file |
 | Finish guard | Request another turn for unfinished work, within a configured limit |
-| Companion UI | Show state, model, context pressure, cache use and cost |
+| Companion UI | Show state, model, context pressure, cache use, cost and compact stacked tool calls |
 
 Verification is **off until configured**. Put this in `.steak-pi/config.json`
 (replace the command with your project's check):

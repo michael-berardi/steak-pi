@@ -36,9 +36,13 @@ export interface UsageTotals {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** High-water `usage.totalTokens` occupancy when granular buckets are absent (never summed across steps). */
+  occupancyFallback?: number;
   cost: number;
-  /** Assistant requests in this session; shown for flat-plan routes instead of dollars. */
+  /** Assistant requests in this session. */
   requests?: number;
+  /** Zero-cost assistant requests attributed to flat-plan routes (excludes metered messages in mixed sessions). */
+  planRequests?: number;
 }
 
 export interface ContextSnapshot {
@@ -75,6 +79,16 @@ function finite(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+function usageCost(usage: unknown): number {
+  if (!usage || typeof usage !== "object") return 0;
+  const raw = (usage as { cost?: { total?: unknown } | unknown }).cost;
+  return finite(
+    typeof raw === "object" && raw !== null
+      ? (raw as { total?: unknown }).total
+      : raw,
+  );
+}
+
 function addUsage(total: UsageTotals, usage: unknown): void {
   if (!usage || typeof usage !== "object") return;
   const value = usage as {
@@ -82,17 +96,22 @@ function addUsage(total: UsageTotals, usage: unknown): void {
     output?: unknown;
     cacheRead?: unknown;
     cacheWrite?: unknown;
+    totalTokens?: unknown;
     cost?: { total?: unknown } | unknown;
   };
-  total.input += finite(value.input);
-  total.output += finite(value.output);
-  total.cacheRead += finite(value.cacheRead);
-  total.cacheWrite += finite(value.cacheWrite);
-  total.cost += finite(
-    typeof value.cost === "object" && value.cost !== null
-      ? (value.cost as { total?: unknown }).total
-      : value.cost,
-  );
+  const input = finite(value.input);
+  const output = finite(value.output);
+  const cacheRead = finite(value.cacheRead);
+  const cacheWrite = finite(value.cacheWrite);
+  total.input += input;
+  total.output += output;
+  total.cacheRead += cacheRead;
+  total.cacheWrite += cacheWrite;
+  if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) {
+    const reported = finite(value.totalTokens);
+    if (reported > 0) total.occupancyFallback = Math.max(total.occupancyFallback ?? 0, reported);
+  }
+  total.cost += usageCost(value);
 }
 
 /** Collect only usage already persisted by Pi. No hooks, polling, or provider interception. */
@@ -109,7 +128,12 @@ export function collectUsage(entries: readonly unknown[]): UsageTotals {
       if (item.message?.role === "assistant" || item.message?.role === "toolResult") {
         addUsage(total, item.message.usage);
       }
-      if (item.message?.role === "assistant") total.requests = (total.requests ?? 0) + 1;
+      if (item.message?.role === "assistant") {
+        total.requests = (total.requests ?? 0) + 1;
+        if (usageCost(item.message.usage) === 0) {
+          total.planRequests = (total.planRequests ?? 0) + 1;
+        }
+      }
     } else if (item.type === "compaction" || item.type === "branch_summary") {
       addUsage(total, item.usage);
     }
@@ -218,7 +242,7 @@ export function usageSummary(snapshot: FooterSnapshot, width: number): string {
     );
   }
 
-  const total = snapshot.usage.input + snapshot.usage.output + snapshot.usage.cacheRead + snapshot.usage.cacheWrite;
+  const total = usageTokenCount(snapshot.usage);
   if (width >= 88 && total > 0) parts.push(`${formatTokens(total)} tok`);
 
   const prompt = snapshot.usage.input + snapshot.usage.cacheRead + snapshot.usage.cacheWrite;
@@ -266,13 +290,22 @@ function composerTokens(value: number): string {
   return String(Math.round(count));
 }
 
+function usageTokenCount(usage: UsageTotals): number {
+  const granular = finite(usage.input) + finite(usage.output) + finite(usage.cacheRead) + finite(usage.cacheWrite);
+  if (granular > 0) return granular;
+  return finite(usage.occupancyFallback);
+}
+
 function totalTokens(usage: UsageTotals): string {
-  const values = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite].map(finite);
-  const sum = values.reduce((total, value) => total + value, 0);
-  if (Number.isFinite(sum)) return composerTokens(sum);
-  // Scaling first preserves a meaningful total even if several finite counters overflow a sum.
-  const [mantissa, exponent] = scientific(values.reduce((total, value) => total + value / 1e6, 0)).split("e");
-  return `${mantissa}e${Number(exponent) + 6}`;
+  const granularValues = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite].map(finite);
+  const granularSum = granularValues.reduce((total, value) => total + value, 0);
+  if (granularSum > 0) {
+    if (Number.isFinite(granularSum)) return composerTokens(granularSum);
+    // Scaling first preserves a meaningful total even if several finite counters overflow a sum.
+    const [mantissa, exponent] = scientific(granularValues.reduce((total, value) => total + value / 1e6, 0)).split("e");
+    return `${mantissa}e${Number(exponent) + 6}`;
+  }
+  return composerTokens(finite(usage.occupancyFallback));
 }
 
 function composerMetrics(
@@ -299,18 +332,29 @@ function composerMetrics(
     const ratio = Math.round(100 * (read / scale) / (input / scale + read / scale + write / scale));
     metrics.push({ text: tight ? `c${ratio}%` : `${ratio}% cache`, paint: palette.muted });
   }
+  const cost = finite(snapshot.usage.cost);
+  const formatDollars = () => {
+    const dollars = cost >= (tight ? 1e4 : 1e6) || (cost > 0 && cost < 0.0005)
+      ? scientific(cost, tight ? 1 : 2)
+      : cost.toFixed(3);
+    return `$${dollars}`;
+  };
   if (snapshot.planRoute) {
     // Flat-plan usage spends quota, not dollars: "$0.000" would read as free.
-    const requests = Math.round(finite(snapshot.usage.requests ?? 0));
+    // Mixed sessions that also spent real metered dollars keep the dollar figure visible.
+    const requests = Math.round(finite(
+      cost > 0
+        ? (snapshot.usage.planRequests ?? 0)
+        : (snapshot.usage.planRequests ?? snapshot.usage.requests ?? 0),
+    ));
     const plan = tight ? `plan ${requests}r` : `plan ${requests} req`;
     metrics.push({ text: plan, paint: palette.muted });
+    if (cost > 0) {
+      metrics.push({ text: formatDollars(), paint: palette.muted });
+    }
     return metrics;
   }
-  const cost = finite(snapshot.usage.cost);
-  const dollars = cost >= (tight ? 1e4 : 1e6) || (cost > 0 && cost < 0.0005)
-    ? scientific(cost, tight ? 1 : 2)
-    : cost.toFixed(3);
-  metrics.push({ text: `$${dollars}`, paint: palette.muted });
+  metrics.push({ text: formatDollars(), paint: palette.muted });
   return metrics;
 }
 

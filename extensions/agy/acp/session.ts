@@ -6,7 +6,7 @@ import { AgyError, cleanAgyText, missingMessage } from "../errors.ts";
 import { spawnAgyChild, stopChild } from "../process.ts";
 import { AcpRpcError, createJsonRpcPeer, type AcpPeer } from "./jsonrpc.ts";
 import { startMcpBridge, type BridgeTool, type BridgeToolResult, type McpBridge } from "./mcp-bridge.ts";
-import { contextWindowFromOptions, effortForAcp, normalizeAcpUsage, thinkingLevelMapFromOptions, type AcpConfigOption } from "./options.ts";
+import { contextWindowFromOptions, effortForAcp, normalizeAcpUsage, readAgyTranscriptUsageDelta, thinkingLevelMapFromOptions, type AcpConfigOption, type RawAcpUsage, type TranscriptUsageCursor } from "./options.ts";
 import { AcpToolLoop, type TurnUpdate } from "./tool-loop.ts";
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as { version: string }).version;
@@ -61,16 +61,25 @@ export class AcpSession {
   readonly toolLoop: AcpToolLoop;
   /** Tool names advertised to agy when `session/new` ran (ACP HTTP MCP does not push list_changed). */
   readonly advertisedTools: Set<string>;
+  private readonly env: Record<string, string | undefined>;
   private onPermission?: AcpPermissionHandler;
   private options: AcpConfigOption[];
+  private usageSeq = 0;
+  private lastConsumedUsageSeq = 0;
+  private promptUsageSeq = 0;
+  private lastConsumedPromptUsageSeq = 0;
+  private sawTranscript = false;
+  private readonly transcriptUsageCursor: TranscriptUsageCursor = { offset: 0, seenSteps: new Set() };
   turns = 0;
   closed = false;
   /** Set when a turn timed out, aborted, or returned a stuck-session error (-32603), so the next turn recycles cleanly. */
   poisoned = false;
   contextWindow?: number;
   lastUsage?: ReturnType<typeof normalizeAcpUsage>;
+  private lastOccupancy?: ReturnType<typeof normalizeAcpUsage>;
+  private lastPromptUsage?: ReturnType<typeof normalizeAcpUsage>;
 
-  private constructor(init: { sessionId: string; child: ChildProcess; bridge: McpBridge; peer: AcpPeer; options: AcpConfigOption[]; toolLoop: AcpToolLoop; advertisedTools: Set<string>; onPermission?: AcpPermissionHandler }) {
+  private constructor(init: { sessionId: string; child: ChildProcess; bridge: McpBridge; peer: AcpPeer; options: AcpConfigOption[]; toolLoop: AcpToolLoop; advertisedTools: Set<string>; env: Record<string, string | undefined>; onPermission?: AcpPermissionHandler }) {
     this.sessionId = init.sessionId;
     this.child = init.child;
     this.bridge = init.bridge;
@@ -78,6 +87,7 @@ export class AcpSession {
     this.options = init.options;
     this.toolLoop = init.toolLoop;
     this.advertisedTools = init.advertisedTools;
+    this.env = init.env;
     this.onPermission = init.onPermission;
   }
 
@@ -144,7 +154,7 @@ export class AcpSession {
         }],
       }, { signal: options.signal, timeoutMs: options.timeoutMs ?? 20_000 });
       if (!created?.sessionId) throw new AgyError("protocol", "ACP session/new returned no sessionId");
-      const session = new AcpSession({ sessionId: created.sessionId, child, bridge, peer, options: created.configOptions ?? [], toolLoop, advertisedTools, onPermission: options.onPermission });
+      const session = new AcpSession({ sessionId: created.sessionId, child, bridge, peer, options: created.configOptions ?? [], toolLoop, advertisedTools, env: options.env, onPermission: options.onPermission });
       self = session;
       session.contextWindow = contextWindowFromOptions(session.options);
       return session;
@@ -168,9 +178,78 @@ export class AcpSession {
     this.toolLoop.turn?.emit(update);
     if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) this.options = update.configOptions as AcpConfigOption[];
     if (update.sessionUpdate === "usage_update") {
-      this.lastUsage = normalizeAcpUsage(update as never);
+      const normalized = normalizeAcpUsage(update as never);
+      this.lastUsage = normalized;
+      this.lastOccupancy = normalized;
+      this.usageSeq++;
       if (typeof update.size === "number" && update.size > 0) this.contextWindow = update.size;
     }
+  }
+
+  /**
+   * Consume per-step token usage for the current Pi step (toolUse or final turn).
+   *
+   * 1. Prefer exact granular counts (`input`, `cacheRead`, `output`) from agy's local session
+   *    transcript, deduplicated by `step_index`.
+   * 2. On turn end when no transcript is available and `session/prompt` returned granular buckets,
+   *    use those buckets while clamping `totalTokens` to single-call occupancy so context % never
+   *    runs past 100% on multi-step turns.
+   * 3. Otherwise emit occupancy-only `{ input: 0, output: 0, cacheRead: 0, totalTokens }` from the
+   *    latest `usage_update` so context % stays live without double-counting when the transcript
+   *    flushes on a later step.
+   */
+  takeStepUsage(isTurnEnd = false): ReturnType<typeof normalizeAcpUsage> | undefined {
+    const transcriptUsage = readAgyTranscriptUsageDelta(this.sessionId, this.transcriptUsageCursor, this.env);
+    if (transcriptUsage) {
+      this.sawTranscript = true;
+      this.lastConsumedUsageSeq = this.usageSeq;
+      this.lastConsumedPromptUsageSeq = this.promptUsageSeq;
+      return transcriptUsage;
+    }
+    if (isTurnEnd && !this.sawTranscript && this.promptUsageSeq > this.lastConsumedPromptUsageSeq && this.lastPromptUsage) {
+      this.lastConsumedPromptUsageSeq = this.promptUsageSeq;
+      this.lastConsumedUsageSeq = this.usageSeq;
+      const p = this.lastPromptUsage;
+      const hasBuckets = p.input > 0 || p.output > 0 || p.cacheRead > 0 || p.cacheWrite > 0;
+      if (hasBuckets) {
+        const occ = this.lastOccupancy?.totalTokens ?? 0;
+        let singleCallTokens = occ > 0 ? Math.min(p.totalTokens || occ, occ) : p.totalTokens;
+        if (this.contextWindow && this.contextWindow > 0 && singleCallTokens > this.contextWindow) {
+          singleCallTokens = this.contextWindow;
+        }
+        return { ...p, totalTokens: singleCallTokens };
+      }
+      return p;
+    }
+    if (this.usageSeq > this.lastConsumedUsageSeq && this.lastOccupancy) {
+      this.lastConsumedUsageSeq = this.usageSeq;
+      const u = this.lastOccupancy;
+      const hasBuckets = u.input > 0 || u.output > 0 || u.cacheRead > 0 || u.cacheWrite > 0;
+      return hasBuckets
+        ? u
+        : {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            reasoning: 0,
+            totalTokens: u.totalTokens,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          };
+    }
+    if (isTurnEnd && this.lastOccupancy && this.lastOccupancy.totalTokens > 0) {
+      const u = this.lastOccupancy;
+      return {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        reasoning: 0,
+        totalTokens: u.totalTokens,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+    }
+    return undefined;
   }
 
   private async configure(modelId: string | undefined, reasoning: string | undefined): Promise<void> {
@@ -203,10 +282,20 @@ export class AcpSession {
     try {
       this.onPermission = options.onPermission ?? this.onPermission;
       this.turns++;
-      const result = await this.peer.request<{ stopReason?: string }>("session/prompt", {
+      const result = await this.peer.request<{ stopReason?: string; usage?: RawAcpUsage }>("session/prompt", {
         sessionId: this.sessionId,
         prompt: [{ type: "text", text }],
       }, { signal: options.signal, timeoutMs: options.timeoutMs ?? 1_800_000 });
+      if (result?.usage && typeof result.usage === "object") {
+        const normalized = normalizeAcpUsage(result.usage);
+        this.lastUsage = normalized;
+        this.lastPromptUsage = normalized;
+        this.promptUsageSeq++;
+        if (normalized.input === 0 && normalized.output === 0 && normalized.cacheRead === 0 && normalized.cacheWrite === 0 && normalized.totalTokens > 0) {
+          this.lastOccupancy = normalized;
+          this.usageSeq++;
+        }
+      }
       return { stopReason: String(result?.stopReason ?? "end_turn"), usage: this.lastUsage };
     } catch (error) {
       const named = acpError(error, "prompt");
