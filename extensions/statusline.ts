@@ -36,7 +36,7 @@ import {
 import { contextPressure } from "../src/tui/context-pressure.ts";
 import { ensureThinkingCollapseInstalled, registerActiveTui } from "../src/tui/thinking-collapse.ts";
 import { isCompactBurstActive } from "../src/tui/tool-collapse.ts";
-import { ProratedSpendTracker } from "../src/tui/prorated-spend.ts";
+import { isFreeModelId, ProratedSpendTracker, type ModelCostRates } from "../src/tui/prorated-spend.ts";
 import { isFlatPlanRoute } from "../src/subscription-first-routing.ts";
 import { effectiveAgyContextWindow } from "./agy/acp/options.ts";
 
@@ -176,7 +176,7 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
 
     let footerData: ReadonlyFooterDataProvider | undefined;
     const snapshot = () => {
-      const model = ctx.model as { provider?: string; api?: string } | undefined;
+      const model = ctx.model as { provider?: string; id?: string; api?: string } | undefined;
       const usage = (() => {
         if (usageDirty) {
           const entries = ctx.sessionManager.getEntries();
@@ -190,27 +190,65 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
       const routedProvider = model?.api === "pi-virtual" && routed && routed.includes("/")
         ? routed.slice(0, routed.indexOf("/"))
         : undefined;
+      const routedModelId = routedProvider && routed ? routed.slice(routedProvider.length + 1) : undefined;
       const effectiveProvider = routedProvider ?? model?.provider;
+      const effectiveModelId = routedModelId ?? model?.id;
       const planRoute = (() => {
         if (!ctx.model) return false;
-        if (routedProvider && routed) {
-          const routedId = routed.slice(routedProvider.length + 1);
-          const physical = ctx.modelRegistry?.find?.(routedProvider, routedId);
+        if (isFreeModelId(effectiveModelId)) return false;
+        if (routedProvider && routedModelId) {
+          const physical = ctx.modelRegistry?.find?.(routedProvider, routedModelId);
           if (physical) return isFlatPlanRoute(physical);
           if (routedProvider === "agy") return isFlatPlanRoute({ provider: "agy", baseUrl: "process://agy" });
           if (routedProvider === "claude-code") return isFlatPlanRoute({ provider: "claude-code", baseUrl: "process://claude-code" });
         }
         return isFlatPlanRoute(ctx.model);
       })();
-      const proratedCost = planRoute && effectiveProvider
-        ? (spendTracker.estimate(effectiveProvider, {
-            input: usage.cost > 0 ? (usage.planInput ?? 0) : usage.input,
-            output: usage.cost > 0 ? (usage.planOutput ?? 0) : usage.output,
-            cacheRead: usage.cost > 0 ? (usage.planCacheRead ?? 0) : usage.cacheRead,
-            cacheWrite: usage.cost > 0 ? (usage.planCacheWrite ?? 0) : usage.cacheWrite,
-            occupancyFallback: usage.cost > 0 ? usage.planOccupancyFallback : usage.occupancyFallback,
-          })?.usd ?? null)
-        : undefined;
+      const sessionFile = ctx.sessionManager.getSessionFile() ?? undefined;
+      const costLookupFor = (prov: string) => (modelId: string): ModelCostRates | undefined => {
+        const found = ctx.modelRegistry?.find?.(prov, modelId) as { cost?: ModelCostRates } | undefined;
+        return found?.cost;
+      };
+      const proratedCost = (() => {
+        if (!planRoute || !effectiveProvider) return undefined;
+        const byProvider = usage.planByProvider;
+        const provKeys = byProvider ? Object.keys(byProvider) : [];
+        if (provKeys.length > 0) {
+          let sum = 0;
+          let pricedAny = false;
+          const normalizedActive = effectiveProvider.trim().toLowerCase();
+          const targets = new Set<string>(provKeys);
+          targets.add(normalizedActive);
+          for (const prov of targets) {
+            const entry = byProvider?.[prov];
+            const tokens = entry?.total ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+            const est = spendTracker.estimate(prov, tokens, {
+              sessionByModel: entry?.byModel,
+              activeModel: prov === normalizedActive ? effectiveModelId : undefined,
+              sessionFile,
+              modelCostRates: costLookupFor(prov),
+            });
+            if (est !== null) {
+              sum += est.usd;
+              pricedAny = true;
+            } else if (prov === normalizedActive) {
+              return null;
+            }
+          }
+          return pricedAny ? sum : null;
+        }
+        return spendTracker.estimate(effectiveProvider, {
+          input: usage.cost > 0 ? (usage.planInput ?? 0) : (usage.planInput ?? usage.input),
+          output: usage.cost > 0 ? (usage.planOutput ?? 0) : (usage.planOutput ?? usage.output),
+          cacheRead: usage.cost > 0 ? (usage.planCacheRead ?? 0) : (usage.planCacheRead ?? usage.cacheRead),
+          cacheWrite: usage.cost > 0 ? (usage.planCacheWrite ?? 0) : (usage.planCacheWrite ?? usage.cacheWrite),
+          occupancyFallback: usage.cost > 0 ? usage.planOccupancyFallback : (usage.planOccupancyFallback ?? usage.occupancyFallback),
+        }, {
+          activeModel: effectiveModelId,
+          sessionFile,
+          modelCostRates: costLookupFor(effectiveProvider),
+        })?.usd ?? null;
+      })();
       return {
         state,
         cwd: ctx.cwd,
@@ -325,7 +363,7 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
     spendTracker.dispose();
     spendTracker = new ProratedSpendTracker({ onUpdate: () => requestRender() });
     const startProvider = (ctx.model as { provider?: string } | undefined)?.provider;
-    if (startProvider) spendTracker.refresh(startProvider, true);
+    if (startProvider) spendTracker.refresh(startProvider, true, ctx.sessionManager.getSessionFile() ?? undefined);
     requestRender();
   });
 
@@ -395,11 +433,15 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
     usageDirty = true;
     requestRender();
   });
-  pi.on("agent_settled", async (_event, ctx) => update({ type: "settled" }, ctx));
+  pi.on("agent_settled", async (_event, ctx) => {
+    update({ type: "settled" }, ctx);
+    const provider = (ctx.model as { provider?: string } | undefined)?.provider;
+    if (provider) spendTracker.refresh(provider, true, ctx.sessionManager.getSessionFile() ?? undefined);
+  });
   pi.on("model_select", async (_event, ctx) => {
     usageDirty = true;
     const provider = (ctx.model as { provider?: string } | undefined)?.provider;
-    if (provider) spendTracker.refresh(provider, true);
+    if (provider) spendTracker.refresh(provider, true, ctx.sessionManager.getSessionFile() ?? undefined);
     requestRender();
   });
   pi.on("thinking_level_select", async (_event, _ctx) => requestRender());

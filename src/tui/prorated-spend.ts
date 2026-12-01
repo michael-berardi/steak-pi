@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -9,8 +9,26 @@ export const WEEK_SECONDS = 7 * 86_400;
 export const MONTH_SECONDS = 30 * 86_400;
 export const MIN_GOVERNING_WINDOW_SECONDS = 5 * 86_400;
 export const SNAPSHOT_STALE_SECONDS = 6 * 3_600;
-const DEFAULT_REFRESH_MS = 30_000;
-const SQLITE_TIMEOUT_MS = 2_500;
+const DEFAULT_REFRESH_MS = 15_000;
+const MIN_FORCED_REFRESH_MS = 4_000;
+const SQLITE_TIMEOUT_MS = 3_000;
+
+export interface CreditModelRate {
+  /** Plan credits charged per fresh input token (and cache write when `cacheWrite` is omitted). */
+  input: number;
+  /** Plan credits charged per cached input token. */
+  cacheRead: number;
+  /** Plan credits charged per output token. */
+  output: number;
+  /** Optional explicit credits per cache-write token; defaults to `input`. */
+  cacheWrite?: number;
+  /** Optional UTC off-peak multiplier (e.g. 0.8). */
+  offPeakMultiplier?: number;
+  /** Inclusive UTC start hour `[0, 23]` for the off-peak window. */
+  offPeakStartHourUtc?: number;
+  /** Exclusive UTC end hour `(0, 24]` for the off-peak window. */
+  offPeakEndHourUtc?: number;
+}
 
 export interface PlanPriceConfig {
   provider: string;
@@ -19,6 +37,8 @@ export interface PlanPriceConfig {
   priceUsd: number;
   billingMonths: number;
   allowanceCredits?: number | null;
+  /** Optional operator-configured per-model credit rates for credit-allowance plans. */
+  creditRates?: Record<string, CreditModelRate>;
 }
 
 export interface QuotaWindowReading {
@@ -36,12 +56,46 @@ export interface TokenBuckets {
   occupancyFallback?: number;
 }
 
+export interface ModelCostRates {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface TelemetryWindowUsage {
+  total: TokenBuckets;
+  byModel: Record<string, TokenBuckets>;
+  /** True when the current session file was excluded from SQLite so live session tokens should be added to the pool. */
+  excludedSelf: boolean;
+}
+
+export interface TelemetryWindowQuery {
+  dbPath: string;
+  providers: readonly string[];
+  windowStartSeconds: number;
+  /** Optional canonical path prefix (e.g. `<claudeConfigDir>/projects/`) for per-account isolation. */
+  filePathPrefix?: string;
+  /** Optional current Pi session file to exclude from SQLite for zero-lag Pi-indexed pools. */
+  excludeFilePath?: string;
+}
+
 export interface ProratedSpendInput {
-  plan: PlanPriceConfig | null | undefined;
+  plan?: PlanPriceConfig | null;
   quota?: QuotaWindowReading | null;
   sessionTokens: TokenBuckets;
+  /** Optional per-model breakdown of this session's tokens on this provider for model-aware weighting & credit pricing. */
+  sessionByModel?: Record<string, TokenBuckets> | null;
+  /** Optional active model id when `sessionByModel` is not populated. */
+  activeModel?: string;
+  /** Aggregate window tokens (legacy/simple callers). */
   windowTokens?: TokenBuckets | null;
-  baselineUsedPercent?: number | null;
+  /** Detailed window usage with per-model buckets and self-exclusion flag. */
+  windowUsage?: TelemetryWindowUsage | null;
+  /** Dynamic model API reference cost rates (per 1M tokens) from Pi's loaded catalog for relative weighting. */
+  modelCostRates?: (modelId: string) => ModelCostRates | undefined;
+  /** Session-start governing window `usedPercent` fallback when telemetry history is unavailable. */
+  baselineUsedPercent?: number;
   nowSeconds?: number;
 }
 
@@ -54,66 +108,227 @@ export interface ProratedSpendResult {
   method: "window-share" | "quota-delta" | "credits" | "zero";
 }
 
-function finiteNonNeg(value: unknown): number {
+function finiteNonNegative(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
+  return Math.max(min, Math.min(max, value));
+}
+
+/** True when a model id designates a zero-cost free route that never consumes paid subscription quota. */
+export function isFreeModelId(modelId: string | undefined | null): boolean {
+  if (!modelId) return false;
+  const lower = modelId.trim().toLowerCase();
+  if (!lower) return false;
+  return lower.endsWith("-free") || lower.endsWith(":free") || lower.includes("/free");
 }
 
 /**
- * Compute cost-weighted token units for apportioning a shared quota window across
- * concurrent sessions: uncached input = 1x, cache write = 1.25x, cache read = 0.1x,
- * output = 5x. Falls back to high-water occupancy only when granular buckets are absent.
- */
-export function weightedTokens(buckets: TokenBuckets): number {
-  const input = finiteNonNeg(buckets.input);
-  const output = finiteNonNeg(buckets.output);
-  const cacheRead = finiteNonNeg(buckets.cacheRead);
-  const cacheWrite = finiteNonNeg(buckets.cacheWrite);
-  const weighted = input + cacheWrite * 1.25 + cacheRead * 0.1 + output * 5;
-  if (weighted > 0) return weighted;
-  return finiteNonNeg(buckets.occupancyFallback);
-}
-
-/**
- * Proportional share of a monthly or annual subscription price covered by one
- * governing quota window (`windowSeconds / (AVERAGE_MONTH_SECONDS * billingMonths)`).
+ * Compute the USD price of one governing quota window as its exact proportional share
+ * of the plan's billing cycle (`window_seconds / (AVERAGE_MONTH_SECONDS * billing_months)`),
+ * matching UltraTerm's `spend::window_share`.
  */
 export function windowPriceUsd(plan: PlanPriceConfig, windowSeconds: number): number | null {
   if (!Number.isFinite(plan.priceUsd) || plan.priceUsd < 0) return null;
   if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return null;
-  const months = Number.isFinite(plan.billingMonths) && plan.billingMonths >= 1
+  const billingMonths = Number.isFinite(plan.billingMonths) && plan.billingMonths >= 1
     ? Math.floor(plan.billingMonths)
     : 1;
-  const cycleSeconds = AVERAGE_MONTH_SECONDS * months;
+  const cycleSeconds = AVERAGE_MONTH_SECONDS * billingMonths;
   const fraction = windowSeconds / cycleSeconds;
   if (!Number.isFinite(fraction) || fraction <= 0 || fraction > 1) return null;
   return plan.priceUsd * fraction;
 }
 
 /**
- * Compute a session's honest prorated USD spend for a flat-plan subscription.
- * Returns `null` whenever plan pricing or quota evidence is absent or stale.
+ * Relative token weight across input/output/cache buckets (1x fresh input, 5x output,
+ * 0.1x cache read, 1.25x cache write). Used consistently on both session and window totals
+ * whenever per-model API reference rates are unavailable.
+ */
+export function weightedTokens(tokens: TokenBuckets): number {
+  const input = finiteNonNegative(tokens.input);
+  const output = finiteNonNegative(tokens.output);
+  const cacheRead = finiteNonNegative(tokens.cacheRead);
+  const cacheWrite = finiteNonNegative(tokens.cacheWrite);
+  const granular = input + output * 5 + cacheRead * 0.1 + cacheWrite * 1.25;
+  if (granular > 0) return granular;
+  return finiteNonNegative(tokens.occupancyFallback);
+}
+
+function normalizeModelKey(modelId: string): string {
+  const trimmed = modelId.trim().toLowerCase();
+  const slash = trimmed.indexOf("/");
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+}
+
+function lookupCreditRate(
+  rates: Record<string, CreditModelRate> | undefined,
+  modelId: string,
+): CreditModelRate | undefined {
+  if (!rates) return undefined;
+  const exact = modelId.trim().toLowerCase();
+  if (rates[exact]) return rates[exact];
+  const bare = normalizeModelKey(modelId);
+  if (rates[bare]) return rates[bare];
+  for (const [key, value] of Object.entries(rates)) {
+    const normalizedKey = normalizeModelKey(key);
+    if (normalizedKey === bare || bare.startsWith(`${normalizedKey}-`) || bare.startsWith(`${normalizedKey}:`)) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function offPeakFactor(rate: CreditModelRate, nowSeconds: number): number {
+  if (
+    typeof rate.offPeakMultiplier !== "number"
+    || !Number.isFinite(rate.offPeakMultiplier)
+    || rate.offPeakMultiplier <= 0
+    || typeof rate.offPeakStartHourUtc !== "number"
+    || typeof rate.offPeakEndHourUtc !== "number"
+  ) {
+    return 1;
+  }
+  const hour = new Date(nowSeconds * 1000).getUTCHours();
+  const start = rate.offPeakStartHourUtc;
+  const end = rate.offPeakEndHourUtc;
+  const inWindow = start < end ? hour >= start && hour < end : hour >= start || hour < end;
+  return inWindow ? rate.offPeakMultiplier : 1;
+}
+
+function computeModelCredits(
+  buckets: TokenBuckets,
+  rate: CreditModelRate,
+  nowSeconds: number,
+): number {
+  const input = finiteNonNegative(buckets.input);
+  const cacheWrite = finiteNonNegative(buckets.cacheWrite);
+  const cacheRead = finiteNonNegative(buckets.cacheRead);
+  const output = finiteNonNegative(buckets.output);
+  const writeRate = typeof rate.cacheWrite === "number" && Number.isFinite(rate.cacheWrite) && rate.cacheWrite >= 0
+    ? rate.cacheWrite
+    : rate.input;
+  const raw = input * rate.input + cacheWrite * writeRate + cacheRead * rate.cacheRead + output * rate.output;
+  return raw * offPeakFactor(rate, nowSeconds);
+}
+
+function apiEquivalentWeight(buckets: TokenBuckets, rates: ModelCostRates): number {
+  const input = finiteNonNegative(buckets.input);
+  const output = finiteNonNegative(buckets.output);
+  const cacheRead = finiteNonNegative(buckets.cacheRead);
+  const cacheWrite = finiteNonNegative(buckets.cacheWrite);
+  const granular =
+    input * finiteNonNegative(rates.input)
+    + output * finiteNonNegative(rates.output)
+    + cacheRead * finiteNonNegative(rates.cacheRead)
+    + cacheWrite * finiteNonNegative(rates.cacheWrite);
+  if (granular > 0) return granular / 1_000_000;
+  const fallback = finiteNonNegative(buckets.occupancyFallback);
+  if (fallback > 0 && finiteNonNegative(rates.input) > 0) {
+    return (fallback * finiteNonNegative(rates.input)) / 1_000_000;
+  }
+  return 0;
+}
+
+function hasPositiveCostRates(rates: ModelCostRates | undefined): rates is ModelCostRates {
+  if (!rates) return false;
+  return finiteNonNegative(rates.input) > 0 || finiteNonNegative(rates.output) > 0;
+}
+
+/**
+ * Compute consistent relative weights for session vs window usage.
+ * Uses per-model API reference rates when EVERY non-empty model in both pools has
+ * positive reference rates (capturing tier ratios like heavy vs light models);
+ * otherwise uses uniform token weights `(1, 5, 0.1, 1.25)` across both pools.
+ */
+function computeComparableWeights(
+  sessionTokens: TokenBuckets,
+  sessionByModel: Record<string, TokenBuckets> | null | undefined,
+  windowTotal: TokenBuckets | null | undefined,
+  windowByModel: Record<string, TokenBuckets> | null | undefined,
+  modelCostRates?: (modelId: string) => ModelCostRates | undefined,
+): { sessionWeight: number; windowWeight: number } {
+  const fallbackSession = weightedTokens(sessionTokens);
+  const fallbackWindow = windowTotal ? weightedTokens(windowTotal) : 0;
+
+  if (!modelCostRates || !sessionByModel || !windowByModel) {
+    return { sessionWeight: fallbackSession, windowWeight: fallbackWindow };
+  }
+
+  const sessionEntries = Object.entries(sessionByModel).filter(
+    ([model, buckets]) => !isFreeModelId(model) && weightedTokens(buckets) > 0,
+  );
+  const windowEntries = Object.entries(windowByModel).filter(
+    ([model, buckets]) => !isFreeModelId(model) && weightedTokens(buckets) > 0,
+  );
+  if (sessionEntries.length === 0 || windowEntries.length === 0) {
+    return { sessionWeight: fallbackSession, windowWeight: fallbackWindow };
+  }
+
+  let sessionApi = 0;
+  for (const [model, buckets] of sessionEntries) {
+    const rates = model ? modelCostRates(model) : undefined;
+    if (!hasPositiveCostRates(rates)) {
+      return { sessionWeight: fallbackSession, windowWeight: fallbackWindow };
+    }
+    sessionApi += apiEquivalentWeight(buckets, rates);
+  }
+
+  let windowApi = 0;
+  for (const [model, buckets] of windowEntries) {
+    const rates = model ? modelCostRates(model) : undefined;
+    if (!hasPositiveCostRates(rates)) {
+      return { sessionWeight: fallbackSession, windowWeight: fallbackWindow };
+    }
+    windowApi += apiEquivalentWeight(buckets, rates);
+  }
+
+  if (sessionApi > 0 && windowApi > 0) {
+    return { sessionWeight: sessionApi, windowWeight: windowApi };
+  }
+  return { sessionWeight: fallbackSession, windowWeight: fallbackWindow };
+}
+
+/**
+ * Prorate a flat-plan subscription's cost to the current session.
+ * Returns `null` whenever honest pricing evidence is absent (unconfigured plan, stale or
+ * missing governing quota window, missing credit rates, or zero telemetry without a positive quota delta).
  */
 export function computeProratedSessionSpend(input: ProratedSpendInput): ProratedSpendResult | null {
-  const { plan, quota, sessionTokens, windowTokens, baselineUsedPercent } = input;
+  const { plan, quota, sessionTokens, sessionByModel, activeModel, windowTokens, windowUsage, baselineUsedPercent } = input;
   if (!plan || !Number.isFinite(plan.priceUsd) || plan.priceUsd < 0) return null;
 
+  const nowSec = input.nowSeconds ?? Math.floor(Date.now() / 1000);
   const sessionWeighted = weightedTokens(sessionTokens);
 
-  // Credit-allowance subscriptions price directly from token credits against the allowance.
+  // Credit-allowance plans require operator-configured per-model credit rates to avoid
+  // order-of-magnitude errors from dividing raw token counts by credit allowances.
   if (typeof plan.allowanceCredits === "number" && Number.isFinite(plan.allowanceCredits) && plan.allowanceCredits > 0) {
     if (sessionWeighted <= 0) return { usd: 0, method: "zero" };
+    if (!plan.creditRates || Object.keys(plan.creditRates).length === 0) return null;
+
+    const modelEntries: Array<[string, TokenBuckets]> =
+      sessionByModel && Object.keys(sessionByModel).length > 0
+        ? Object.entries(sessionByModel).filter(([m, b]) => !isFreeModelId(m) && weightedTokens(b) > 0)
+        : activeModel && !isFreeModelId(activeModel)
+          ? [[activeModel, sessionTokens]]
+          : [];
+    if (modelEntries.length === 0) return null;
+
+    let totalCredits = 0;
+    for (const [model, buckets] of modelEntries) {
+      const rate = lookupCreditRate(plan.creditRates, model);
+      if (!rate) return null;
+      totalCredits += computeModelCredits(buckets, rate, nowSec);
+    }
     return {
-      usd: (sessionWeighted / plan.allowanceCredits) * plan.priceUsd,
+      usd: (totalCredits / plan.allowanceCredits) * plan.priceUsd,
       method: "credits",
     };
   }
 
   // Quota-window subscriptions require a fresh governing-window reading.
-  const nowSec = input.nowSeconds ?? Math.floor(Date.now() / 1000);
   if (!quota) return null;
   if (!Number.isFinite(quota.usedPercent) || !Number.isFinite(quota.windowSeconds)) return null;
   if (quota.windowSeconds < MIN_GOVERNING_WINDOW_SECONDS) return null;
@@ -137,10 +352,23 @@ export function computeProratedSessionSpend(input: ProratedSpendInput): Prorated
     };
   }
 
-  const windowWeighted = windowTokens ? weightedTokens(windowTokens) : 0;
-  if (windowWeighted > 0) {
-    const effectivePool = Math.max(windowWeighted, sessionWeighted);
-    const share = clamp(sessionWeighted / effectivePool, 0, 1);
+  const effectiveWindowTotal = windowUsage?.total ?? windowTokens ?? null;
+  const { sessionWeight, windowWeight } = computeComparableWeights(
+    sessionTokens,
+    sessionByModel,
+    effectiveWindowTotal,
+    windowUsage?.byModel,
+    input.modelCostRates,
+  );
+
+  if (windowWeight > 0) {
+    // When SQLite excluded this session's own file (Pi-indexed providers), the total pool
+    // is otherSessions + thisSession for zero-lag accuracy; otherwise SQLite already includes
+    // this session's external transcript so we guard with max(windowWeight, sessionWeight).
+    const effectivePool = windowUsage?.excludedSelf
+      ? windowWeight + sessionWeight
+      : Math.max(windowWeight, sessionWeight);
+    const share = clamp(sessionWeight / effectivePool, 0, 1);
     return {
       usd: winSpend * share,
       windowPriceUsd: winPrice,
@@ -176,6 +404,32 @@ function readJsonFile(path: string): unknown {
   }
 }
 
+function parseCreditRates(raw: unknown): Record<string, CreditModelRate> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, CreditModelRate> = {};
+  for (const [model, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const r = entry as Record<string, unknown>;
+    if (
+      typeof r.input !== "number" || !Number.isFinite(r.input) || r.input < 0
+      || typeof r.cacheRead !== "number" || !Number.isFinite(r.cacheRead) || r.cacheRead < 0
+      || typeof r.output !== "number" || !Number.isFinite(r.output) || r.output < 0
+    ) {
+      continue;
+    }
+    out[model.trim().toLowerCase()] = {
+      input: r.input,
+      cacheRead: r.cacheRead,
+      output: r.output,
+      cacheWrite: typeof r.cacheWrite === "number" && Number.isFinite(r.cacheWrite) && r.cacheWrite >= 0 ? r.cacheWrite : undefined,
+      offPeakMultiplier: typeof r.offPeakMultiplier === "number" && Number.isFinite(r.offPeakMultiplier) && r.offPeakMultiplier > 0 ? r.offPeakMultiplier : undefined,
+      offPeakStartHourUtc: typeof r.offPeakStartHourUtc === "number" && Number.isInteger(r.offPeakStartHourUtc) ? r.offPeakStartHourUtc : undefined,
+      offPeakEndHourUtc: typeof r.offPeakEndHourUtc === "number" && Number.isInteger(r.offPeakEndHourUtc) ? r.offPeakEndHourUtc : undefined,
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function parsePlanRow(raw: unknown): PlanPriceConfig | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const row = raw as Record<string, unknown>;
@@ -187,6 +441,7 @@ function parsePlanRow(raw: unknown): PlanPriceConfig | undefined {
   const allowanceCredits = typeof row.allowanceCredits === "number" && Number.isFinite(row.allowanceCredits) && row.allowanceCredits > 0
     ? row.allowanceCredits
     : null;
+  const creditRates = parseCreditRates(row.creditRates);
   return {
     provider: row.provider.trim().toLowerCase(),
     account: typeof row.account === "string" && row.account.trim() ? row.account.trim().toLowerCase() : null,
@@ -194,13 +449,14 @@ function parsePlanRow(raw: unknown): PlanPriceConfig | undefined {
     priceUsd: row.priceUsd,
     billingMonths,
     allowanceCredits,
+    creditRates,
   };
 }
 
 /**
  * Load configured subscription plans from UltraTerm's `spend.json` and any optional
- * operator overlay (`~/.config/ultraterm/spend-plans.json`). Overlay rows take precedence
- * over `spend.json` for the same `(provider, account)` key.
+ * operator overlay (`~/.config/ultraterm/spend-plans.json`). Overlay rows merge/override
+ * `spend.json` for the same `(provider, account)` key.
  */
 export function loadConfiguredPlans(options: {
   homeDir?: string;
@@ -214,10 +470,20 @@ export function loadConfiguredPlans(options: {
     ?? join(home, ".config", "ultraterm", "spend-plans.json");
 
   const byKey = new Map<string, PlanPriceConfig>();
-  const addRow = (raw: unknown) => {
+  const addRow = (raw: unknown, mergeRates = false) => {
     const parsed = parsePlanRow(raw);
     if (!parsed) return;
     const key = `${parsed.provider}::${parsed.account ?? ""}`;
+    const existing = byKey.get(key);
+    if (mergeRates && existing) {
+      byKey.set(key, {
+        ...existing,
+        ...parsed,
+        allowanceCredits: parsed.allowanceCredits ?? existing.allowanceCredits,
+        creditRates: parsed.creditRates ?? existing.creditRates,
+      });
+      return;
+    }
     byKey.set(key, parsed);
   };
 
@@ -235,28 +501,40 @@ export function loadConfiguredPlans(options: {
     additionalPlans?: unknown[];
   } | undefined;
   if (overlayDoc && typeof overlayDoc === "object") {
-    for (const row of overlayDoc.plans ?? []) addRow(row);
-    for (const row of overlayDoc.additionalPlans ?? []) addRow(row);
+    for (const row of overlayDoc.plans ?? []) addRow(row, true);
+    for (const row of overlayDoc.additionalPlans ?? []) addRow(row, true);
   }
 
   return [...byKey.values()];
 }
 
-/** Resolve the active Claude subscription account id from env + login metadata (neutral). */
-function resolveClaudeAccountId(home: string, env: NodeJS.ProcessEnv): string {
+function canonicalDir(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+/** Resolve the active Claude subscription account id and config directory from env + login metadata (neutral). */
+function resolveClaudeAccountInfo(home: string, env: NodeJS.ProcessEnv): { account: string; configDir?: string } {
   const loginDoc = readJsonFile(join(home, ".ultraterm", "provider-accounts", "claude-login.json")) as {
     accounts?: Record<string, { configDir?: string }>;
   } | undefined;
   const accounts = loginDoc?.accounts;
-  const activeDir = env.CLAUDE_CONFIG_DIR ? resolve(env.CLAUDE_CONFIG_DIR) : "";
+  const activeDir = env.CLAUDE_CONFIG_DIR ? canonicalDir(env.CLAUDE_CONFIG_DIR) : "";
   if (activeDir && accounts && typeof accounts === "object") {
     for (const [id, meta] of Object.entries(accounts)) {
-      if (typeof meta?.configDir === "string" && resolve(meta.configDir) === activeDir) {
-        return id.toLowerCase();
+      if (typeof meta?.configDir === "string" && canonicalDir(meta.configDir) === activeDir) {
+        return { account: id.toLowerCase(), configDir: canonicalDir(meta.configDir) };
       }
     }
+    return { account: "primary", configDir: activeDir };
   }
-  return "primary";
+  const primaryDir = accounts?.primary?.configDir
+    ? canonicalDir(accounts.primary.configDir)
+    : canonicalDir(join(home, ".claude"));
+  return { account: "primary", configDir: primaryDir };
 }
 
 function resolveCodexAccountId(env: NodeJS.ProcessEnv): string {
@@ -270,7 +548,7 @@ export function resolvePlanForProvider(
   provider: string,
   plans: readonly PlanPriceConfig[],
   options: { homeDir?: string; env?: NodeJS.ProcessEnv } = {},
-): { plan?: PlanPriceConfig; account?: string } {
+): { plan?: PlanPriceConfig; account?: string; accountConfigDir?: string } {
   const normalized = provider.trim().toLowerCase();
   const home = options.homeDir ?? homedir();
   const env = options.env ?? process.env;
@@ -281,16 +559,16 @@ export function resolvePlanForProvider(
   }
 
   if (normalized === "claude-code") {
-    const account = resolveClaudeAccountId(home, env);
+    const { account, configDir } = resolveClaudeAccountInfo(home, env);
     if (account === "primary") {
-      return { plan: plans.find((p) => p.provider === "claude-code" && !p.account), account };
+      return { plan: plans.find((p) => p.provider === "claude-code" && !p.account), account, accountConfigDir: configDir };
     }
     if (account === "b") {
-      return { plan: plans.find((p) => p.provider === "claude-code-b"), account };
+      return { plan: plans.find((p) => p.provider === "claude-code-b"), account, accountConfigDir: configDir };
     }
     const extra = plans.find((p) => p.provider === "claude-code-extra" && p.account === account)
       ?? plans.find((p) => p.provider === "claude-code" && p.account === account);
-    return { plan: extra, account };
+    return { plan: extra, account, accountConfigDir: configDir };
   }
 
   if (normalized === "openai-codex" || normalized === "codex") {
@@ -341,7 +619,7 @@ export function readQuotaWindow(
   }
 
   if (normalized === "claude-code") {
-    const account = options.account ?? resolveClaudeAccountId(home, env);
+    const account = options.account ?? resolveClaudeAccountInfo(home, env).account;
     const snap = readJsonFile(join(home, ".ultraterm", "provider-accounts", "usage", `claude-${account}.json`)) as {
       available?: unknown;
       signedIn?: unknown;
@@ -352,14 +630,14 @@ export function readQuotaWindow(
     if (!snap || snap.signedIn === false || snap.available === false || snap.quota === "unsupported") return null;
     if (typeof snap.updatedAt !== "number" || !Array.isArray(snap.windows)) return null;
     const weekly = snap.windows.find((w) => w?.name === "seven_day")
-      ?? snap.windows.find((w) => typeof w?.name === "string" && w.name.includes("seven_day") && !w.name.includes("overage"));
+      ?? snap.windows.find((w) => typeof w?.name === "string" && w.name.includes("seven_day"));
     if (!weekly || typeof weekly.usedPercent !== "number" || !Number.isFinite(weekly.usedPercent)) return null;
-    const winSec = typeof weekly.windowSeconds === "number" && weekly.windowSeconds >= MIN_GOVERNING_WINDOW_SECONDS
+    const windowSeconds = typeof weekly.windowSeconds === "number" && weekly.windowSeconds >= MIN_GOVERNING_WINDOW_SECONDS
       ? weekly.windowSeconds
       : WEEK_SECONDS;
     return {
       usedPercent: clamp(weekly.usedPercent, 0, 100),
-      windowSeconds: winSec,
+      windowSeconds,
       resetsAt: typeof weekly.resetAt === "number" && Number.isFinite(weekly.resetAt) ? weekly.resetAt : null,
       capturedAt: snap.updatedAt,
     };
@@ -373,20 +651,20 @@ export function readQuotaWindow(
       updatedAt?: unknown;
       windows?: Array<{ name?: unknown; label?: unknown; usedPercent?: unknown; resetAt?: unknown; windowSeconds?: unknown }>;
     } | undefined;
-    if (!snap || snap.signedIn === false || snap.quota === "unsupported") return null;
+    if (!snap || snap.signedIn === false || snap.quota === "unsupported" || snap.quota === "unknown") return null;
     if (typeof snap.updatedAt !== "number" || !Array.isArray(snap.windows)) return null;
     let best: QuotaWindowReading | null = null;
-    for (const win of snap.windows) {
-      if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) continue;
-      const winSec = typeof win.windowSeconds === "number" && Number.isFinite(win.windowSeconds)
-        ? win.windowSeconds
-        : (inferWindowSeconds(win.name) ?? inferWindowSeconds(win.label));
-      if (!winSec || winSec < MIN_GOVERNING_WINDOW_SECONDS) continue;
-      if (!best || winSec > best.windowSeconds) {
+    for (const w of snap.windows) {
+      if (!w || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
+      const secs = typeof w.windowSeconds === "number" && w.windowSeconds >= MIN_GOVERNING_WINDOW_SECONDS
+        ? w.windowSeconds
+        : inferWindowSeconds(w.name ?? w.label);
+      if (!secs || secs < MIN_GOVERNING_WINDOW_SECONDS) continue;
+      if (!best || secs > best.windowSeconds) {
         best = {
-          usedPercent: clamp(win.usedPercent, 0, 100),
-          windowSeconds: winSec,
-          resetsAt: typeof win.resetAt === "number" && Number.isFinite(win.resetAt) ? win.resetAt : null,
+          usedPercent: clamp(w.usedPercent, 0, 100),
+          windowSeconds: secs,
+          resetsAt: typeof w.resetAt === "number" && Number.isFinite(w.resetAt) ? w.resetAt : null,
           capturedAt: snap.updatedAt,
         };
       }
@@ -394,82 +672,225 @@ export function readQuotaWindow(
     return best;
   }
 
-  return null;
+  // Generic ledger sample fallback from `~/.ultraterm/spend.json` for other providers.
+  const spendDoc = readJsonFile(join(home, ".ultraterm", "spend.json")) as {
+    ledger?: {
+      samples?: Array<{
+        provider?: unknown;
+        windowSeconds?: unknown;
+        usedPercent?: unknown;
+        resetsAt?: unknown;
+        sampledAt?: unknown;
+      }>;
+    };
+  } | undefined;
+  const samples = spendDoc?.ledger?.samples;
+  if (!Array.isArray(samples)) return null;
+  let latest: QuotaWindowReading | null = null;
+  for (const s of samples) {
+    if (!s || typeof s.provider !== "string" || s.provider.trim().toLowerCase() !== normalized) continue;
+    if (typeof s.usedPercent !== "number" || !Number.isFinite(s.usedPercent)) continue;
+    if (typeof s.windowSeconds !== "number" || s.windowSeconds < MIN_GOVERNING_WINDOW_SECONDS) continue;
+    if (typeof s.sampledAt !== "number" || !Number.isFinite(s.sampledAt)) continue;
+    if (!latest || s.sampledAt > latest.capturedAt) {
+      latest = {
+        usedPercent: clamp(s.usedPercent, 0, 100),
+        windowSeconds: s.windowSeconds,
+        resetsAt: typeof s.resetsAt === "number" && Number.isFinite(s.resetsAt) ? s.resetsAt : null,
+        capturedAt: s.sampledAt,
+      };
+    }
+  }
+  return latest;
 }
 
-/** Provider names in UltraTerm's `telemetry.sqlite3` corresponding to a Steak Pi provider. */
-export function telemetryProvidersFor(provider: string): readonly string[] {
+/** Ordered list of `telemetry_records.provider` values representing a Steak Pi provider's pool. */
+export function telemetryProvidersFor(provider: string): string[] {
   const normalized = provider.trim().toLowerCase();
   if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan") {
-    // Primary transcript stream is `antigravity`; fall back to `agy` only if empty so ACP isn't double-counted.
+    // Prefer the canonical Antigravity CLI transcript stream (which captures both direct
+    // and Steak Pi `agy acp` sessions without double-counting); fall back to Pi's `agy`.
     return ["antigravity", "agy"];
   }
-  if (normalized === "claude-code") return ["claude-code"];
-  if (normalized === "openai-codex" || normalized === "codex") return ["openai-codex", "codex"];
+  if (normalized === "codex") return ["openai-codex", "codex"];
   return [normalized];
 }
 
-function parseSqliteTokenRow(stdout: string): TokenBuckets | null {
-  const line = stdout.trim().split(/\r?\n/)[0]?.trim();
-  if (!line) return null;
-  const parts = line.split("|").map((p) => Number(p));
-  if (parts.length < 4 || parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
-  return { input: parts[0], output: parts[1], cacheRead: parts[2], cacheWrite: parts[3] };
+function usesExternalTranscripts(provider: string): boolean {
+  const normalized = provider.trim().toLowerCase();
+  return normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan" || normalized === "claude-code";
+}
+
+function escapeSqlLiteral(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+function escapeSqlLikePrefix(value: string): string {
+  return escapeSqlLiteral(value.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_"));
+}
+
+function parseSqliteModelRows(stdout: string): { total: TokenBuckets; byModel: Record<string, TokenBuckets> } | null {
+  const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return null;
+  const total: TokenBuckets = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const byModel: Record<string, TokenBuckets> = {};
+  let parsedAny = false;
+  for (const line of lines) {
+    const parts = line.split("|");
+    if (parts.length < 5) continue;
+    const model = parts[0]!.trim();
+    const input = Number(parts[1]);
+    const output = Number(parts[2]);
+    const cacheRead = Number(parts[3]);
+    const cacheWrite = Number(parts[4]);
+    if (![input, output, cacheRead, cacheWrite].every((n) => Number.isFinite(n) && n >= 0)) continue;
+    parsedAny = true;
+    total.input += input;
+    total.output += output;
+    total.cacheRead += cacheRead;
+    total.cacheWrite += cacheWrite;
+    const key = model.toLowerCase();
+    const existing = byModel[key];
+    if (existing) {
+      existing.input += input;
+      existing.output += output;
+      existing.cacheRead += cacheRead;
+      existing.cacheWrite += cacheWrite;
+    } else {
+      byModel[key] = { input, output, cacheRead, cacheWrite };
+    }
+  }
+  return parsedAny ? { total, byModel } : null;
+}
+
+function runSqliteQuery(dbPath: string, sql: string): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    execFile(
+      "sqlite3",
+      ["-readonly", "-cmd", ".timeout 1500", dbPath, sql],
+      { timeout: SQLITE_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolvePromise({ ok: false, stdout: "", stderr: stderr || error.message });
+          return;
+        }
+        resolvePromise({ ok: true, stdout, stderr });
+      },
+    );
+  });
+}
+
+function buildDeduplicatedSql(
+  provider: string,
+  windowStartSeconds: number,
+  options: { filePathPrefix?: string; excludeFilePath?: string },
+): string {
+  const winFilters = [
+    `timestamp >= ${windowStartSeconds}`,
+    `provider = '${provider}'`,
+    `LOWER(COALESCE(model, '')) NOT LIKE '%-free'`,
+    `LOWER(COALESCE(model, '')) NOT LIKE '%:free'`,
+  ];
+  if (options.filePathPrefix) {
+    winFilters.push(`file_path LIKE '${escapeSqlLikePrefix(options.filePathPrefix)}%' ESCAPE '\\'`);
+  }
+  if (options.excludeFilePath) {
+    winFilters.push(`file_path != '${escapeSqlLiteral(options.excludeFilePath)}'`);
+  }
+  return (
+    `WITH win AS MATERIALIZED (` +
+    `SELECT file_path, COALESCE(model, '') AS model, input, output, cache_read, cache_write ` +
+    `FROM telemetry_records WHERE ${winFilters.join(" AND ")}` +
+    `), dedup_files AS (` +
+    `SELECT path FROM (` +
+    `SELECT tf.path AS path, ` +
+    `ROW_NUMBER() OVER (PARTITION BY CASE WHEN tf.device IS NOT NULL AND tf.inode IS NOT NULL THEN tf.device || ':' || tf.inode ELSE tf.path END ORDER BY tf.path) AS rn_phys, ` +
+    `ROW_NUMBER() OVER (PARTITION BY CASE WHEN tf.source_session_id IS NOT NULL AND tf.source_session_id != '' THEN tf.source_session_id ELSE tf.path END ORDER BY tf.path) AS rn_sess ` +
+    `FROM telemetry_files tf WHERE tf.path IN (SELECT DISTINCT file_path FROM win)` +
+    `) WHERE rn_phys = 1 AND rn_sess = 1` +
+    `) ` +
+    `SELECT w.model, COALESCE(SUM(w.input),0), COALESCE(SUM(w.output),0), COALESCE(SUM(w.cache_read),0), COALESCE(SUM(w.cache_write),0) ` +
+    `FROM win w JOIN dedup_files f ON f.path = w.file_path GROUP BY w.model;`
+  );
+}
+
+function buildRecordsOnlySql(
+  provider: string,
+  windowStartSeconds: number,
+  options: { filePathPrefix?: string; excludeFilePath?: string },
+): string {
+  const filters = [
+    `timestamp >= ${windowStartSeconds}`,
+    `provider = '${provider}'`,
+    `LOWER(COALESCE(model, '')) NOT LIKE '%-free'`,
+    `LOWER(COALESCE(model, '')) NOT LIKE '%:free'`,
+  ];
+  if (options.filePathPrefix) {
+    filters.push(`file_path LIKE '${escapeSqlLikePrefix(options.filePathPrefix)}%' ESCAPE '\\'`);
+  }
+  if (options.excludeFilePath) {
+    filters.push(`file_path != '${escapeSqlLiteral(options.excludeFilePath)}'`);
+  }
+  return (
+    `SELECT COALESCE(model, ''), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0) ` +
+    `FROM telemetry_records WHERE ${filters.join(" AND ")} ` +
+    `GROUP BY COALESCE(model, '');`
+  );
 }
 
 /**
- * Query total tokens recorded in UltraTerm's read-only `telemetry.sqlite3` for a provider
- * inside `[windowStartSeconds, now]`. Strictly read-only, non-blocking, and bounded.
+ * Query UltraTerm's read-only `telemetry.sqlite3` asynchronously via `sqlite3` CLI.
+ * Deduplicates physical files (`device`, `inode`) and copied sessions (`source_session_id`),
+ * isolates per-account transcript trees when `filePathPrefix` is supplied, excludes free
+ * models (`*-free`), and groups by model so numerator and denominator can be weighted identically.
  */
-export function queryTelemetryWindowTokens(
+export async function queryTelemetryWindowUsage(query: TelemetryWindowQuery): Promise<TelemetryWindowUsage | null> {
+  if (!existsSync(query.dbPath) || query.providers.length === 0) return null;
+  const safeStart = Math.max(0, Math.floor(query.windowStartSeconds));
+  const safeProviders = query.providers
+    .map((p) => p.trim().toLowerCase())
+    .filter((p) => /^[a-z0-9._-]+$/.test(p));
+  if (safeProviders.length === 0) return null;
+
+  const excludedSelf = Boolean(query.excludeFilePath);
+
+  for (const prov of safeProviders) {
+    const dedupSql = buildDeduplicatedSql(prov, safeStart, {
+      filePathPrefix: query.filePathPrefix,
+      excludeFilePath: query.excludeFilePath,
+    });
+    let res = await runSqliteQuery(query.dbPath, dedupSql);
+    if (!res.ok && /no such (table|column)/i.test(res.stderr)) {
+      const fallbackSql = buildRecordsOnlySql(prov, safeStart, {
+        filePathPrefix: query.filePathPrefix,
+        excludeFilePath: query.excludeFilePath,
+      });
+      res = await runSqliteQuery(query.dbPath, fallbackSql);
+    }
+    if (!res.ok) continue;
+    const parsed = parseSqliteModelRows(res.stdout);
+    if (parsed && weightedTokens(parsed.total) > 0) {
+      return { total: parsed.total, byModel: parsed.byModel, excludedSelf };
+    }
+  }
+  return null;
+}
+
+/** Backwards-compatible aggregate token query wrapper around `queryTelemetryWindowUsage`. */
+export async function queryTelemetryWindowTokens(
   dbPath: string,
   providers: readonly string[],
   windowStartSeconds: number,
+  options: { filePathPrefix?: string; excludeFilePath?: string } = {},
 ): Promise<TokenBuckets | null> {
-  return new Promise((resolvePromise) => {
-    if (!dbPath || !existsSync(dbPath) || providers.length === 0) {
-      resolvePromise(null);
-      return;
-    }
-    const safeStart = Math.max(0, Math.floor(windowStartSeconds));
-    const safeProviders = providers
-      .map((p) => p.replace(/[^a-z0-9_.-]/gi, ""))
-      .filter(Boolean);
-    if (safeProviders.length === 0) {
-      resolvePromise(null);
-      return;
-    }
-
-    // Query candidate providers in priority order; pick the first non-empty bucket to avoid double-counting.
-    const tryIndex = (idx: number) => {
-      if (idx >= safeProviders.length) {
-        resolvePromise(null);
-        return;
-      }
-      const prov = safeProviders[idx];
-      const sql =
-        `SELECT COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0) ` +
-        `FROM telemetry_records WHERE timestamp >= ${safeStart} AND provider = '${prov}';`;
-      execFile(
-        "sqlite3",
-        ["-readonly", "-cmd", ".timeout 500", dbPath, sql],
-        { timeout: SQLITE_TIMEOUT_MS, maxBuffer: 16 * 1024 },
-        (error, stdout) => {
-          if (error) {
-            tryIndex(idx + 1);
-            return;
-          }
-          const parsed = parseSqliteTokenRow(stdout);
-          if (parsed && weightedTokens(parsed) > 0) {
-            resolvePromise(parsed);
-            return;
-          }
-          tryIndex(idx + 1);
-        },
-      );
-    };
-    tryIndex(0);
+  const usage = await queryTelemetryWindowUsage({
+    dbPath,
+    providers,
+    windowStartSeconds,
+    filePathPrefix: options.filePathPrefix,
+    excludeFilePath: options.excludeFilePath,
   });
+  return usage?.total ?? null;
 }
 
 export interface ProratedSpendTrackerOptions {
@@ -481,16 +902,26 @@ export interface ProratedSpendTrackerOptions {
   refreshIntervalMs?: number;
   now?: () => number;
   onUpdate?: () => void;
+  queryWindowUsage?: (query: TelemetryWindowQuery) => Promise<TelemetryWindowUsage | null>;
+  /** Legacy hook kept for unit tests that supply only aggregate window token totals. */
   queryWindowTokens?: (dbPath: string, providers: readonly string[], windowStartSeconds: number) => Promise<TokenBuckets | null>;
+}
+
+export interface ProratedEstimateOptions {
+  sessionByModel?: Record<string, TokenBuckets>;
+  activeModel?: string;
+  sessionFile?: string;
+  modelCostRates?: (modelId: string) => ModelCostRates | undefined;
 }
 
 interface CachedProviderState {
   provider: string;
   plan?: PlanPriceConfig;
   account?: string;
+  accountConfigDir?: string;
   quota: QuotaWindowReading | null;
   windowStart: number;
-  windowTokens: TokenBuckets | null;
+  windowUsage: TelemetryWindowUsage | null;
   lastRefreshMs: number;
   inFlight: boolean;
   baselineResetsAt?: number | null;
@@ -499,7 +930,7 @@ interface CachedProviderState {
 
 /**
  * Non-blocking, read-only tracker that caches configured plan pricing, live quota
- * snapshots, and UltraTerm window token totals so `render()` stays 100% synchronous.
+ * snapshots, and deduplicated UltraTerm window usage so `render()` stays 100% synchronous.
  */
 export class ProratedSpendTracker {
   private readonly homeDir: string;
@@ -510,7 +941,7 @@ export class ProratedSpendTracker {
   private readonly refreshIntervalMs: number;
   private readonly now: () => number;
   private readonly onUpdate?: () => void;
-  private readonly queryTokens: (dbPath: string, providers: readonly string[], windowStartSeconds: number) => Promise<TokenBuckets | null>;
+  private readonly queryUsage: (query: TelemetryWindowQuery) => Promise<TelemetryWindowUsage | null>;
   private readonly cache = new Map<string, CachedProviderState>();
   private disposed = false;
 
@@ -523,7 +954,17 @@ export class ProratedSpendTracker {
     this.refreshIntervalMs = options.refreshIntervalMs ?? DEFAULT_REFRESH_MS;
     this.now = options.now ?? Date.now;
     this.onUpdate = options.onUpdate;
-    this.queryTokens = options.queryWindowTokens ?? queryTelemetryWindowTokens;
+    if (options.queryWindowUsage) {
+      this.queryUsage = options.queryWindowUsage;
+    } else if (options.queryWindowTokens) {
+      const legacy = options.queryWindowTokens;
+      this.queryUsage = async (query) => {
+        const total = await legacy(query.dbPath, query.providers, query.windowStartSeconds);
+        return total ? { total, byModel: {}, excludedSelf: false } : null;
+      };
+    } else {
+      this.queryUsage = queryTelemetryWindowUsage;
+    }
   }
 
   private refreshSyncMetadata(provider: string): CachedProviderState {
@@ -535,7 +976,7 @@ export class ProratedSpendTracker {
       spendFile: this.spendFile,
       overlayFile: this.overlayFile,
     });
-    const { plan, account } = resolvePlanForProvider(key, plans, {
+    const { plan, account, accountConfigDir } = resolvePlanForProvider(key, plans, {
       homeDir: this.homeDir,
       env: this.env,
     });
@@ -550,9 +991,10 @@ export class ProratedSpendTracker {
       provider: key,
       plan,
       account,
+      accountConfigDir,
       quota,
       windowStart,
-      windowTokens: existing && Math.abs(existing.windowStart - windowStart) <= 60 ? existing.windowTokens : null,
+      windowUsage: existing && Math.abs(existing.windowStart - windowStart) <= 60 ? existing.windowUsage : null,
       lastRefreshMs: nowMs,
       inFlight: existing?.inFlight ?? false,
       baselineResetsAt: quota ? (quota.resetsAt ?? null) : existing?.baselineResetsAt,
@@ -564,29 +1006,45 @@ export class ProratedSpendTracker {
     return state;
   }
 
-  /** Trigger a bounded background refresh of plan config, quota snapshot, and window tokens. */
-  refresh(provider: string, force = false): void {
+  /** Trigger a bounded background refresh of plan config, quota snapshot, and window usage. */
+  refresh(provider: string, force = false, sessionFile?: string): void {
     if (this.disposed || !provider) return;
     const key = provider.trim().toLowerCase();
     const nowMs = this.now();
     const existing = this.cache.get(key);
-    if (!force && existing && nowMs - existing.lastRefreshMs < this.refreshIntervalMs) return;
+    if (existing) {
+      const elapsed = nowMs - existing.lastRefreshMs;
+      if (!force && elapsed < this.refreshIntervalMs) return;
+      if (force && elapsed < MIN_FORCED_REFRESH_MS) return;
+    }
 
     const state = this.refreshSyncMetadata(key);
     if (!state.plan || !state.quota || state.inFlight) return;
     if (typeof state.plan.allowanceCredits === "number" && state.plan.allowanceCredits > 0) return;
 
     state.inFlight = true;
-    const targetWindowStart = state.windowStart;
-    void this.queryTokens(this.telemetryDbPath, telemetryProvidersFor(key), targetWindowStart)
-      .then((tokens) => {
+    const filePathPrefix = key === "claude-code" && state.accountConfigDir
+      ? `${join(state.accountConfigDir, "projects")}/`
+      : undefined;
+    const excludeFilePath = !usesExternalTranscripts(key) && sessionFile
+      ? canonicalDir(sessionFile)
+      : undefined;
+
+    void this.queryUsage({
+      dbPath: this.telemetryDbPath,
+      providers: telemetryProvidersFor(key),
+      windowStartSeconds: state.windowStart,
+      filePathPrefix,
+      excludeFilePath,
+    })
+      .then((usage) => {
         const current = this.cache.get(key);
         if (!current || this.disposed) return;
         current.inFlight = false;
-        if (tokens) {
-          const prevWeighted = current.windowTokens ? weightedTokens(current.windowTokens) : -1;
-          const nextWeighted = weightedTokens(tokens);
-          current.windowTokens = tokens;
+        if (usage) {
+          const prevWeighted = current.windowUsage ? weightedTokens(current.windowUsage.total) : -1;
+          const nextWeighted = weightedTokens(usage.total);
+          current.windowUsage = usage;
           if (Math.abs(nextWeighted - prevWeighted) > 0) {
             this.onUpdate?.();
           }
@@ -598,13 +1056,20 @@ export class ProratedSpendTracker {
       });
   }
 
-  /** Synchronously estimate this session's prorated USD spend from cached metadata (refreshed every 30 s; sqlite window query runs asynchronously). */
-  estimate(provider: string, sessionTokens: TokenBuckets): ProratedSpendResult | null {
+  /** Synchronously estimate this session's prorated USD spend from cached metadata (refreshed asynchronously). */
+  estimate(
+    provider: string,
+    sessionTokens: TokenBuckets,
+    options: ProratedEstimateOptions = {},
+  ): ProratedSpendResult | null {
     if (this.disposed || !provider) return null;
+    if (options.activeModel && isFreeModelId(options.activeModel)) {
+      return { usd: 0, method: "zero" };
+    }
     const key = provider.trim().toLowerCase();
     let state = this.cache.get(key);
     if (!state || this.now() - state.lastRefreshMs >= this.refreshIntervalMs) {
-      this.refresh(key, !state);
+      this.refresh(key, !state, options.sessionFile);
       state = this.cache.get(key);
     }
     if (!state) return null;
@@ -612,7 +1077,10 @@ export class ProratedSpendTracker {
       plan: state.plan,
       quota: state.quota,
       sessionTokens,
-      windowTokens: state.windowTokens,
+      sessionByModel: options.sessionByModel,
+      activeModel: options.activeModel,
+      windowUsage: state.windowUsage,
+      modelCostRates: options.modelCostRates,
       baselineUsedPercent: state.baselineUsedPercent,
       nowSeconds: Math.floor(this.now() / 1000),
     });

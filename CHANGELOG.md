@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.49.2 — 2026-12-01
+
+- **Google AI Plan extension loader fix (`extensions/google-ai-plan/pi-ai-subpath.ts`, `vendor/callback-server.ts`, `google-interactions.ts`):** Resolved internal `@earendil-works/pi-ai` dist subpaths via `createRequire` instead of static subpath imports that Pi 1.0.4's jiti `@earendil-works/pi-ai -> dist/compat.js` prefix alias rewrote into broken paths, eliminating the startup extension load error. Added a real Pi `DefaultResourceLoader` regression test (`test/extension-loader.test.ts`) verifying every extension in `package.json` loads with zero errors.
+- **Accurate prorated subscription spend without `~` prefix (`src/tui/prorated-spend.ts`, `src/tui/render.ts`, `extensions/statusline.ts`):**
+  - Removed the `~` prefix on prorated plan spend in the companion footer (`$0.036` instead of `~$0.036`).
+  - Deduplicated `telemetry.sqlite3` window queries by physical file (`device`, `inode`) and `source_session_id` using a timestamp-first `MATERIALIZED` CTE (~20 ms on multi-GB telemetry DBs), eliminating symlink/copy double-counting.
+  - Isolated per-account Claude Code pools to `<configDir>/projects/` so multi-account setups never pool separate subscriptions or double-count Pi session logs, excluded `-free` / `:free` routes from both session proration and paid-plan denominators, added zero-lag self-exclusion for Pi-indexed pools, added model-aware API reference weighting across mixed tiers, and required explicit operator-configured `creditRates` (with optional UTC off-peak multiplier) for credit-allowance plans.
+
 ## 0.49.1 (2026-12-01)
 
 ### Fixed

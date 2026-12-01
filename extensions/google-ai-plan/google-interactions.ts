@@ -21,13 +21,28 @@ import type {
 	TextContent,
 	TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { formatProviderError, normalizeProviderError } from "@earendil-works/pi-ai/utils/error-body";
+import { requirePiAiSubpath } from "./pi-ai-subpath.ts";
+import type { formatProviderError as FormatProviderError, normalizeProviderError as NormalizeProviderError } from "@earendil-works/pi-ai/utils/error-body";
+const { formatProviderError, normalizeProviderError } = requirePiAiSubpath<{
+	formatProviderError: typeof FormatProviderError;
+	normalizeProviderError: typeof NormalizeProviderError;
+}>("utils/error-body.js");
 import { createAssistantMessageEventStream, type AssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { headersToRecord, providerHeadersToRecord } from "@earendil-works/pi-ai/utils/headers";
+import type { headersToRecord as HeadersToRecord, providerHeadersToRecord as ProviderHeadersToRecord } from "@earendil-works/pi-ai/utils/headers";
+const { headersToRecord, providerHeadersToRecord } = requirePiAiSubpath<{
+	headersToRecord: typeof HeadersToRecord;
+	providerHeadersToRecord: typeof ProviderHeadersToRecord;
+}>("utils/headers.js");
 import { identityHeaders } from "./identity.ts";
 import { parseToolCallArguments } from "./vendor/streaming-json.ts";
-import { retryProviderRequest } from "@earendil-works/pi-ai/utils/provider-retry";
-import { sanitizeSurrogates } from "@earendil-works/pi-ai/utils/sanitize-unicode";
+import type { retryProviderRequest as RetryProviderRequest } from "@earendil-works/pi-ai/utils/provider-retry";
+const { retryProviderRequest } = requirePiAiSubpath<{
+	retryProviderRequest: typeof RetryProviderRequest;
+}>("utils/provider-retry.js");
+import type { sanitizeSurrogates as SanitizeSurrogates } from "@earendil-works/pi-ai/utils/sanitize-unicode";
+const { sanitizeSurrogates } = requirePiAiSubpath<{
+	sanitizeSurrogates: typeof SanitizeSurrogates;
+}>("utils/sanitize-unicode.js");
 import { SseDecoder } from "./vendor/sse.ts";
 import { ToolCallArgumentsStream } from "./vendor/streaming-json.ts";
 import { getSystemMessageText } from "@earendil-works/pi-ai";
@@ -37,11 +52,20 @@ import {
 	getInitialSystemMessage,
 	withoutInitialSystemMessage,
 } from "@earendil-works/pi-ai";
-import { getJsonSchemaToolParameters } from "@earendil-works/pi-ai/api/constrained-sampling";
+import type { getJsonSchemaToolParameters as GetJsonSchemaToolParameters } from "@earendil-works/pi-ai/api/constrained-sampling";
+const { getJsonSchemaToolParameters } = requirePiAiSubpath<{
+	getJsonSchemaToolParameters: typeof GetJsonSchemaToolParameters;
+}>("api/constrained-sampling.js");
 import { classifyGoogleInteractionsError } from "./google-interactions-errors.ts";
 import { type ResolvedGoogleThinkingLevel, resolveGoogleThinkingLevel } from "./thinking.ts";
-import { buildBaseOptions } from "@earendil-works/pi-ai/api/simple-options";
-import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
+import type { buildBaseOptions as BuildBaseOptions } from "@earendil-works/pi-ai/api/simple-options";
+const { buildBaseOptions } = requirePiAiSubpath<{
+	buildBaseOptions: typeof BuildBaseOptions;
+}>("api/simple-options.js");
+import type { transformMessages as TransformMessages } from "@earendil-works/pi-ai/api/transform-messages";
+const { transformMessages } = requirePiAiSubpath<{
+	transformMessages: typeof TransformMessages;
+}>("api/transform-messages.js");
 
 export interface GoogleInteractionsOptions extends StreamOptions {
 	toolChoice?: "auto" | "none" | "any";

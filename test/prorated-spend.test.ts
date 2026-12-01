@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,13 +8,16 @@ import {
   ProratedSpendTracker,
   WEEK_SECONDS,
   computeProratedSessionSpend,
+  isFreeModelId,
   loadConfiguredPlans,
+  queryTelemetryWindowUsage,
   readQuotaWindow,
   resolvePlanForProvider,
   weightedTokens,
   windowPriceUsd,
   type PlanPriceConfig,
 } from "../src/tui/prorated-spend.ts";
+import { collectUsage } from "../src/tui/render.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -46,8 +50,6 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
       resetsAt: now + 3 * 86_400,
       capturedAt: now - 30,
     };
-    // 10% of $45.995893 = $4.599589 across the whole window.
-    // Session is 10% of the window's weighted tokens -> $0.459959.
     const sessionTokens = { input: 100_000, output: 10_000, cacheRead: 500_000, cacheWrite: 0 };
     const windowTokens = { input: 1_000_000, output: 100_000, cacheRead: 5_000_000, cacheWrite: 0 };
     const result = computeProratedSessionSpend({
@@ -61,6 +63,68 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
     expect(result!.method).toBe("window-share");
     expect(result!.sessionShare).toBeCloseTo(0.1, 6);
     expect(result!.usd).toBeCloseTo(0.459959, 4);
+  });
+
+  it("weights mixed model tiers by API reference rates when all pool models have rates", () => {
+    const now = 1_796_120_000;
+    const plan: PlanPriceConfig = { provider: "sub-plan", priceUsd: 200, billingMonths: 1 };
+    const quota = {
+      usedPercent: 10,
+      windowSeconds: WEEK_SECONDS,
+      resetsAt: now + 3 * 86_400,
+      capturedAt: now - 30,
+    };
+    // Session ran 100k input on a heavy model ($10/1M), while window also has 900k input on a light model ($1/1M).
+    // Raw unweighted tokens would give 10% share; API-equivalent weighting gives $1.00 / ($1.00 + $0.90) = 52.63%.
+    const rates = (modelId: string) => {
+      if (modelId === "model-heavy") return { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 };
+      if (modelId === "model-light") return { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 };
+      return undefined;
+    };
+    const res = computeProratedSessionSpend({
+      plan,
+      quota,
+      sessionTokens: { input: 100_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+      sessionByModel: { "model-heavy": { input: 100_000, output: 0, cacheRead: 0, cacheWrite: 0 } },
+      windowUsage: {
+        total: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+        byModel: {
+          "model-heavy": { input: 100_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+          "model-light": { input: 900_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+        },
+        excludedSelf: false,
+      },
+      modelCostRates: rates,
+      nowSeconds: now,
+    });
+    expect(res?.method).toBe("window-share");
+    expect(res?.sessionShare).toBeCloseTo(1.0 / 1.9, 5);
+    expect(res?.usd).toBeCloseTo(4.599589 * (1.0 / 1.9), 4);
+  });
+
+  it("adds live session tokens when SQLite excluded the active session file (zero-lag Pi-indexed pool)", () => {
+    const now = 1_796_120_000;
+    const plan: PlanPriceConfig = { provider: "opencode-go", priceUsd: 10, billingMonths: 1 };
+    const quota = {
+      usedPercent: 20,
+      windowSeconds: WEEK_SECONDS,
+      resetsAt: now + 3 * 86_400,
+      capturedAt: now - 30,
+    };
+    const res = computeProratedSessionSpend({
+      plan,
+      quota,
+      sessionTokens: { input: 100_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+      windowUsage: {
+        total: { input: 100_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+        byModel: {},
+        excludedSelf: true,
+      },
+      nowSeconds: now,
+    });
+    // Pool is 100k (other sessions) + 100k (this session) = 200k -> 50% share (not 100%)
+    expect(res?.method).toBe("window-share");
+    expect(res?.sessionShare).toBeCloseTo(0.5, 6);
   });
 
   it("falls back to quota-delta when window telemetry is absent, and returns null when stale or unpriced", () => {
@@ -82,7 +146,6 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
     expect(delta?.method).toBe("quota-delta");
     expect(delta?.usd).toBeCloseTo(0.005 * (200 * WEEK_SECONDS / AVERAGE_MONTH_SECONDS), 5);
 
-    // Zero quota delta with nonzero session tokens and no window telemetry -> honest null (never false $0.000)
     expect(computeProratedSessionSpend({
       plan,
       quota,
@@ -91,7 +154,6 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
       nowSeconds: now,
     })).toBeNull();
 
-    // Stale snapshot (> 6h old) -> honest null
     expect(computeProratedSessionSpend({
       plan,
       quota: { ...quota, capturedAt: now - 7 * 3_600 },
@@ -100,7 +162,6 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
       nowSeconds: now,
     })).toBeNull();
 
-    // Short 5h secondary throttle is never priced as a governing entitlement
     expect(computeProratedSessionSpend({
       plan,
       quota: { ...quota, windowSeconds: 5 * 3_600 },
@@ -109,7 +170,6 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
       nowSeconds: now,
     })).toBeNull();
 
-    // Unconfigured plan -> honest null
     expect(computeProratedSessionSpend({
       plan: null,
       quota,
@@ -118,19 +178,165 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
     })).toBeNull();
   });
 
-  it("prices credit-based subscriptions from configured price and allowance", () => {
-    const plan: PlanPriceConfig = {
+  it("prices credit-based plans using configured creditRates (with off-peak discount) and returns null without rates", () => {
+    const tokens = { input: 100_000, output: 10_000, cacheRead: 1_000_000, cacheWrite: 0 };
+    const planWithoutRates: PlanPriceConfig = {
       provider: "credit-plan",
       priceUsd: 100,
       billingMonths: 1,
-      allowanceCredits: 10_000_000,
+      allowanceCredits: 82_000_000_000,
     };
-    const tokens = { input: 500_000, output: 100_000, cacheRead: 0, cacheWrite: 0 };
-    // weighted = 500k + 500k = 1M credits = 10% of 10M allowance = $10
-    expect(weightedTokens(tokens)).toBe(1_000_000);
-    const res = computeProratedSessionSpend({ plan, sessionTokens: tokens });
-    expect(res?.method).toBe("credits");
-    expect(res?.usd).toBeCloseTo(10, 6);
+    // Without explicit creditRates, never fabricate a 100x-off raw-token estimate.
+    expect(computeProratedSessionSpend({
+      plan: planWithoutRates,
+      sessionTokens: tokens,
+      activeModel: "fast-model",
+    })).toBeNull();
+
+    const planWithRates: PlanPriceConfig = {
+      ...planWithoutRates,
+      creditRates: {
+        "fast-model": {
+          input: 100,
+          cacheRead: 2,
+          output: 200,
+          offPeakMultiplier: 0.8,
+          offPeakStartHourUtc: 16,
+          offPeakEndHourUtc: 24,
+        },
+      },
+    };
+    // Credits = 100k*100 + 1M*2 + 10k*200 = 10M + 2M + 2M = 14M credits
+    const peakTs = Date.UTC(2026, 11, 1, 10, 0, 0) / 1000;
+    const peak = computeProratedSessionSpend({
+      plan: planWithRates,
+      sessionTokens: tokens,
+      activeModel: "fast-model",
+      nowSeconds: peakTs,
+    });
+    expect(peak?.method).toBe("credits");
+    expect(peak?.usd).toBeCloseTo((14_000_000 / 82_000_000_000) * 100, 8);
+
+    const offPeakTs = Date.UTC(2026, 11, 1, 20, 0, 0) / 1000;
+    const offPeak = computeProratedSessionSpend({
+      plan: planWithRates,
+      sessionTokens: tokens,
+      activeModel: "fast-model",
+      nowSeconds: offPeakTs,
+    });
+    expect(offPeak?.method).toBe("credits");
+    expect(offPeak?.usd).toBeCloseTo(peak!.usd * 0.8, 8);
+  });
+
+  it("deduplicates symlinked files and copied sessions, isolates account paths, and excludes free models in SQLite", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "steak-sqlite-"));
+    dirs.push(dir);
+    const dbPath = join(dir, "telemetry.sqlite3");
+
+    const sql = `
+      CREATE TABLE telemetry_files (
+        path TEXT PRIMARY KEY,
+        source_session_id TEXT,
+        device INTEGER,
+        inode INTEGER
+      );
+      CREATE TABLE telemetry_records (
+        file_path TEXT NOT NULL,
+        record_index INTEGER NOT NULL,
+        timestamp INTEGER NOT NULL,
+        model TEXT,
+        input INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL,
+        cache_write INTEGER NOT NULL,
+        provider TEXT,
+        PRIMARY KEY (file_path, record_index)
+      );
+      -- Symlinked physical file (same device=1, inode=100) indexed under two paths
+      INSERT INTO telemetry_files VALUES ('/home/u/.pi/agent/sessions/s1.jsonl', 'sess-1', 1, 100);
+      INSERT INTO telemetry_files VALUES ('/home/u/.ultraterm/provider-accounts/s1.jsonl', 'sess-1', 1, 100);
+      INSERT INTO telemetry_records VALUES ('/home/u/.pi/agent/sessions/s1.jsonl', 0, 1796110000, 'paid-model', 1000, 200, 5000, 0, 'opencode-go');
+      INSERT INTO telemetry_records VALUES ('/home/u/.ultraterm/provider-accounts/s1.jsonl', 0, 1796110000, 'paid-model', 1000, 200, 5000, 0, 'opencode-go');
+      -- Free model rows on same provider must be excluded from paid pool
+      INSERT INTO telemetry_records VALUES ('/home/u/.pi/agent/sessions/s1.jsonl', 1, 1796110010, 'trial-free', 999999, 999999, 999999, 0, 'opencode-go');
+      -- Active session file excluded via excludeFilePath
+      INSERT INTO telemetry_files VALUES ('/home/u/.pi/agent/sessions/self.jsonl', 'sess-self', 1, 101);
+      INSERT INTO telemetry_records VALUES ('/home/u/.pi/agent/sessions/self.jsonl', 0, 1796110020, 'paid-model', 500, 100, 0, 0, 'opencode-go');
+      -- Multi-account isolation for Claude projects dirs + Pi duplicate
+      INSERT INTO telemetry_files VALUES ('/home/u/.claude/projects/p1/a.jsonl', 'c-1', 1, 200);
+      INSERT INTO telemetry_files VALUES ('/home/u/.claude-b/projects/p1/b.jsonl', 'c-2', 1, 201);
+      INSERT INTO telemetry_files VALUES ('/home/u/.pi/agent/sessions/c-pi.jsonl', 'c-3', 1, 202);
+      INSERT INTO telemetry_records VALUES ('/home/u/.claude/projects/p1/a.jsonl', 0, 1796110000, 'tier-pro', 4000, 500, 20000, 100, 'claude-code');
+      INSERT INTO telemetry_records VALUES ('/home/u/.claude-b/projects/p1/b.jsonl', 0, 1796110000, 'tier-pro', 9000, 900, 90000, 0, 'claude-code');
+      INSERT INTO telemetry_records VALUES ('/home/u/.pi/agent/sessions/c-pi.jsonl', 0, 1796110000, 'tier-pro', 4000, 500, 20000, 100, 'claude-code');
+    `;
+    execFileSync("sqlite3", [dbPath, sql]);
+
+    const goUsage = await queryTelemetryWindowUsage({
+      dbPath,
+      providers: ["opencode-go"],
+      windowStartSeconds: 1796100000,
+      excludeFilePath: "/home/u/.pi/agent/sessions/self.jsonl",
+    });
+    expect(goUsage).not.toBeNull();
+    expect(goUsage!.excludedSelf).toBe(true);
+    // Symlink duplicate collapsed to 1x, free model excluded, self excluded!
+    expect(goUsage!.total).toEqual({ input: 1000, output: 200, cacheRead: 5000, cacheWrite: 0 });
+    expect(goUsage!.byModel["paid-model"]).toEqual({ input: 1000, output: 200, cacheRead: 5000, cacheWrite: 0 });
+    expect(goUsage!.byModel["trial-free"]).toBeUndefined();
+
+    const claudePrimary = await queryTelemetryWindowUsage({
+      dbPath,
+      providers: ["claude-code"],
+      windowStartSeconds: 1796100000,
+      filePathPrefix: "/home/u/.claude/projects/",
+    });
+    expect(claudePrimary).not.toBeNull();
+    // Only primary account's projects dir; excludes claude-b AND pi duplicate!
+    expect(claudePrimary!.total).toEqual({ input: 4000, output: 500, cacheRead: 20000, cacheWrite: 100 });
+  });
+
+  it("collectUsage excludes free models from plan totals and separates per-provider plan buckets", () => {
+    expect(isFreeModelId("model-free")).toBe(true);
+    expect(isFreeModelId("vendor/model:free")).toBe(true);
+    expect(isFreeModelId("model-pro")).toBe(false);
+
+    const usage = collectUsage([
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "opencode-go",
+          model: "trial-free",
+          usage: { input: 50_000, output: 5_000, cacheRead: 100_000, cost: { total: 0 } },
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "agy",
+          model: "tier-high",
+          usage: { input: 10_000, output: 2_000, cacheRead: 30_000, cost: { total: 0 } },
+        },
+      },
+    ]);
+    expect(usage.planInput).toBe(10_000);
+    expect(usage.planOutput).toBe(2_000);
+    expect(usage.planCacheRead).toBe(30_000);
+    expect(usage.planByProvider?.["opencode-go"]).toBeUndefined();
+    expect(usage.planByProvider?.["agy"]?.total).toEqual({
+      input: 10_000,
+      output: 2_000,
+      cacheRead: 30_000,
+      cacheWrite: 0,
+    });
+    expect(usage.planByProvider?.["agy"]?.byModel["tier-high"]).toEqual({
+      input: 10_000,
+      output: 2_000,
+      cacheRead: 30_000,
+      cacheWrite: 0,
+    });
   });
 
   it("loads spend.json plus spend-plans.json overlay and resolves accounts neutrally", () => {
@@ -176,16 +382,17 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
 
     const plans = loadConfiguredPlans({ homeDir: home });
     expect(resolvePlanForProvider("agy", plans, { homeDir: home }).plan?.priceUsd).toBe(200);
-    expect(resolvePlanForProvider("claude-code", plans, {
+    const team2 = resolvePlanForProvider("claude-code", plans, {
       homeDir: home,
       env: { CLAUDE_CONFIG_DIR: join(home, ".claude-team-2") },
-    }).plan?.priceUsd).toBe(100);
+    });
+    expect(team2.plan?.priceUsd).toBe(100);
+    expect(team2.accountConfigDir).toContain(".claude-team-2");
 
     const quota = readQuotaWindow("agy", { homeDir: home });
     expect(quota?.usedPercent).toBe(8.5);
     expect(quota?.windowSeconds).toBe(WEEK_SECONDS);
 
-    // Unsupported/free or signed-out account snapshots return null instead of bogus $0.000
     writeFileSync(join(home, ".ultraterm", "provider-accounts", "usage", "codex-primary.json"), JSON.stringify({
       signedIn: true,
       quota: "unsupported",
@@ -228,8 +435,11 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
 
     const est = tracker.estimate("agy", { input: 200_000, output: 0, cacheRead: 0, cacheWrite: 0 });
     expect(est?.method).toBe("window-share");
-    // 10% of 10% of $45.995893 = $0.459959
     expect(est?.usd).toBeCloseTo(0.459959, 4);
+    // Free model short-circuits to $0 without charging paid plan quota
+    const freeEst = tracker.estimate("agy", { input: 200_000, output: 0, cacheRead: 0, cacheWrite: 0 }, { activeModel: "sample-free" });
+    expect(freeEst?.method).toBe("zero");
+    expect(freeEst?.usd).toBe(0);
     tracker.dispose();
   });
 });

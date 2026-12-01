@@ -6,7 +6,11 @@
  */
 
 import { createServer, type ServerResponse } from "node:http";
-import { oauthErrorHtml, oauthSuccessHtml } from "@earendil-works/pi-ai/utils/oauth-page";
+import { requirePiAiSubpath } from "../pi-ai-subpath.ts";
+const { oauthErrorHtml, oauthSuccessHtml } = requirePiAiSubpath<{
+	oauthErrorHtml: (message: string, details?: string) => string;
+	oauthSuccessHtml: (message: string) => string;
+}>("utils/oauth-page.js");
 import type { ProviderAuthInteraction } from "@earendil-works/pi-ai";
 
 export interface OAuthCallbackServerOptions<T> {

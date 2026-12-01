@@ -8,6 +8,7 @@ import {
   truncatePlain,
 } from "./format.ts";
 import { statusPresentation, type CompanionState, type StatusTone } from "./model.ts";
+import { isFreeModelId, type TokenBuckets } from "./prorated-spend.ts";
 
 export interface SemanticPalette {
   accent(text: string): string;
@@ -49,6 +50,11 @@ export interface UsageTotals {
   planCacheRead?: number;
   planCacheWrite?: number;
   planOccupancyFallback?: number;
+  /** Per-provider and per-model zero-cost flat-plan token buckets (excludes free models). */
+  planByProvider?: Record<string, {
+    total: TokenBuckets;
+    byModel: Record<string, TokenBuckets>;
+  }>;
 }
 
 export interface ContextSnapshot {
@@ -140,7 +146,10 @@ export function collectUsage(entries: readonly unknown[]): UsageTotals {
       }
       if (item.message?.role === "assistant") {
         total.requests = (total.requests ?? 0) + 1;
-        if (usageCost(item.message.usage) === 0) {
+        const msgMeta = item.message as { provider?: unknown; model?: unknown };
+        const msgModel = typeof msgMeta.model === "string" ? msgMeta.model.trim() : "";
+        const msgProvider = typeof msgMeta.provider === "string" ? msgMeta.provider.trim().toLowerCase() : "";
+        if (usageCost(item.message.usage) === 0 && !isFreeModelId(msgModel)) {
           total.planRequests = (total.planRequests ?? 0) + 1;
           const u = item.message.usage as {
             input?: unknown;
@@ -154,13 +163,36 @@ export function collectUsage(entries: readonly unknown[]): UsageTotals {
             const pOut = finite(u.output);
             const pRead = finite(u.cacheRead);
             const pWrite = finite(u.cacheWrite);
+            const reported = pIn === 0 && pOut === 0 && pRead === 0 && pWrite === 0 ? finite(u.totalTokens) : 0;
             total.planInput = (total.planInput ?? 0) + pIn;
             total.planOutput = (total.planOutput ?? 0) + pOut;
             total.planCacheRead = (total.planCacheRead ?? 0) + pRead;
             total.planCacheWrite = (total.planCacheWrite ?? 0) + pWrite;
-            if (pIn === 0 && pOut === 0 && pRead === 0 && pWrite === 0) {
-              const reported = finite(u.totalTokens);
-              if (reported > 0) total.planOccupancyFallback = Math.max(total.planOccupancyFallback ?? 0, reported);
+            if (reported > 0) total.planOccupancyFallback = Math.max(total.planOccupancyFallback ?? 0, reported);
+            if (msgProvider) {
+              total.planByProvider ??= {};
+              const provBucket = total.planByProvider[msgProvider] ??= {
+                total: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                byModel: {},
+              };
+              provBucket.total.input += pIn;
+              provBucket.total.output += pOut;
+              provBucket.total.cacheRead += pRead;
+              provBucket.total.cacheWrite += pWrite;
+              if (reported > 0) {
+                provBucket.total.occupancyFallback = Math.max(provBucket.total.occupancyFallback ?? 0, reported);
+              }
+              const modelKey = msgModel.toLowerCase();
+              if (modelKey) {
+                const mBucket = provBucket.byModel[modelKey] ??= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+                mBucket.input += pIn;
+                mBucket.output += pOut;
+                mBucket.cacheRead += pRead;
+                mBucket.cacheWrite += pWrite;
+                if (reported > 0) {
+                  mBucket.occupancyFallback = Math.max(mBucket.occupancyFallback ?? 0, reported);
+                }
+              }
             }
           }
         }
@@ -377,7 +409,7 @@ function composerMetrics(
       ? snapshot.proratedCost
       : null;
     if (prorated !== null) {
-      metrics.push({ text: `~${formatDollars(prorated + cost)}`, paint: palette.muted });
+      metrics.push({ text: formatDollars(prorated + cost), paint: palette.muted });
       return metrics;
     }
     if (cost > 0) {

@@ -66,7 +66,8 @@ describe("flat-plan routes show plan usage instead of $0.000", () => {
   it("shows prorated USD spend on a plan route when available and falls back to plain plan without $0.000", () => {
     for (const width of WIDTHS) {
       const priced = rowsAt(width, snapshot({ planRoute: true, proratedCost: 0.039 })).join("\n");
-      expect(priced, `${width}`).toContain("~$0.039");
+      expect(priced, `${width}`).toContain("$0.039");
+      expect(priced, `${width}`).not.toContain("~$");
       expect(priced, `${width}`).not.toMatch(/plan \d+\s*req/i);
 
       const unpriced = rowsAt(width, snapshot({ planRoute: true, proratedCost: null })).join("\n");
@@ -188,6 +189,7 @@ describe("plan classification reuses subscriptionRouteChecks", () => {
     expect(unpricedOut).toContain("$0.420");
     expect(unpricedOut).not.toMatch(/plan \d+\s*req/i);
     const pricedOut = rowsAt(140, snapshot({ planRoute: true, proratedCost: 0.039, usage: mixed })).join("\n");
-    expect(pricedOut).toContain("~$0.459");
+    expect(pricedOut).toContain("$0.459");
+    expect(pricedOut).not.toContain("~$");
   });
 });
