@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeAcpSession, getAcpSession, resetAcpSessions } from "../../extensions/agy/acp/session.ts";
+import { streamAgyAcp } from "../../extensions/agy/acp/stream.ts";
 import { createAgyProvider } from "../../extensions/agy/provider.ts";
 import { createUltratermSubagentsExtension } from "../../extensions/ultraterm-subagents.ts";
 import { parseRoutingConfig, RoutingConfigError, setRoutingConfigOverride } from "../../src/routing-config.ts";
@@ -93,6 +94,29 @@ describe("Antigravity ACP per-session isolation for concurrent USAP workers", ()
     };
     const provider = createAgyProvider({ sessionKey: "leaf-initial", cwd: dir, initialModels: [initial] });
     expect(provider.getModels().map((m) => m.id)).toEqual(["synthetic-model-1"]);
+  });
+
+  it("streams cleanly with a frozen Model object (as USAP freezes worker runtimes)", async () => {
+    const frozenModel = Object.freeze({
+      id: "synthetic-frozen-1",
+      name: "Synthetic Frozen 1",
+      api: "agy-stream-json" as const,
+      provider: "agy",
+      baseUrl: "process://agy",
+      input: ["text"] as ("text" | "image")[],
+      reasoning: true,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 64_000,
+    });
+    const stream = streamAgyAcp(frozenModel as any, {
+      messages: [{ role: "user", content: [{ type: "text", text: "Say hello" }], timestamp: Date.now() }],
+    } as any, { sessionKey: "leaf-frozen", cwd: dir });
+    const events: any[] = [];
+    for await (const ev of stream) events.push(ev);
+    const done = events.find((e) => e.type === "done");
+    expect(done, `expected done event, got ${JSON.stringify(events.map((e) => e.type))}`).toBeTruthy();
+    expect(events.some((e) => e.type === "error")).toBe(false);
   });
 });
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.48.1 (2026-12-01)
+
+### Fixed
+- Avoid mutating frozen `Model` objects (`contextWindow`, `thinkingLevelMap`) inside `extensions/agy/acp/stream.ts` so USAP workers (whose `Model` is `Object.freeze`d) stream cleanly over `agy acp --process-per-session`.
+
 ## 0.48.0 (2026-12-01)
 
 ### Added

@@ -139,9 +139,15 @@ export function streamAgyAcp(
       }
       session.toolLoop.setTools(tools);
       const window = session.contextWindow ?? contextWindowForModel(model);
-      if (window && window > 0) { model.contextWindow = window; learnedContextWindows.set(model.id, window); }
+      if (window && window > 0) {
+        learnedContextWindows.set(model.id, window);
+        if (!Object.isFrozen(model) && Object.isExtensible(model)) model.contextWindow = window;
+      }
       const thinkingMap = thinkingLevelMapFromOptions([...session.configOptions]);
-      if (Object.values(thinkingMap).some(Boolean)) { model.thinkingLevelMap = thinkingMap; learnedEfforts.set(model.id, thinkingMap); }
+      if (Object.values(thinkingMap).some(Boolean)) {
+        learnedEfforts.set(model.id, thinkingMap);
+        if (!Object.isFrozen(model) && Object.isExtensible(model)) model.thinkingLevelMap = thinkingMap;
+      }
 
       const existing = session.toolLoop.turn;
       // Keep a settled turn until its parked calls have been consumed: their toolResult still belongs to it.
@@ -252,7 +258,10 @@ export function streamAgyAcp(
         return;
       }
       // ACP can announce the real window on first inference (usage_update), after the pre-prompt configuration.
-      if (session.contextWindow && session.contextWindow > 0) { model.contextWindow = session.contextWindow; learnedContextWindows.set(model.id, session.contextWindow); }
+      if (session.contextWindow && session.contextWindow > 0) {
+        learnedContextWindows.set(model.id, session.contextWindow);
+        if (!Object.isFrozen(model) && Object.isExtensible(model)) model.contextWindow = session.contextWindow;
+      }
       if (session.lastUsage) output.usage = session.lastUsage;
       endBlocks();
       if (end.stopReason === "max_tokens" || end.stopReason === "max_output_tokens") { output.stopReason = "length"; output.rawStopReason = end.stopReason; }
