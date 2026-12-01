@@ -147,7 +147,7 @@ export function statusPresentation(state: CompanionState): { text: string; tone:
   const tools = Object.values(state.activeTools);
   switch (state.phase) {
     case "ready":
-      return { text: state.detail ? `● ${state.detail}` : "● ready", tone: "dim" };
+      return { text: state.detail ? `● ${state.detail}` : "● ready", tone: "success" };
     case "thinking":
       return { text: state.detail ? `◆ ${state.detail}` : "◆ thinking", tone: "accent" };
     case "responding":

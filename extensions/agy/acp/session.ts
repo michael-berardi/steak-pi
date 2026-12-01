@@ -8,6 +8,7 @@ import { AcpRpcError, createJsonRpcPeer, type AcpPeer } from "./jsonrpc.ts";
 import { startMcpBridge, type BridgeTool, type BridgeToolResult, type McpBridge } from "./mcp-bridge.ts";
 import { contextWindowFromOptions, effortForAcp, normalizeAcpUsage, readAgyTranscriptUsageDelta, thinkingLevelMapFromOptions, type AcpConfigOption, type RawAcpUsage, type TranscriptUsageCursor } from "./options.ts";
 import { AcpToolLoop, type TurnUpdate } from "./tool-loop.ts";
+import type { TodoItem, TodoState, TodoStatus } from "../../../src/todo-core.ts";
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 
@@ -21,8 +22,40 @@ export interface AcpPermissionRequest {
 }
 export type AcpPermissionHandler = (request: AcpPermissionRequest, signal?: AbortSignal) => Promise<string | undefined>;
 
+export interface AcpPlanEntry {
+  content?: string;
+  title?: string;
+  status?: string;
+  priority?: string;
+}
+export type AcpPlanHandler = (entries: readonly AcpPlanEntry[]) => void;
+
 let permissionHandler: AcpPermissionHandler | undefined;
 export const setAcpPermissionHandler = (handler: AcpPermissionHandler | undefined) => { permissionHandler = handler; };
+
+let planHandler: AcpPlanHandler | undefined;
+export const setAcpPlanHandler = (handler: AcpPlanHandler | undefined) => { planHandler = handler; };
+
+/** Convert ACP `sessionUpdate: "plan"` entries into Steak Pi's TodoState for the pinned TODO panel. */
+export function acpPlanToTodoState(entries: readonly AcpPlanEntry[]): TodoState {
+  const items: TodoItem[] = [];
+  for (const raw of entries) {
+    if (!raw || typeof raw !== "object") continue;
+    const text = String(raw.content ?? raw.title ?? "").replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    const statusRaw = String(raw.status ?? "pending").trim().toLowerCase();
+    let status: TodoStatus = "pending";
+    let reason: string | undefined;
+    if (statusRaw === "completed" || statusRaw === "done" || statusRaw === "skipped") status = "done";
+    else if (statusRaw === "in_progress" || statusRaw === "in-progress" || statusRaw === "active") status = "in_progress";
+    else if (statusRaw === "failed" || statusRaw === "blocked") {
+      status = "blocked";
+      if (statusRaw === "failed") reason = "failed";
+    }
+    items.push(reason ? { content: text, status, reason } : { content: text, status });
+  }
+  return items.length > 0 ? { phases: [{ name: "Plan", items }] } : { phases: [] };
+}
 
 /** Turn text of ACP's authentication error into the same named cause as the headless route. */
 export function acpError(error: unknown, phase: "initialize" | "prompt"): AgyError {
@@ -187,6 +220,9 @@ export class AcpSession {
   private receiveUpdate(update: TurnUpdate): void {
     this.toolLoop.turn?.emit(update);
     if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) this.options = update.configOptions as AcpConfigOption[];
+    if (update.sessionUpdate === "plan" && Array.isArray(update.entries)) {
+      try { planHandler?.(update.entries as AcpPlanEntry[]); } catch { /* plan rendering never breaks the turn */ }
+    }
     if (update.sessionUpdate === "usage_update") {
       const normalized = normalizeAcpUsage(update as never);
       this.lastUsage = normalized;
@@ -394,6 +430,8 @@ const SHADOWED_NATIVE_TOOL_MAP: Record<string, string> = {
   invoke_subagent: "ultraterm_subagents",
   define_subagent: "ultraterm_subagents",
   manage_subagents: "ultraterm_subagents",
+  update_steps: "todo",
+  "update steps": "todo",
 };
 
 /** True when agy tries a built-in Antigravity tool whose equivalent Pi tool is already declared in pi-tools.

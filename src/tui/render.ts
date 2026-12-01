@@ -295,6 +295,16 @@ function contextPainter(
   return palette.muted;
 }
 
+function contextMeterPainter(
+  snapshot: FooterSnapshot,
+  palette: SemanticPalette,
+): (text: string) => string {
+  const percent = contextPercent(snapshot);
+  if (percent !== null && percent >= 90) return palette.error;
+  if (percent !== null && percent >= 70) return palette.warning;
+  return palette.accent;
+}
+
 export function usageSummary(snapshot: FooterSnapshot, width: number): string {
   const parts: string[] = [];
   const context = snapshot.context;
@@ -328,7 +338,7 @@ function renderContextMeter(
     : percent >= 100
       ? width
       : Math.max(1, Math.ceil((width * percent) / 100));
-  return contextPainter(snapshot, palette)("━".repeat(used)) + palette.dim("─".repeat(width - used));
+  return contextMeterPainter(snapshot, palette)("━".repeat(used)) + palette.dim("─".repeat(width - used));
 }
 
 function segmentWidth(segments: readonly ComposerSegment[]): number {

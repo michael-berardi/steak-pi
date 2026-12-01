@@ -3,8 +3,21 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { INSTALL_COMMAND } from "./errors.ts";
 import { LEGACY_NOTICE, legacyEnabledConfig } from "./legacy.ts";
 import { agyStatus, createAgyProvider } from "./provider.ts";
-import { resetAcpSessions, setAcpPermissionHandler } from "./acp/session.ts";
+import { acpPlanToTodoState, resetAcpSessions, setAcpPermissionHandler, setAcpPlanHandler } from "./acp/session.ts";
 import { setAcpLog } from "./acp/transport.ts";
+import { createTodoPanel, hasTodoPlan } from "../../src/todo-render.ts";
+import { getPinnedPanelSource, setPinnedPanel } from "../../src/tui/pinned-panels.ts";
+
+const AGY_PLAN_SOURCE = "agy-plan";
+
+function clearAgyPlanPanel(ctx: ExtensionContext | undefined): void {
+  if (!ctx?.ui) return;
+  try {
+    if (getPinnedPanelSource(ctx, "todo") === AGY_PLAN_SOURCE) {
+      setPinnedPanel(ctx, "todo", undefined);
+    }
+  } catch { /* panel teardown never fails */ }
+}
 
 /** Event-handler contexts only carry approvals/logging; tool declarations and execution belong to the provider step. */
 function attachContext(ctx: ExtensionContext): void {
@@ -16,6 +29,20 @@ function attachContext(ctx: ExtensionContext): void {
       return approved ? allowed?.optionId : undefined;
     } catch { return undefined; }
   });
+  setAcpPlanHandler((entries) => {
+    try {
+      // Never clobber a persisted pi_todo plan; mirror ACP plan updates only when pi_todo does not own the panel.
+      if (getPinnedPanelSource(ctx, "todo") === "todo-tool") return;
+      const state = acpPlanToTodoState(entries);
+      setPinnedPanel(
+        ctx,
+        "todo",
+        hasTodoPlan(state) ? (_tui, theme) => createTodoPanel(state, theme) : undefined,
+        JSON.stringify(state),
+        AGY_PLAN_SOURCE,
+      );
+    } catch { /* plan rendering never breaks the turn */ }
+  });
   setAcpLog((message) => { try { ctx.ui.notify(message, "warning"); } catch { /* logging never breaks the turn */ } });
 }
 
@@ -26,14 +53,15 @@ export default function agyExtension(pi: ExtensionAPI): void {
     pi.on(event as never, ((_event: unknown, ctx: ExtensionContext) => {
       attachContext(ctx);
       if (event === "session_start") {
+        clearAgyPlanPanel(ctx);
         if (legacyEnabledConfig()) ctx.ui.notify(LEGACY_NOTICE, "warning");
         return void resetAcpSessions();
       }
     }) as never);
   }
-  pi.on("session_tree", () => resetAcpSessions());
-  pi.on("session_compact", () => resetAcpSessions());
-  pi.on("session_shutdown", () => resetAcpSessions());
+  pi.on("session_tree", (_event, ctx) => { clearAgyPlanPanel(ctx); return resetAcpSessions(); });
+  pi.on("session_compact", (_event, ctx) => { clearAgyPlanPanel(ctx); return resetAcpSessions(); });
+  pi.on("session_shutdown", (_event, ctx) => { clearAgyPlanPanel(ctx); return resetAcpSessions(); });
   pi.registerCommand("agy-status", {
     description: "Check the Antigravity CLI (agy) install and sign-in",
     handler: async (_args, ctx) => {

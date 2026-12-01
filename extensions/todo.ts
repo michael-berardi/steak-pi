@@ -268,6 +268,7 @@ function publishPinnedTodo(ctx: ExtensionContext | undefined, state: TodoState):
       "todo",
       hasTodoPlan(state) ? (_tui, theme) => createTodoPanel(state, theme) : undefined,
       JSON.stringify(state),
+      "todo-tool",
     );
   } catch {
     // Pinned rendering is observational; the tool result is the source of truth.
@@ -298,8 +299,8 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
     name: "todo",
     label: "Todo",
     description:
-      "Phased task tracker. Use only when the operator asks for explicit " +
-      "task tracking. Ops: init|start|done|drop|block|unblock|append|rm|view. For bulk start/done/drop/block/unblock/rm, pass items (task names or unique prefixes), without task or phase; the ordered batch is atomic. " +
+      "Phased task tracker for multi-step work and tracked plans. " +
+      "Ops: init|start|done|drop|block|unblock|append|rm|view. For bulk start/done/drop/block/unblock/rm, pass items (task names or unique prefixes), without task or phase; the ordered batch is atomic. " +
       "Nothing is marked automatically: record start/done/block yourself, and re-running init with an identical list keeps the recorded progress.",
     parameters: inputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

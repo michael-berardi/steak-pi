@@ -4,15 +4,25 @@ export type PanelFactory = Extract<Parameters<ExtensionContext["ui"]["setWidget"
 export type PanelId = "subagents" | "todo";
 const ORDER: readonly PanelId[] = ["subagents", "todo"];
 const KEY = Symbol.for("steak-pi.pinned-panels.v2");
-type Entry = { factory: PanelFactory; signature?: string };
+type Entry = { factory: PanelFactory; signature?: string; source?: string };
 type State = { panels: Map<PanelId, Entry>; requestRender?: () => void; disposeChild?: (id: PanelId) => void; dispose?: () => void };
 type Registry = WeakMap<object, State>;
 const shared = globalThis as typeof globalThis & { [KEY]?: Registry };
 const registry = shared[KEY] ??= new WeakMap();
 
+export function getPinnedPanelSource(ctx: ExtensionContext, id: PanelId): string | undefined {
+  return registry.get(ctx.ui)?.panels.get(id)?.source;
+}
+
 /** Stable native widget: progress updates invalidate it, never remove/reinsert it.
  * Signatures describe visible data, suppressing token-only/no-op repaint churn. */
-export function setPinnedPanel(ctx: ExtensionContext, id: PanelId, factory: PanelFactory | undefined, signature?: string): void {
+export function setPinnedPanel(
+  ctx: ExtensionContext,
+  id: PanelId,
+  factory: PanelFactory | undefined,
+  signature?: string,
+  source?: string,
+): void {
   const ui = ctx.ui;
   if (typeof ui.setWidget !== "function") return;
   let state = registry.get(ui);
@@ -22,7 +32,7 @@ export function setPinnedPanel(ctx: ExtensionContext, id: PanelId, factory: Pane
   const fresh = !state;
   if (!state) { state = { panels: new Map() }; registry.set(ui, state); }
   state.disposeChild?.(id);
-  if (factory) state.panels.set(id, { factory, signature }); else state.panels.delete(id);
+  if (factory) state.panels.set(id, { factory, signature, source }); else state.panels.delete(id);
   if (!state.panels.size) {
     state.dispose?.();
     ui.setWidget("steak-pinned-panels", undefined);

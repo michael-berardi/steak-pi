@@ -314,6 +314,12 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         const base = super.render(innerWidth);
         const contentCount = this.contentLineCount();
         const theme = ctx.ui.theme;
+        const bashMarker = theme.fg("bashMode", "─");
+        const isBashMode = bashMarker !== theme.fg("accent", "─")
+          && this.borderColor("─") === bashMarker;
+        const paintGutter = isBashMode
+          ? (text: string) => this.borderColor(text)
+          : (text: string) => theme.fg("accent", text);
         const content = base.slice(1, 1 + contentCount).map((line, index) => {
           let rendered = line;
           if (index === 0 && this.getText().length === 0) {
@@ -326,10 +332,10 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
             rendered = cursor + hint + " ".repeat(Math.max(0, innerWidth - used));
           }
           const gutter = index === 0 ? "╰─ " : "   ";
-          return this.borderColor(gutter) + rendered;
+          return paintGutter(gutter) + rendered;
         });
         const autocomplete = base.slice(contentCount + 2).map(
-          (line) => this.borderColor("   ") + line,
+          (line) => paintGutter("   ") + line,
         );
         const bands = renderComposerBands(width, snapshot(), paletteFor(theme));
         this.bandLineCount = bands.length;

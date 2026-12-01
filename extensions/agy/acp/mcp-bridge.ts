@@ -47,13 +47,45 @@ function firstSentence(text: string, maxChars: number): string {
   return chosen.length <= maxChars ? chosen : chosen.slice(0, Math.max(0, maxChars - 1)).trimEnd() + "…";
 }
 
+/** Collapse TypeBox `Type.Union([Type.Literal(...)])` (`anyOf`/`oneOf` of `const` literals) into `{ type, enum }`. */
+function extractLiteralEnum(node: Record<string, unknown>): { type?: string; values: unknown[] } | undefined {
+  if (Array.isArray(node.enum) && node.enum.length > 0) {
+    return { type: typeof node.type === "string" ? node.type : inferLiteralType(node.enum), values: node.enum };
+  }
+  const branches = Array.isArray(node.anyOf) ? node.anyOf : Array.isArray(node.oneOf) ? node.oneOf : undefined;
+  if (!branches || branches.length === 0) return undefined;
+  const values: unknown[] = [];
+  for (const branch of branches) {
+    if (!branch || typeof branch !== "object") return undefined;
+    const rec = branch as Record<string, unknown>;
+    if (!("const" in rec)) return undefined;
+    const val = rec.const;
+    if (typeof val !== "string" && typeof val !== "number" && typeof val !== "boolean") return undefined;
+    values.push(val);
+  }
+  return { type: inferLiteralType(values), values };
+}
+
+function inferLiteralType(values: readonly unknown[]): string | undefined {
+  if (values.length === 0) return undefined;
+  if (values.every((v) => typeof v === "string")) return "string";
+  if (values.every((v) => typeof v === "number")) return "number";
+  if (values.every((v) => typeof v === "boolean")) return "boolean";
+  return undefined;
+}
+
 function compactSchemaNode(schema: unknown, depth: number, collapseNestedObjects: boolean): Record<string, unknown> {
   if (!schema || typeof schema !== "object") return { type: "object" };
   const node = schema as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   if (typeof node.type === "string") out.type = node.type;
-  if (Array.isArray(node.enum) && node.enum.length > 0 && node.enum.length <= 12) {
-    if (Buffer.byteLength(JSON.stringify(node.enum)) <= 160) out.enum = node.enum;
+  const litEnum = extractLiteralEnum(node);
+  if (litEnum && litEnum.values.length > 0 && litEnum.values.length <= 12) {
+    if (!out.type && litEnum.type) out.type = litEnum.type;
+    if (Buffer.byteLength(JSON.stringify(litEnum.values)) <= 160) out.enum = litEnum.values;
+  } else if ("const" in node && (typeof node.const === "string" || typeof node.const === "number" || typeof node.const === "boolean")) {
+    if (!out.type) out.type = typeof node.const;
+    out.enum = [node.const];
   }
   if (Array.isArray(node.required) && node.required.length > 0) out.required = node.required;
   if (node.properties && typeof node.properties === "object") {
@@ -146,9 +178,11 @@ export function compactBridgeTool(tool: BridgeTool, maxBytes = AGY_EAGER_TOOL_MA
 function summarizeType(schema: unknown, depth = 0): string {
   if (!schema || typeof schema !== "object") return "any";
   const node = schema as Record<string, unknown>;
-  if (Array.isArray(node.enum) && node.enum.length > 0) {
-    return node.enum.slice(0, 12).map((v) => JSON.stringify(v)).join("|");
+  const litEnum = extractLiteralEnum(node);
+  if (litEnum && litEnum.values.length > 0) {
+    return litEnum.values.slice(0, 12).map((v) => JSON.stringify(v)).join("|");
   }
+  if ("const" in node) return JSON.stringify(node.const);
   if (node.type === "array") {
     return `[${summarizeType(node.items, depth)}]`;
   }

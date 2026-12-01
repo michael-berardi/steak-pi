@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.49.11 (2026-12-01)
+
+- Composer TUI accents & status color: paint `● ready` (and resumed/compacted idle states) in green (`success`), paint the left composer prompt gutter (`╰─ `) in Steak Red (`accent`) across all thinking levels (preserving amber `bashMode` when in `!` bash mode), and paint the filled context progress bar (`━`) in Steak Red (`accent`) below 70% while keeping the numeric context readout calm `muted`.
+- Full todo list support for `agy` ACP (Gemini 4 Neon): preserve TypeBox `anyOf`/`oneOf` literal enums in `mcp-bridge.ts` so `pi_todo`'s `op` enum (`init|start|done|drop|block|unblock|append|rm|view`) is advertised intact in both MCP schemas and `[Pi tool schemas]`; shadow built-in `update_steps` in `session.ts` and direct Neon to use `pi_todo` in `buildAcpPrompt`; and mirror ACP `sessionUpdate: "plan"` updates into Steak Pi's pinned TODO panel whenever `pi_todo` does not already own it.
+
 ## 0.49.10 (2026-12-01)
 
 - Restore Steak Pi's signature splash of refined crimson red strictly for the composer/brand `accent` (`◆`, `borderAccent`, brand mark) across `steak`, `steak-oled`, and `steak-light`, while keeping the transcript, headings, links, bullets, tool titles, hints, and normal context bar calm and monochrome-first.

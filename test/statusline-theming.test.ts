@@ -190,7 +190,7 @@ describe("responsive semantic rendering", () => {
   });
 
   it("uses semantic pressure and lifecycle tones independently", () => {
-    for (const [percent, contextTone] of [[20, "muted"], [72, "warning"], [95, "error"]] as const) {
+    for (const [percent, contextTone, meterTone] of [[20, "muted", "accent"], [72, "warning", "warning"], [95, "error", "error"]] as const) {
       const calls: Array<[string, string]> = [];
       const token = (name: string) => (text: string) => { calls.push([name, text]); return text; };
       const palette: SemanticPalette = {
@@ -205,6 +205,9 @@ describe("responsive semantic rendering", () => {
         expect(output).not.toMatch(/#[0-9a-f]{3,8}|\x1b\[/i);
         expect(calls.filter(([tone]) => tone === "success")).toEqual([["success", "✓ complete"]]);
         expect(calls).toContainEqual([contextTone, expect.stringMatching(/^◫ ?\d+%\/1M$/)]);
+        if (output.includes("━")) {
+          expect(calls).toContainEqual([meterTone, expect.stringMatching(/^━+$/)]);
+        }
         expect(calls).toContainEqual(["muted", "$1.234"]);
         expect(calls).toContainEqual(["muted", "123k tok"]);
         expect(calls).toContainEqual(["muted", "85% cache"]);
@@ -215,7 +218,7 @@ describe("responsive semantic rendering", () => {
       ["thinking", "accent", "◆ thinking"], ["responding", "accent", "◆ responding"],
       ["tool", "accent", "◆ tool running"], ["waiting", "warning", "◇ waiting"],
       ["compacting", "warning", "◆ compacting"], ["error", "error", "! error"],
-      ["stopped", "warning", "! stopped"], ["ready", "dim", "● ready"],
+      ["stopped", "warning", "! stopped"], ["ready", "success", "● ready"],
     ] as const) {
       const seen: string[] = [];
       const palette = { ...plainPalette, [tone]: (text: string) => { seen.push(text); return text; } };

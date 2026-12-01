@@ -226,4 +226,54 @@ describe("companion extension integration", () => {
     }
     expect(installed).toBe(false);
   });
+
+  it("paints the left composer prompt gutter in accent normally and bashMode in bash mode", async () => {
+    const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+    const pi = {
+      getSettings: () => ({}),
+      on(name: string, handler: (event: any, ctx: any) => unknown) {
+        const list = handlers.get(name) ?? [];
+        list.push(handler);
+        handlers.set(name, list);
+      },
+    } as unknown as ExtensionAPI;
+
+    let editorFactory: any;
+    const theme = {
+      fg: (token: string, text: string) => `<${token}>${text}</${token}>`,
+      bold: (text: string) => text,
+      borderColor: (text: string) => text,
+    };
+    const ctx = {
+      mode: "tui",
+      cwd: "/home/demo/project",
+      model: { provider: "agy", id: "gemini-4-neon-high" },
+      thinkingLevel: "high",
+      getContextUsage: () => ({ percent: 25, contextWindow: 1_000_000, tokens: 250_000 }),
+      sessionManager: { getEntries: () => [], getSessionName: () => undefined, getSessionFile: () => undefined },
+      ui: {
+        theme,
+        setHeader: () => {},
+        setFooter: () => {},
+        getEditorText: () => "",
+        setEditorText: () => {},
+        setEditorComponent(factory: any) { editorFactory = factory; },
+        setWorkingVisible: () => {},
+        setWorkingMessage: () => {},
+      },
+    };
+    companionUiExtension(pi);
+    for (const h of handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
+    const editor = editorFactory({ terminal: { rows: 24 }, requestRender: () => {} }, theme, { matches: () => false });
+
+    // Normal mode (even when Pi sets borderColor to a neutral thinking color): gutter uses accent.
+    editor.borderColor = (text: string) => theme.fg("thinkingHigh", text);
+    const normalLine = editor.render(80).find((line: string) => line.includes("╰─ "));
+    expect(normalLine).toContain("<accent>╰─ </accent>");
+
+    // Bash mode: gutter switches to bashMode.
+    editor.borderColor = (text: string) => theme.fg("bashMode", text);
+    const bashLine = editor.render(80).find((line: string) => line.includes("╰─ "));
+    expect(bashLine).toContain("<bashMode>╰─ </bashMode>");
+  });
 });

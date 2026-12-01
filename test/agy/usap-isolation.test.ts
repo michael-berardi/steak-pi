@@ -425,4 +425,149 @@ describe("USAP harness: agy and agyDefaults", () => {
     expect(prompt).toContain("[Pi tool schemas]");
     expect(prompt).toContain("pi_edit:");
   });
+
+  it("preserves TypeBox anyOf literal enums for pi_todo, shadows update_steps, and mirrors ACP plan updates", async () => {
+    const { AGY_EAGER_TOOL_MAX_BYTES, compactBridgeTool, formatCompactedToolReference } = await import("../../extensions/agy/acp/mcp-bridge.ts");
+    const { acpPlanToTodoState, setAcpPlanHandler } = await import("../../extensions/agy/acp/session.ts");
+    const { default: agyExtension } = await import("../../extensions/agy/index.ts");
+    const { setPinnedPanel, getPinnedPanelSource } = await import("../../src/tui/pinned-panels.ts");
+    const { createTodoPanel } = await import("../../src/todo-render.ts");
+
+    const todoTool = {
+      name: "todo",
+      description: "Phased task tracker for multi-step work and tracked plans. Ops: init|start|done|drop|block|unblock|append|rm|view.",
+      parameters: {
+        type: "object",
+        required: ["op"],
+        properties: {
+          op: {
+            description: "State-changing operation, or view to render the list",
+            anyOf: ["init", "start", "done", "drop", "block", "unblock", "append", "rm", "view"].map((v) => ({ const: v })),
+          },
+          list: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["phase", "items"],
+              properties: {
+                phase: { type: "string", description: "Phase name" },
+                items: { type: "array", items: { type: "string", description: "Task content" } },
+              },
+            },
+          },
+          task: { type: "string", description: "Task content or unique prefix" },
+          phase: { type: "string", description: "Phase name" },
+          items: { type: "array", items: { type: "string" } },
+          reason: { type: "string", description: "block only: why the task is blocked" },
+        },
+      },
+    };
+
+    const { entry, compacted } = compactBridgeTool(todoTool);
+    expect(compacted).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(entry))).toBeLessThanOrEqual(AGY_EAGER_TOOL_MAX_BYTES);
+    expect((entry.inputSchema as any).properties.op).toEqual({
+      type: "string",
+      enum: ["init", "start", "done", "drop", "block", "unblock", "append", "rm", "view"],
+    });
+
+    const ref = formatCompactedToolReference([todoTool]);
+    expect(ref).toContain('op:"init"|"start"|"done"|"drop"|"block"|"unblock"|"append"|"rm"|"view"');
+
+    const prompt = buildAcpPrompt([{ role: "user", content: [{ type: "text", text: "Fix three bugs" }] }], true, [todoTool]);
+    expect(prompt).toContain("pi_todo");
+    expect(prompt).toContain("update_steps");
+
+    const options = [
+      { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+      { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+    ];
+    let prompted = false;
+    const rejected = await answerPermission(
+      { toolCall: { name: "update_steps", title: "Update Steps" }, options },
+      async () => { prompted = true; return "allow-once"; },
+      false,
+      new Set(["todo"]),
+    );
+    expect(rejected).toEqual({ outcome: { outcome: "selected", optionId: "reject-once" } });
+    expect(prompted).toBe(false);
+
+    // ACP plan entries convert cleanly to Steak Pi TodoState.
+    expect(acpPlanToTodoState([
+      { content: "Inspect theme", status: "completed" },
+      { content: "Patch bridge", status: "in_progress" },
+      { content: "Verify release", status: "pending" },
+      { content: "Blocked check", status: "failed" },
+    ])).toEqual({
+      phases: [{
+        name: "Plan",
+        items: [
+          { content: "Inspect theme", status: "done" },
+          { content: "Patch bridge", status: "in_progress" },
+          { content: "Verify release", status: "pending" },
+          { content: "Blocked check", status: "blocked", reason: "failed" },
+        ],
+      }],
+    });
+
+    // agyExtension mirrors ACP plan updates into the pinned TODO panel without clobbering a pi_todo plan.
+    const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+    const widgets: Array<[string, any]> = [];
+    const ui = {
+      notify: () => {},
+      confirm: async () => false,
+      setWidget: (key: string, value: any) => { widgets.push([key, value]); },
+    };
+    const ctx = { hasUI: true, ui } as any;
+    agyExtension({
+      registerProvider: () => {},
+      registerCommand: () => {},
+      on(name: string, fn: any) {
+        const list = handlers.get(name) ?? [];
+        list.push(fn);
+        handlers.set(name, list);
+      },
+    } as any);
+    for (const fn of handlers.get("agent_start") ?? []) await fn({}, ctx);
+
+    const planDir = mkdtempSync(join(tmpdir(), "agy-plan-bridge-"));
+    try {
+      // Triggering a plan update populates the pinned panel when pi_todo doesn't own it.
+      const fakeSession = await getAcpSession({
+        bin: FAKE,
+        cwd: planDir,
+        env: { ...process.env, FAKE_ACP_SCENARIO: "success", STEAK_PI_AGY_BIN: FAKE, STEAK_PI_AGY_TRANSPORT: "acp" },
+        sessionKey: "plan-bridge",
+      });
+      (fakeSession as any).receiveUpdate({
+        sessionUpdate: "plan",
+        entries: [
+          { content: "Step A", status: "completed" },
+          { content: "Step B", status: "in_progress" },
+        ],
+      });
+      expect(getPinnedPanelSource(ctx, "todo")).toBe("agy-plan");
+      const mounted = widgets.findLast(([k, v]) => k === "steak-pinned-panels" && typeof v === "function")?.[1];
+      expect(mounted).toBeTypeOf("function");
+      const rendered = mounted({ requestRender: () => {} }, undefined).render(80).join("\n");
+      expect(rendered).toContain("Step A");
+      expect(rendered).toContain("Step B");
+
+      // Once pi_todo owns the panel, ACP plan updates never clobber it.
+      const nativeState = { phases: [{ name: "Native", items: [{ content: "Real todo", status: "in_progress" as const }] }] };
+      setPinnedPanel(ctx, "todo", (_tui, theme) => createTodoPanel(nativeState, theme), JSON.stringify(nativeState), "todo-tool");
+      (fakeSession as any).receiveUpdate({
+        sessionUpdate: "plan",
+        entries: [{ content: "Stale plan", status: "pending" }],
+      });
+      expect(getPinnedPanelSource(ctx, "todo")).toBe("todo-tool");
+      const stillNative = mounted({ requestRender: () => {} }, undefined).render(80).join("\n");
+      expect(stillNative).toContain("Real todo");
+      expect(stillNative).not.toContain("Stale plan");
+    } finally {
+      await closeAcpSession("plan-bridge");
+      setAcpPlanHandler(undefined);
+      rmSync(planDir, { recursive: true, force: true });
+    }
+  });
 });
