@@ -124,7 +124,9 @@ function stringEnum<T extends readonly string[]>(values: T): TSchema {
 
 const RoleSchema = stringEnum(["scout", "worker", "reviewer"] as const);
 const RelayKindSchema = stringEnum(["message", "request", "reply", "status"] as const);
-const HubActionSchema = stringEnum(["list", "status", "wait", "cancel", "send", "redirect", "inbox", "resume", "diagnose", "routes", "record-outcome"] as const);
+/** Every ultraterm_hub action, in the order its errors list them. */
+export const HUB_ACTIONS = ["list", "status", "wait", "cancel", "send", "redirect", "inbox", "resume", "diagnose", "routes", "record-outcome"] as const;
+const HubActionSchema = stringEnum(HUB_ACTIONS);
 const OutcomeSchema = stringEnum(["pass", "fail"] as const);
 const OutcomeSourceSchema = stringEnum(["verification", "test-gate", "operator"] as const);
 const WaitModeSchema = stringEnum(["next", "all"] as const);
@@ -1165,7 +1167,77 @@ function requireString(value: unknown, field: string): string {
 }
 
 function requireRunId(params: UltratermHubParams): string {
-  return requireString(params.runId, "runId").trim();
+  if (typeof params.runId !== "string" || params.runId.trim().length === 0) {
+    throw new TypeError(`runId is required for ultraterm_hub action "${params.action}"; ultraterm_hub action "list" shows this session's run ids.`);
+  }
+  return params.runId.trim();
+}
+
+/** A named error for a malformed tool call: the message starts with its name, so the caller sees the cause first. */
+export class ToolArgumentError extends TypeError {
+  constructor(name: string, message: string) {
+    super(`${name}: ${message}`);
+    this.name = name;
+  }
+}
+
+/** Wrong action names a caller is likely to try, and the hub action that does that job. */
+const HUB_ACTION_ALIASES: Readonly<Record<string, (typeof HUB_ACTIONS)[number]>> = {
+  abort: "cancel", stop: "cancel", kill: "cancel", terminate: "cancel",
+  result: "status", results: "status", output: "status",
+};
+
+function editDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j += 1) current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    previous = current;
+  }
+  return previous[b.length];
+}
+
+/** The hub action a wrong name most likely meant: a known alias, else the closest spelling (at most 2 edits). */
+export function nearestHubAction(action: string): (typeof HUB_ACTIONS)[number] | undefined {
+  const wanted = action.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  if ((HUB_ACTIONS as readonly string[]).includes(wanted)) return wanted as (typeof HUB_ACTIONS)[number];
+  if (HUB_ACTION_ALIASES[wanted]) return HUB_ACTION_ALIASES[wanted];
+  let best: { action: (typeof HUB_ACTIONS)[number]; distance: number } | undefined;
+  for (const candidate of HUB_ACTIONS) {
+    const distance = editDistance(wanted, candidate);
+    if (distance <= 2 && (!best || distance < best.distance)) best = { action: candidate, distance };
+  }
+  return best?.action;
+}
+
+/** Checked before anything reads the call's fields: a missing or unknown action is a named error listing the valid ones. */
+export function assertHubAction(raw: unknown): asserts raw is UltratermHubParams {
+  const valid = `Valid actions: ${HUB_ACTIONS.join(", ")}.`;
+  const action = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as { action?: unknown }).action : undefined;
+  if (action === undefined || action === null || (typeof action === "string" && action.trim() === "")) {
+    throw new ToolArgumentError("MissingAction", `ultraterm_hub needs \`action\`. ${valid}`);
+  }
+  if (typeof action === "string" && (HUB_ACTIONS as readonly string[]).includes(action)) return;
+  const shown = typeof action === "string" ? JSON.stringify(action.slice(0, 40)) : `of type ${typeof action}`;
+  const nearest = typeof action === "string" ? nearestHubAction(action) : undefined;
+  throw new ToolArgumentError("UnknownAction", `Unknown ultraterm_hub action ${shown}${nearest ? `; did you mean "${nearest}"?` : "."} ${valid}`);
+}
+
+/**
+ * Checked before anything reads the call's fields, so a malformed ultraterm_subagents call gets a named error instead
+ * of a crash such as "Cannot read properties of undefined (reading 'some')". Full validation follows in normalizeDispatch.
+ */
+export function assertDispatchArguments(raw: unknown): asserts raw is UltratermSubagentsParams {
+  const shape = `ultraterm_subagents needs { goal, tasks[1..${MAX_TASKS}] }, each task { label, task } (role, mayEdit, ownedPaths optional); no run was started`;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ToolArgumentError("InvalidArguments", `${shape}. The arguments were ${raw === null ? "null" : Array.isArray(raw) ? "an array" : typeof raw}.`);
+  }
+  const tasks = (raw as { tasks?: unknown }).tasks;
+  if (tasks === undefined || tasks === null) throw new ToolArgumentError("MissingTasks", `${shape}. The call had no tasks.`);
+  if (!Array.isArray(tasks)) throw new ToolArgumentError("InvalidTasks", `${shape}. tasks was ${typeof tasks}, not an array.`);
+  if (tasks.length < 1 || tasks.length > MAX_TASKS) throw new ToolArgumentError("InvalidTasks", `${shape}. tasks had ${tasks.length} entries.`);
+  const bad = tasks.findIndex((task) => task === null || typeof task !== "object" || Array.isArray(task));
+  if (bad >= 0) throw new ToolArgumentError("InvalidTasks", `${shape}. tasks[${bad}] is ${tasks[bad] === null ? "null" : Array.isArray(tasks[bad]) ? "an array" : typeof tasks[bad]}, not a task object.`);
 }
 
 function boundedHubWait(value: number | undefined): number {
@@ -2395,6 +2467,7 @@ export function createUltratermSubagentsExtension(
      * throws, exactly as a single dispatch always did.
      */
     const dispatchWave = async (rawParams: unknown, signal: AbortSignal | undefined, onUpdate: RunBinding["onUpdate"], ctx: ExtensionContext, fallThroughs: readonly QuotaFallThrough[]) => {
+      assertDispatchArguments(rawParams);
       let requested = rawParams as UltratermSubagentsParams;
       // A profile that is a claude-code/<model> route (steak-pi/haiku-5-5, steak-pi/sonnet-5-5, ...) is that
       // subscription route: resolve it before any native selection, which cannot serve it.
@@ -3113,7 +3186,7 @@ export function createUltratermSubagentsExtension(
       promptSnippet: "Inspect, wait for, cancel, or message an existing USAP run",
       promptGuidelines: [
         "Runs and relay actions belong only to this native parent session. IDs copied from other sessions are historical, not controllable here.",
-        "runId is required for every action except list and routes.",
+        "runId is required for every action except list and routes; list shows this session's run ids.",
         "routes prints the per-class route estimates from the evidence store; after you verify a classed run's work (a test gate, a reviewer wave), record-outcome with its runId and outcome pass or fail so the router learns from the verdict.",
         "Send needs to and body; replies need kind=reply and the exact replyTo.",
         "After background dispatch, make one wait with a timeout near the expected run time (up to 10 minutes); do not loop on short waits or status.",
@@ -3123,6 +3196,7 @@ export function createUltratermSubagentsExtension(
       renderCall: renderSubagentCall,
       renderResult: renderSubagentResult,
       async execute(_toolCallId, rawParams, signal, _onUpdate, ctx) {
+        assertHubAction(rawParams);
         const params = rawParams as UltratermHubParams;
         const current = ensureRuntime(ctx);
 
@@ -3613,7 +3687,8 @@ export function createUltratermSubagentsExtension(
           };
         }
 
-        throw new TypeError(`Unknown ultraterm_hub action: ${String(params.action)}`);
+        // assertHubAction admitted it, so only an action added to HUB_ACTIONS without a branch above reaches here.
+        throw new TypeError(`ultraterm_hub action "${String(params.action)}" has no handler in this build. Valid actions: ${HUB_ACTIONS.join(", ")}.`);
       },
     });
   };
