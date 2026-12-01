@@ -247,6 +247,16 @@ describe("the shared file", () => {
     expect(spawns()).toBe(1);
   });
 
+  it("a probe that throws is recorded as a failure, so it is not retried inside the backoff", async () => {
+    const { sharedModelsProbe } = await import("../../extensions/agy/probe-cache.ts");
+    let runs = 0;
+    const boom = async () => { runs += 1; throw new Error("spawn exploded"); };
+    await expect(sharedModelsProbe("/synthetic/agy", boom)).rejects.toMatchObject({ kind: "failed", message: expect.stringContaining("could not be run: spawn exploded") });
+    await expect(sharedModelsProbe("/synthetic/agy", boom)).rejects.toMatchObject({ message: expect.stringContaining("cached from a failed") });
+    expect(runs).toBe(1);
+    expect(readCache().entries["/synthetic/agy"]).toMatchObject({ ok: false, failures: 1 });
+  });
+
   it("the cache path follows the env override, else the Pi agent dir", () => {
     expect(modelsCachePath({ [MODELS_CACHE_ENV]: "/x/y.json" })).toBe("/x/y.json");
     expect(modelsCachePath({ PI_CODING_AGENT_DIR: "/agent" })).toBe("/agent/agy/models-cache.json");

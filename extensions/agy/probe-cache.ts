@@ -88,7 +88,10 @@ const backoffFor = (failures: number) => Math.min(FAILURE_BACKOFF_START_MS * 2 *
 
 /** The entry a finished probe leaves behind. */
 export function nextEntry(previous: ProbeEntry | undefined, outcome: ProbeOutcome, now: number): ProbeEntry {
-  if (outcome.ok) return { at: now, ok: true, models: outcome.models.slice(0, MAX_MODELS), failures: 0, nextProbeAt: now + SUCCESS_TTL_MS };
+  if (outcome.ok) {
+    const models = outcome.models.slice(0, MAX_MODELS).map((m) => ({ id: m.id.slice(0, 128), name: cleanAgyText(m.name, 200) }));
+    return { at: now, ok: true, models, failures: 0, nextProbeAt: now + SUCCESS_TTL_MS };
+  }
   const failures = (previous && !previous.ok ? previous.failures : 0) + 1;
   const wait = outcome.throttled ? Math.max(backoffFor(failures), THROTTLE_FLOOR_MS) : backoffFor(failures);
   return {
@@ -315,7 +318,10 @@ async function resolveProbe(key: string, file: string, run: () => Promise<ProbeO
       const again = newest(memory.get(key), readEntry(file, key, Date.now()));
       const recheck = decide(again, Date.now(), force);
       if ("use" in recheck) { memory.set(key, recheck.use); return answer(recheck.use, recheck.reason, Date.now()); }
-      const outcome = await run();
+      // A probe that throws still counts as a probe: it is recorded as a failure, so the floor and backoff hold.
+      let outcome: ProbeOutcome;
+      try { outcome = await run(); }
+      catch (error) { outcome = { ok: false, throttled: false, error: error instanceof AgyError ? error : new AgyError("failed", `\`agy models\` could not be run: ${cleanAgyText(String((error as Error)?.message ?? error))}`, { cause: error }) }; }
       const finished = Date.now();
       const next = nextEntry(again, outcome, finished);
       memory.set(key, next);
