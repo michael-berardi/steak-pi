@@ -14,6 +14,12 @@ const result = (status, extra = {}) => out({ event: "result", result: { conversa
 const init = () => out({ event: "init", conversation_id: C, init: { cwd: process.cwd(), tools: ["run_command"], permission_mode: "request-review" } });
 
 if (args[0] === "models") {
+  // FAKE_AGY_CWD gets the working directory of each `models` run; FAKE_AGY_MODELS_DELAY_MS keeps it running a while.
+  if (process.env.FAKE_AGY_CWD) appendFileSync(process.env.FAKE_AGY_CWD, process.cwd() + "\n");
+  const delay = Number(process.env.FAKE_AGY_MODELS_DELAY_MS || 0);
+  if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+  if (scenario === "throttled") { process.stderr.write("Fetching available models...\nError: RESOURCE_EXHAUSTED (429): HARD_THROTTLE for group agy_high. See https://example.invalid/quota?token=1\n"); process.exit(1); }
+  if (scenario === "models-crash") { process.stderr.write("Error: internal failure\n"); process.exit(2); }
   if (scenario === "signed-out") { process.stderr.write("Fetching available models...\nError: Please sign in to view available models. Launch the CLI without arguments to sign in.\n"); process.exit(1); }
   process.stdout.write("gemini-x-high Gemini X (High)\ngemini-x-low Gemini X (Low)\nother-model Other (Medium)\n");
   process.exit(0);

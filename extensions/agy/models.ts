@@ -1,14 +1,15 @@
 // The model list is whatever `agy models` prints for the signed-in account; no model id lives in this source.
+import { homedir } from "node:os";
 import type { Model } from "@earendil-works/pi-ai";
 import { learnedContextWindows, learnedEfforts } from "./acp/options.ts";
 import { AgyError, cleanAgyText, errorFromResult } from "./errors.ts";
 import { agyBin, runAgy } from "./process.ts";
+import { clearProbeCache, resolveAgyBinary, sharedModelsProbe, THROTTLE_FLOOR_MS, THROTTLED, type ProbeOutcome, type ProbeResult } from "./probe-cache.ts";
 
 export const PROVIDER_ID = "agy";
 export const API_ID = "agy-stream-json";
 export const ASSUMED_CONTEXT_WINDOW = 200_000;
 export const ASSUMED_MAX_OUTPUT = 64_000;
-const CACHE_MS = 60_000;
 
 export interface AgyModel { id: string; name: string }
 
@@ -22,25 +23,40 @@ export function parseModels(stdout: string): AgyModel[] {
   return out;
 }
 
-const cache = new Map<string, { at: number; models: AgyModel[] }>();
-export const clearModelCache = () => cache.clear();
+/** Clears this process's answers and the shared probe cache file at the configured path (tests). */
+export const clearModelCache = (env: Record<string, string | undefined> = process.env) => clearProbeCache(env);
 
-/** The signed-in account's models. Throws a named error: agy missing, not signed in, or an empty list. Cached for 60 s. */
-export async function listAgyModels(env: Record<string, string | undefined> = process.env, signal?: AbortSignal): Promise<AgyModel[]> {
-  const bin = agyBin(env);
-  const hit = cache.get(bin);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.models;
-  const result = await runAgy({ args: ["models"], cwd: process.cwd(), env, signal, timeoutMs: 20_000 });
+/** Run `agy models` once, from the home directory (never the session's cwd), and name the outcome. */
+async function probeModels(env: Record<string, string | undefined>): Promise<ProbeOutcome> {
+  let result;
+  try { result = await runAgy({ args: ["models"], cwd: homedir(), env, timeoutMs: 20_000 }); }
+  catch (error) { return { ok: false, error: error instanceof AgyError ? error : new AgyError("failed", cleanAgyText(String((error as Error)?.message ?? error))), throttled: false }; }
   const text = `${result.stdout}\n${result.stderr}`;
-  if (result.timedOut) throw new AgyError("timeout", "`agy models` did not answer within 20 s");
+  const firstLine = () => cleanAgyText(text.split("\n").map((l) => l.trim()).find((l) => THROTTLED.test(l)) ?? text.split("\n").filter((l) => l.trim() && !/^fetching/i.test(l.trim()))[0] ?? "no output");
+  if (result.timedOut) return { ok: false, error: new AgyError("timeout", "`agy models` did not answer within 20 s"), throttled: false };
   const models = result.code === 0 ? parseModels(result.stdout) : [];
-  if (models.length === 0) {
-    if (result.code === 0) throw new AgyError("model-unavailable", "`agy models` listed no models for this account's plan.");
-    const error = errorFromResult(text, "");
-    throw error.kind === "failed" ? new AgyError("failed", `\`agy models\` failed (exit ${result.code}): ${cleanAgyText(text.split("\n").filter((l) => l.trim() && !/^fetching/i.test(l.trim()))[0] ?? "no output")}`) : error;
+  if (models.length > 0) return { ok: true, models };
+  if (THROTTLED.test(text)) {
+    return { ok: false, throttled: true, error: new AgyError("throttled", `\`agy models\` was throttled by the service (agy said: ${firstLine()}). Steak Pi waits at least ${THROTTLE_FLOOR_MS / 60_000} min before asking again.`) };
   }
-  cache.set(bin, { at: Date.now(), models });
-  return models;
+  if (result.code === 0) return { ok: false, throttled: false, error: new AgyError("model-unavailable", "`agy models` listed no models for this account's plan.") };
+  const error = errorFromResult(text, "");
+  return { ok: false, throttled: false, error: error.kind === "failed" ? new AgyError("failed", `\`agy models\` failed (exit ${result.code}): ${firstLine()}`) : error };
+}
+
+/**
+ * The signed-in account's models, with why a cached answer was used. Throws a named error: agy missing, not signed in,
+ * throttled, or an empty list. Shared across callers and Pi processes (see probe-cache.ts); `force` is for an explicit
+ * user check and still respects the 30 s floor and any throttle.
+ */
+export async function probeAgyModels(env: Record<string, string | undefined> = process.env, options: { signal?: AbortSignal; force?: boolean } = {}): Promise<ProbeResult> {
+  const key = resolveAgyBinary(agyBin(env), env);
+  return sharedModelsProbe(key, () => probeModels(env), { env, signal: options.signal, force: options.force });
+}
+
+/** The signed-in account's models. Throws a named error: agy missing, not signed in, throttled, or an empty list. */
+export async function listAgyModels(env: Record<string, string | undefined> = process.env, signal?: AbortSignal): Promise<AgyModel[]> {
+  return (await probeAgyModels(env, { signal })).models;
 }
 
 export function toPiModel(m: AgyModel): Model<typeof API_ID> {

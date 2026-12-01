@@ -1,15 +1,20 @@
 import { createProvider } from "@earendil-works/pi-ai";
 import { streamAgyAcp } from "./acp/stream.ts";
 import { AgyError } from "./errors.ts";
-import { API_ID, listAgyModels, PROVIDER_ID, toPiModel } from "./models.ts";
+import { API_ID, listAgyModels, probeAgyModels, PROVIDER_ID, toPiModel } from "./models.ts";
 import { streamAgy } from "./stream.ts";
 
 export const MARKER_KEY = "agy-external";
 
-/** Status for `agy-status` and for check(): ok with the model count, or the named cause. */
-export async function agyStatus(signal?: AbortSignal): Promise<{ ok: true; models: number } | { ok: false; error: AgyError }> {
-  try { return { ok: true, models: (await listAgyModels(process.env, signal)).length }; }
-  catch (error) { return { ok: false, error: error instanceof AgyError ? error : new AgyError("failed", String((error as Error)?.message ?? error)) }; }
+/**
+ * Status for `agy-status` and for check(): ok with the model count (and why a cached answer was used), or the named cause.
+ * check() runs on every Pi availability refresh, so it never forces a probe; `force` is for the explicit `/agy-status`.
+ */
+export async function agyStatus(signal?: AbortSignal, options: { force?: boolean } = {}): Promise<{ ok: true; models: number; cached: boolean; note?: string } | { ok: false; error: AgyError }> {
+  try {
+    const result = await probeAgyModels(process.env, { signal, force: options.force });
+    return { ok: true, models: result.models.length, cached: result.cached, note: result.note };
+  } catch (error) { return { ok: false, error: error instanceof AgyError ? error : new AgyError("failed", String((error as Error)?.message ?? error)) }; }
 }
 
 export function createAgyProvider() {

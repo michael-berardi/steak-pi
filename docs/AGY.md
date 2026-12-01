@@ -13,6 +13,18 @@ agy                                                            # run it once and
 
 Then, in Pi or Steak DSH, pick a model under the **Google Antigravity CLI (agy)** provider. `/agy-status` reports whether agy is installed and signed in.
 
+## How often Steak Pi runs `agy models`
+
+Pi asks every provider whether it is usable on each availability refresh (twice at once), and the model list comes from `agy models`, which contacts Google's service. Asking on every refresh from every Pi process got an account throttled (`HARD_THROTTLE`), so every caller goes through one shared, rate-limited answer:
+
+- **One probe at a time.** Concurrent callers in a Pi process share one in-flight `agy models`; an `O_EXCL` claim file stops two Pi processes probing together. A claim whose process is gone, or that is older than 60 s, is taken over, but a process that died mid-probe still counts toward the floor below.
+- **A hard floor.** No path, including `/agy-status`, runs `agy models` more than once per 30 s per agy binary across every Pi process sharing the cache file. Inside the floor you get the last answer.
+- **Reuse.** A good model list is reused for 10 minutes. A failure (not installed, signed out, timed out, a non-zero exit, an empty list) is cached too and re-thrown with its cause and when the next probe is due; the wait starts at 1 minute and doubles on each consecutive failure up to 30 minutes. When agy's output shows throttling or quota exhaustion (`HARD_THROTTLE`, `RESOURCE_EXHAUSTED`, `429`, rate limit) the wait is at least 15 minutes.
+- **`/agy-status`** is an explicit check: it skips the 10-minute reuse and the ordinary failure wait (useful right after signing in), but still respects the 30 s floor and a throttle wait, and says when it showed a cached answer and why.
+- **Fixed directory.** `agy models` runs from your home directory, never from the session's working directory.
+
+The shared answer lives in `~/.pi/agent/agy/models-cache.json` (under `PI_CODING_AGENT_DIR` when set; `STEAK_PI_AGY_MODELS_CACHE` names another file). It is owner-only (0600 in a 0700 directory), written atomically, and holds, per resolved agy binary path, the time of the last probe, whether it succeeded, the model ids and names or the error kind and cleaned message (URLs removed), the count of consecutive failures and the earliest next probe. No credentials, URLs or prompts are stored. At most 8 binaries are kept; `models-cache.json.lock` exists only while a probe runs. A damaged file is ignored and replaced. To clear it, delete both files; the next check probes at once (the 30 s floor then applies again from that probe).
+
 ## Two transports
 
 Set `STEAK_PI_AGY_TRANSPORT` (Pi) or `STEAK_DSH_AGY_TRANSPORT` (Steak DSH; wins when both are set) to `acp`, `headless` or `auto`. The default `auto` tries ACP and otherwise uses headless. Any other value is a named error, not a silent default.
@@ -75,7 +87,7 @@ ACP abort sends `session/cancel` and ends the stream as aborted. Headless abort 
 | ACP protocol / bridge failure | named, including missing HTTP MCP capability, unknown stop reason, or transport failure |
 | timeout / cancelled / interrupted / waiting | named, with agy's status |
 
-The provider is normally hidden when agy is missing or signed out. A signed-out headless agy waits a minute for a browser sign-in; Steak Pi stops it 1.5 s after agy says "Authentication required" and names the cause.
+The provider is normally hidden when agy is missing, signed out or throttled (`agy models was throttled by the service ...` names the cause and the wait). A signed-out headless agy waits a minute for a browser sign-in; Steak Pi stops it 1.5 s after agy says "Authentication required" and names the cause.
 
 ## Settings
 
@@ -85,6 +97,7 @@ The provider is normally hidden when agy is missing or signed out. A signed-out 
 | `STEAK_PI_AGY_BIN` | Path of the `agy` binary (default `agy` on PATH). Tests point it at a fake. |
 | `STEAK_PI_AGY_MODE` | Headless only: `accept-edits`, `auto` or `plan`; default: agy's own default. |
 | `STEAK_PI_AGY_TIMEOUT_MS` | Longest headless turn; default 1,800,000. |
+| `STEAK_PI_AGY_MODELS_CACHE` | File for the shared `agy models` answer; default `~/.pi/agent/agy/models-cache.json`. |
 
 ## Verification and limits
 

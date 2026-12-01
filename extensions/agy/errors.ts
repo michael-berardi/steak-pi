@@ -1,7 +1,7 @@
 // Named failures of the agy route. Every error says its cause; none is swallowed into a fallback.
 export const INSTALL_COMMAND = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
 
-export type AgyErrorKind = "missing" | "signed-out" | "model-unavailable" | "timeout" | "cancelled" | "interrupted" | "failed" | "protocol";
+export type AgyErrorKind = "missing" | "signed-out" | "model-unavailable" | "timeout" | "cancelled" | "interrupted" | "failed" | "protocol" | "throttled";
 
 export class AgyError extends Error {
   override name = "AgyError";

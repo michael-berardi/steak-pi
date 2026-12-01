@@ -16,9 +16,9 @@ const log = join(dir, "argv.log"), stdinLog = join(dir, "stdin.log"), pids = joi
 const saved = { ...process.env };
 
 beforeEach(() => {
-  clearModelCache(); knownConversations.clear();
   writeFileSync(log, ""); writeFileSync(pids, ""); writeFileSync(stdinLog, "");
-  Object.assign(process.env, { STEAK_PI_AGY_BIN: FAKE, FAKE_AGY_LOG: log, FAKE_AGY_STDIN: stdinLog, FAKE_AGY_PIDS: pids });
+  Object.assign(process.env, { STEAK_PI_AGY_BIN: FAKE, FAKE_AGY_LOG: log, FAKE_AGY_STDIN: stdinLog, FAKE_AGY_PIDS: pids, STEAK_PI_AGY_MODELS_CACHE: join(dir, "cache", "models-cache.json") });
+  clearModelCache(); knownConversations.clear();
   delete process.env.FAKE_AGY_SCENARIO; delete process.env.STEAK_PI_AGY_MODE;
 });
 afterEach(() => { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); });

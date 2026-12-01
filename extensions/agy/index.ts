@@ -37,9 +37,11 @@ export default function agyExtension(pi: ExtensionAPI): void {
   pi.registerCommand("agy-status", {
     description: "Check the Antigravity CLI (agy) install and sign-in",
     handler: async (_args, ctx) => {
-      const status = await agyStatus(ctx.signal);
+      // An explicit check skips the 10-minute reuse of a good answer and the ordinary failure backoff, but never the
+      // 30 s floor or a throttle wait; the message says when the answer is cached and why.
+      const status = await agyStatus(ctx.signal, { force: true });
       if (!status.ok) { ctx.ui.notify(status.error.message, "error"); return; }
-      ctx.ui.notify(`agy is installed and signed in (${status.models} models on this plan). Install command if needed: ${INSTALL_COMMAND}`, "info");
+      ctx.ui.notify(`agy is installed and signed in (${status.models} models on this plan${status.note ? `; ${status.note}` : ""}). Install command if needed: ${INSTALL_COMMAND}`, "info");
     },
   });
 }
