@@ -45,9 +45,27 @@ export function bridgeResultFrom(message: any): BridgeToolResult {
   };
 }
 
+function systemTextOf(message: any): string {
+  const parts: string[] = [];
+  const direct = textOf(message?.content).trim();
+  if (direct) parts.push(direct);
+  // Pi 1.0.4 stores structured system prompts (such as USAP task briefs and cwd) in `message.sections` with `content: ""`.
+  if (message?.sections && typeof message.sections === "object") {
+    for (const value of Object.values(message.sections)) {
+      const rendered = textOf(value).trim();
+      if (rendered) parts.push(rendered);
+    }
+  }
+  return parts.join("\n\n");
+}
+
 /** ACP owns the live conversation: send system instructions plus the user's unfinished request, not a transcript replay. */
-export function buildAcpPrompt(messages: readonly any[], fresh: boolean): string {
-  const system = messages.filter((m) => m?.role === "system").map((m) => textOf(m.content)).filter(Boolean).join("\n\n");
+export function buildAcpPrompt(messages: readonly any[], fresh: boolean, hasBridgeTools = false): string {
+  const systemParts = messages.filter((m) => m?.role === "system").map(systemTextOf).filter(Boolean);
+  if (hasBridgeTools) {
+    systemParts.push("Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_) for reading files, searching, editing, and running commands; built-in Antigravity filesystem/shell tools are disabled in this Pi-guarded session.");
+  }
+  const system = systemParts.join("\n\n");
   let last = -1;
   for (let i = messages.length - 1; i >= 0; i--) if (messages[i]?.role === "user") { last = i; break; }
   if (last < 0) throw new AgyError("failed", "ACP needs a user message to answer");
@@ -205,7 +223,7 @@ export function streamAgyAcp(
       };
 
       if (freshTurn) {
-        const promptText = buildAcpPrompt(context.messages, session.isFresh);
+        const promptText = buildAcpPrompt(context.messages, session.isFresh, tools.length > 0);
         void session.prompt(promptText, { modelId: model.id, reasoning: options?.reasoning, signal: options?.signal, timeoutMs: options?.timeoutMs })
           .then((result) => turn!.settle({ stopReason: result.stopReason }), (error) => turn!.settle({ error }));
       }

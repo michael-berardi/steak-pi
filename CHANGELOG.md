@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.48.3 (2026-12-01)
+
+### Fixed
+- Extract Pi 1.0.4 structured `system` message `sections` (such as USAP task briefs and `<cwd>`) in `extensions/agy/acp/stream.ts` (`buildAcpPrompt`) and instruct `agy acp` to call the loopback `pi-tools` MCP tools when Pi tools are advertised.
+
 ## 0.48.2 (2026-12-01)
 
 ### Fixed

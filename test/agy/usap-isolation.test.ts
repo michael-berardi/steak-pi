@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { answerPermission, closeAcpSession, getAcpSession, isDeclaredPiBridgeTool, resetAcpSessions } from "../../extensions/agy/acp/session.ts";
-import { streamAgyAcp } from "../../extensions/agy/acp/stream.ts";
+import { buildAcpPrompt, streamAgyAcp } from "../../extensions/agy/acp/stream.ts";
 import { createAgyProvider } from "../../extensions/agy/provider.ts";
 import { createUltratermSubagentsExtension } from "../../extensions/ultraterm-subagents.ts";
 import { parseRoutingConfig, RoutingConfigError, setRoutingConfigOverride } from "../../src/routing-config.ts";
@@ -155,6 +155,17 @@ describe("Antigravity ACP per-session isolation for concurrent USAP workers", ()
       declared,
     );
     expect(deniedUndeclared).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+  });
+
+  it("extracts Pi 1.0.4 system message sections and adds pi-tools routing in buildAcpPrompt", () => {
+    const prompt = buildAcpPrompt([
+      { role: "system", content: "", sections: { preamble: "USAP leaf brief: inspect commit e29f53749.", cwd: "<cwd>/tmp/repo</cwd>" } },
+      { role: "user", content: [{ type: "text", text: "Execute the assigned leaf." }] },
+    ], true, true);
+    expect(prompt).toContain("USAP leaf brief: inspect commit e29f53749.");
+    expect(prompt).toContain("<cwd>/tmp/repo</cwd>");
+    expect(prompt).toContain("pi-tools MCP tools");
+    expect(prompt).toContain("Execute the assigned leaf.");
   });
 });
 
