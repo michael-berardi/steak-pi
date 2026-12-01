@@ -31,6 +31,152 @@ export interface McpBridge {
 const PREFIX = "pi_";
 const MAX_BODY = 1_048_576;
 const KEEPALIVE_MS = 15_000;
+/** agy's SplitEnabledToolsByEagerLazy demotes MCP tools above ~640 serialized bytes to lazy (inaccessible in ACP). */
+export const AGY_EAGER_TOOL_MAX_BYTES = 560;
+
+export interface CompactedMcpTool {
+  entry: { name: string; description: string; inputSchema: Record<string, unknown> };
+  compacted: boolean;
+}
+
+function firstSentence(text: string, maxChars: number): string {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const match = /^(.+?[.!?])(?:\s|$)/.exec(clean);
+  const chosen = match ? match[1] : clean;
+  return chosen.length <= maxChars ? chosen : chosen.slice(0, Math.max(0, maxChars - 1)).trimEnd() + "…";
+}
+
+function compactSchemaNode(schema: unknown, depth: number, collapseNestedObjects: boolean): Record<string, unknown> {
+  if (!schema || typeof schema !== "object") return { type: "object" };
+  const node = schema as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (typeof node.type === "string") out.type = node.type;
+  if (Array.isArray(node.enum) && node.enum.length > 0 && node.enum.length <= 12) {
+    if (Buffer.byteLength(JSON.stringify(node.enum)) <= 160) out.enum = node.enum;
+  }
+  if (Array.isArray(node.required) && node.required.length > 0) out.required = node.required;
+  if (node.properties && typeof node.properties === "object") {
+    if (!(collapseNestedObjects && depth >= 1)) {
+      const props: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node.properties as Record<string, unknown>)) {
+        props[k] = compactSchemaNode(v, depth + 1, collapseNestedObjects);
+      }
+      out.properties = props;
+    }
+  }
+  if (node.items && typeof node.items === "object") {
+    out.items = compactSchemaNode(node.items, depth + 1, collapseNestedObjects);
+  }
+  if (!out.type && out.properties) out.type = "object";
+  return out;
+}
+
+/**
+ * Compact one Pi tool declaration so agy keeps it in Eager MCP declarations (ACP has no call_mcp_tool for lazy tools).
+ * Tools already within maxBytes pass through unchanged.
+ */
+export function compactBridgeTool(tool: BridgeTool, maxBytes = AGY_EAGER_TOOL_MAX_BYTES): CompactedMcpTool {
+  const rawSchema = (tool.parameters && typeof tool.parameters === "object")
+    ? tool.parameters
+    : { type: "object" };
+  const rawEntry = { name: `${PREFIX}${tool.name}`, description: tool.description ?? "", inputSchema: rawSchema };
+  if (Buffer.byteLength(JSON.stringify(rawEntry)) <= maxBytes) {
+    return { entry: rawEntry, compacted: false };
+  }
+
+  // Pass 1: concise top-level description + strip verbose nested descriptions/constraints, keep full structure.
+  let desc = firstSentence(tool.description ?? "", 120);
+  let schema = compactSchemaNode(rawSchema, 0, false);
+  let entry = { name: `${PREFIX}${tool.name}`, description: desc, inputSchema: schema };
+  if (Buffer.byteLength(JSON.stringify(entry)) <= maxBytes) {
+    return { entry, compacted: true };
+  }
+
+  // Pass 2: collapse nested object properties (depth >= 1) and shorten description; keep all top-level keys.
+  desc = firstSentence(tool.description ?? "", 72);
+  schema = compactSchemaNode(rawSchema, 0, true);
+  entry = { name: `${PREFIX}${tool.name}`, description: desc, inputSchema: schema };
+  if (Buffer.byteLength(JSON.stringify(entry)) <= maxBytes) {
+    return { entry, compacted: true };
+  }
+
+  // Pass 3: mega-tools with many top-level fields — pack required properties first, then optional ones until maxBytes,
+  // with additionalProperties: true so agy forwards documented optional arguments untouched to Pi's validator.
+  desc = firstSentence(tool.description ?? "", 48);
+  const allProps = (schema.properties && typeof schema.properties === "object")
+    ? schema.properties as Record<string, unknown>
+    : {};
+  const required = Array.isArray(schema.required) ? schema.required.map(String) : [];
+  const requiredSet = new Set(required);
+  const orderedKeys = [...required.filter((k) => k in allProps), ...Object.keys(allProps).filter((k) => !requiredSet.has(k))];
+  const packedProps: Record<string, unknown> = {};
+  const buildPacked = (d: string) => ({
+    name: `${PREFIX}${tool.name}`,
+    description: d,
+    inputSchema: {
+      type: "object",
+      ...(required.length ? { required } : {}),
+      properties: packedProps,
+      additionalProperties: true,
+    },
+  });
+  for (const key of orderedKeys) {
+    const val = allProps[key];
+    const simpleVal = (val && typeof val === "object" && "enum" in (val as Record<string, unknown>))
+      ? { type: (val as Record<string, unknown>).type ?? "string" }
+      : val;
+    packedProps[key] = simpleVal;
+    if (Buffer.byteLength(JSON.stringify(buildPacked(desc))) > maxBytes) {
+      if (!requiredSet.has(key)) {
+        delete packedProps[key];
+        break;
+      }
+      // Required field pushed over: shorten description to fit required fields.
+      desc = desc.slice(0, 24);
+    }
+  }
+  entry = buildPacked(desc);
+  if (Buffer.byteLength(JSON.stringify(entry)) > maxBytes) {
+    entry = buildPacked("");
+  }
+  return { entry, compacted: true };
+}
+
+function summarizeType(schema: unknown, depth = 0): string {
+  if (!schema || typeof schema !== "object") return "any";
+  const node = schema as Record<string, unknown>;
+  if (Array.isArray(node.enum) && node.enum.length > 0) {
+    return node.enum.slice(0, 12).map((v) => JSON.stringify(v)).join("|");
+  }
+  if (node.type === "array") {
+    return `[${summarizeType(node.items, depth)}]`;
+  }
+  if (node.type === "object" || node.properties) {
+    const props = node.properties && typeof node.properties === "object"
+      ? Object.entries(node.properties as Record<string, unknown>)
+      : [];
+    if (!props.length || depth >= 2) return "object";
+    const req = new Set(Array.isArray(node.required) ? node.required.map(String) : []);
+    const fields = props.slice(0, 20).map(([k, v]) => `${k}${req.has(k) ? "" : "?"}:${summarizeType(v, depth + 1)}`);
+    if (props.length > 20) fields.push(`+${props.length - 20} more`);
+    return `{${fields.join(", ")}}`;
+  }
+  return typeof node.type === "string" ? node.type : "any";
+}
+
+/** Concise system-prompt reference for any Pi tools whose MCP schema was compacted for agy's eager tool cap. */
+export function formatCompactedToolReference(tools: readonly BridgeTool[], maxBytes = AGY_EAGER_TOOL_MAX_BYTES): string {
+  const lines: string[] = [];
+  for (const tool of tools) {
+    if (!compactBridgeTool(tool, maxBytes).compacted) continue;
+    const summary = firstSentence(tool.description ?? "", 160);
+    const sig = summarizeType(tool.parameters ?? { type: "object" }, 0);
+    lines.push(`- ${PREFIX}${tool.name}: ${summary} Args: ${sig}`);
+  }
+  if (!lines.length) return "";
+  return `[Pi tool schemas]\n${lines.join("\n")}`;
+}
 
 /** Fixed-length digests make the comparison independent of token length (no early exit on a mismatch). */
 export function constantTimeEqual(a: string, b: string): boolean {
@@ -88,7 +234,7 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
             break;
           case "tools/list": {
             const tools = await source.list();
-            result = { tools: tools.map((tool) => ({ name: `${PREFIX}${tool.name}`, description: tool.description, inputSchema: tool.parameters ?? { type: "object" } })) };
+            result = { tools: tools.map((tool) => compactBridgeTool(tool).entry) };
             break;
           }
           case "tools/call": {

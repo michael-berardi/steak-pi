@@ -325,9 +325,104 @@ describe("USAP harness: agy and agyDefaults", () => {
     const dupRes = await answerPermission({ toolCall: { title: "MCP Tool ultraterm_hub" }, options }, handler, false, declared);
     expect(dupRes).toEqual({ outcome: { outcome: "selected", optionId: "reject-once" } });
     expect(prompted).toBe(false);
-    // Genuine native agy tool: still goes through the user's approval handler.
-    const nativeRes = await answerPermission({ toolCall: { name: "read_file", title: "Read File" }, options }, handler, false, declared);
+    // Built-in agy tool shadowed by a declared Pi tool (read_file when pi_read is declared): auto-rejected without hanging on confirm.
+    const shadowedNative = await answerPermission({ toolCall: { name: "read_file", title: "Read File" }, options }, handler, false, declared);
+    expect(shadowedNative).toEqual({ outcome: { outcome: "selected", optionId: "reject-once" } });
+    expect(prompted).toBe(false);
+    // Genuine unshadowed native agy tool (e.g. search_web, or edit_file when edit is not declared): still goes through the user's approval handler.
+    const nativeRes = await answerPermission({ toolCall: { name: "search_web", title: "Search Web" }, options }, handler, false, declared);
     expect(nativeRes).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
     expect(prompted).toBe(true);
+  });
+
+  it("compacts oversized Pi tool schemas below agy's eager tool cap and emits a system-prompt reference", async () => {
+    const { AGY_EAGER_TOOL_MAX_BYTES, compactBridgeTool, formatCompactedToolReference } = await import("../../extensions/agy/acp/mcp-bridge.ts");
+    const tools = [
+      {
+        name: "write",
+        description: "Write a file.",
+        parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
+      },
+      {
+        name: "read",
+        description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Path to the file to read (relative or absolute)" },
+            offset: { type: "number", description: "Line number to start reading from (1-indexed)" },
+            limit: { type: "number", description: "Maximum number of lines to read" },
+          },
+          required: ["path"],
+        },
+      },
+      {
+        name: "edit",
+        description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits.",
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Path to the file to edit" },
+            edits: {
+              type: "array",
+              description: "One or more targeted replacements.",
+              items: {
+                type: "object",
+                properties: {
+                  oldText: { type: "string", description: "Exact text to replace." },
+                  newText: { type: "string", description: "Replacement text." },
+                },
+                required: ["oldText", "newText"],
+              },
+            },
+          },
+          required: ["path", "edits"],
+        },
+      },
+      {
+        name: "ultraterm_subagents",
+        description: "Dispatch parallel subagent tasks through UltraTerm USAP with isolated workspaces, DAG dependencies, and automatic routing across available providers.",
+        parameters: {
+          type: "object",
+          required: ["goal", "tasks"],
+          properties: Object.fromEntries([
+            ["goal", { type: "string", description: "Overall goal" }],
+            ["tasks", { type: "array", items: { type: "object", properties: { label: { type: "string" }, task: { type: "string" }, role: { type: "string" } }, required: ["label", "task"] } }],
+            ["background", { type: "boolean", description: "Run in background" }],
+            ["concurrency", { type: "integer", description: "Max parallel workers" }],
+            ["harness", { type: "string" }],
+            ["model", { type: "string" }],
+            ["profile", { type: "string" }],
+            ["thinking", { type: "string" }],
+            ["workspace", { type: "string" }],
+            ["timeoutMs", { type: "integer" }],
+            ["maxTurns", { type: "integer" }],
+            ["requireImages", { type: "boolean" }],
+            ["claudeAccount", { type: "string" }],
+            ["constraints", { type: "array", items: { type: "string" } }],
+            ["contract", { type: "string" }],
+            ["routeReason", { type: "string" }],
+            ["thinkingReason", { type: "string" }],
+          ]),
+        },
+      },
+    ];
+    for (const tool of tools) {
+      const { entry, compacted } = compactBridgeTool(tool);
+      expect(Buffer.byteLength(JSON.stringify(entry)), tool.name).toBeLessThanOrEqual(AGY_EAGER_TOOL_MAX_BYTES);
+      expect(entry.name).toBe(`pi_${tool.name}`);
+      if (tool.name === "write") expect(compacted).toBe(false);
+      else expect(compacted).toBe(true);
+    }
+    const ref = formatCompactedToolReference(tools);
+    expect(ref).toContain("[Pi tool schemas]");
+    expect(ref).toContain("pi_read:");
+    expect(ref).toContain("pi_edit:");
+    expect(ref).toContain("oldText:string");
+    expect(ref).toContain("pi_ultraterm_subagents:");
+    expect(ref).not.toContain("pi_write:");
+    const prompt = buildAcpPrompt([{ role: "user", content: [{ type: "text", text: "Hi" }] }], true, tools);
+    expect(prompt).toContain("[Pi tool schemas]");
+    expect(prompt).toContain("pi_edit:");
   });
 });

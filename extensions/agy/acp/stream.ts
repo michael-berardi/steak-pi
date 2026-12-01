@@ -12,7 +12,7 @@ import { learnedContextWindows, learnedEfforts, thinkingLevelMapFromOptions } fr
 import { closeAcpSession, getAcpSession, type AcpSession, type TurnUpdate } from "./session.ts";
 import { acpLog, probeAcpSupport, resolveTransport } from "./transport.ts";
 import { AcpToolLoop, toolError, type AcpTurn, type ParkedCall } from "./tool-loop.ts";
-import type { BridgeTool, BridgeToolResult } from "./mcp-bridge.ts";
+import { formatCompactedToolReference, type BridgeTool, type BridgeToolResult } from "./mcp-bridge.ts";
 
 /** Give agy a moment to issue every tool call of one parallel step before ending the Pi turn with toolUse. */
 const PARALLEL_WINDOW_MS = 75;
@@ -61,10 +61,14 @@ function systemTextOf(message: any): string {
 }
 
 /** ACP owns the live conversation: send system instructions plus the user's unfinished request, not a transcript replay. */
-export function buildAcpPrompt(messages: readonly any[], fresh: boolean, hasBridgeTools = false): string {
+export function buildAcpPrompt(messages: readonly any[], fresh: boolean, bridgeTools: boolean | readonly BridgeTool[] = false): string {
   const systemParts = messages.filter((m) => m?.role === "system").map(systemTextOf).filter(Boolean);
+  const toolsList = Array.isArray(bridgeTools) ? bridgeTools : [];
+  const hasBridgeTools = Array.isArray(bridgeTools) ? bridgeTools.length > 0 : Boolean(bridgeTools);
   if (hasBridgeTools) {
     systemParts.push("Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_, including pi_ultraterm_subagents and pi_ultraterm_hub for subagents) for reading files, searching, editing, running commands, and delegating subagents; built-in Antigravity tools and external MCP servers are disabled in this Pi-guarded session.");
+    const ref = formatCompactedToolReference(toolsList);
+    if (ref) systemParts.push(ref);
   }
   const system = systemParts.join("\n\n");
   let last = -1;
@@ -196,8 +200,8 @@ export function streamAgyAcp(
       for (const call of turn.calls.values()) {
         if (call.answered) continue;
         const answer = answers.get(call.id);
-        if (answer) call.resolve(answer);
-        else if (call.step < step) call.resolve(toolError(`Pi tool result missing for ${call.name} (${call.id})`));
+        if (answer) turn.answer(call.id, answer);
+        else if (call.step < step) turn.answer(call.id, toolError(`Pi tool result missing for ${call.name} (${call.id})`));
       }
 
       start();
@@ -239,7 +243,7 @@ export function streamAgyAcp(
       };
 
       if (freshTurn) {
-        const promptText = buildAcpPrompt(context.messages, session.isFresh, tools.length > 0);
+        const promptText = buildAcpPrompt(context.messages, session.isFresh, tools);
         // One ACP `session/prompt` spans an entire multi-step tool loop (including long test suites), so use an
         // inactivity timeout (reset on every ACP frame and paused while Pi runs a parked MCP tool call) rather than
         // a wall-clock deadline that would kill an actively progressing turn; cancellation still flows via `options.signal`.

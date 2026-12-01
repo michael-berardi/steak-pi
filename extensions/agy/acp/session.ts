@@ -63,6 +63,7 @@ export class AcpSession {
   readonly advertisedTools: Set<string>;
   private readonly env: Record<string, string | undefined>;
   private onPermission?: AcpPermissionHandler;
+  private readonly hasPendingPermission: () => boolean;
   private options: AcpConfigOption[];
   private usageSeq = 0;
   private lastConsumedUsageSeq = 0;
@@ -79,7 +80,7 @@ export class AcpSession {
   private lastOccupancy?: ReturnType<typeof normalizeAcpUsage>;
   private lastPromptUsage?: ReturnType<typeof normalizeAcpUsage>;
 
-  private constructor(init: { sessionId: string; child: ChildProcess; bridge: McpBridge; peer: AcpPeer; options: AcpConfigOption[]; toolLoop: AcpToolLoop; advertisedTools: Set<string>; env: Record<string, string | undefined>; onPermission?: AcpPermissionHandler }) {
+  private constructor(init: { sessionId: string; child: ChildProcess; bridge: McpBridge; peer: AcpPeer; options: AcpConfigOption[]; toolLoop: AcpToolLoop; advertisedTools: Set<string>; env: Record<string, string | undefined>; onPermission?: AcpPermissionHandler; hasPendingPermission: () => boolean }) {
     this.sessionId = init.sessionId;
     this.child = init.child;
     this.bridge = init.bridge;
@@ -89,6 +90,7 @@ export class AcpSession {
     this.advertisedTools = init.advertisedTools;
     this.env = init.env;
     this.onPermission = init.onPermission;
+    this.hasPendingPermission = init.hasPendingPermission;
   }
 
   static async create(options: AcpSessionOptions): Promise<AcpSession> {
@@ -100,6 +102,7 @@ export class AcpSession {
     let child: ChildProcess | undefined;
     let peer: AcpPeer | undefined;
     let self: AcpSession | undefined;
+    let pendingPermissions = 0;
     let stderr = "";
     let spawnError: NodeJS.ErrnoException | undefined;
     try {
@@ -123,8 +126,14 @@ export class AcpSession {
         output: child.stdin!,
         onRequest: async (method, params) => {
           if (method !== "session/request_permission") return null;
-          const declared = new Set((await (self?.toolLoop ?? toolLoop).source().list()).map((t) => t.name));
-          return await answerPermission(params, self?.onPermission ?? options.onPermission ?? permissionHandler, self?.toolLoop.turn?.cancelled ?? false, declared);
+          pendingPermissions++;
+          try {
+            const declared = new Set((await (self?.toolLoop ?? toolLoop).source().list()).map((t) => t.name));
+            return await answerPermission(params, self?.onPermission ?? options.onPermission ?? permissionHandler, self?.toolLoop.turn?.cancelled ?? false, declared);
+          } finally {
+            pendingPermissions = Math.max(0, pendingPermissions - 1);
+            peer?.touch();
+          }
         },
         onNotification: (method, params: any) => { if (method === "session/update") self?.receiveUpdate(params?.update ?? {}); },
       });
@@ -155,7 +164,7 @@ export class AcpSession {
         }],
       }, { signal: options.signal, timeoutMs: options.timeoutMs ?? 20_000 });
       if (!created?.sessionId) throw new AgyError("protocol", "ACP session/new returned no sessionId");
-      const session = new AcpSession({ sessionId: created.sessionId, child, bridge, peer, options: created.configOptions ?? [], toolLoop, advertisedTools, env: options.env, onPermission: options.onPermission });
+      const session = new AcpSession({ sessionId: created.sessionId, child, bridge, peer, options: created.configOptions ?? [], toolLoop, advertisedTools, env: options.env, onPermission: options.onPermission, hasPendingPermission: () => pendingPermissions > 0 });
       self = session;
       session.contextWindow = contextWindowFromOptions(session.options);
       return session;
@@ -290,7 +299,7 @@ export class AcpSession {
         signal: options.signal,
         timeoutMs: options.timeoutMs ?? 600_000,
         idle: true,
-        isIdlePaused: () => turn.hasUnansweredCalls(),
+        isIdlePaused: () => turn.hasUnansweredCalls() || this.hasPendingPermission(),
       });
       if (result?.usage && typeof result.usage === "object") {
         const normalized = normalizeAcpUsage(result.usage);
@@ -364,6 +373,44 @@ export function isShadowedDuplicateUsapTool(toolName: string | undefined, toolTi
   return false;
 }
 
+const SHADOWED_NATIVE_TOOL_MAP: Record<string, string> = {
+  read_file: "read",
+  "read file": "read",
+  edit_file: "edit",
+  "edit file": "edit",
+  replace_file_content: "edit",
+  multi_replace_file_content: "edit",
+  write_file: "write",
+  write_to_file: "write",
+  "write file": "write",
+  run_command: "bash",
+  "run command": "bash",
+  find_by_name: "find",
+  "find files": "find",
+  grep_search: "grep",
+  "grep search": "grep",
+  list_dir: "ls",
+  "list directory": "ls",
+  invoke_subagent: "ultraterm_subagents",
+  define_subagent: "ultraterm_subagents",
+  manage_subagents: "ultraterm_subagents",
+};
+
+/** True when agy tries a built-in Antigravity tool whose equivalent Pi tool is already declared in pi-tools.
+ * Rejecting it immediately prevents hanging unattended panes on ctx.ui.confirm and stops native tools from
+ * bypassing Pi's write-requires-read, ownedPaths, allowBash, and transcript tracking. */
+export function isShadowedNativeTool(toolName: string | undefined, toolTitle: string | undefined, declaredTools: ReadonlySet<string>): boolean {
+  if (declaredTools.size === 0) return false;
+  if (isDeclaredPiBridgeTool(toolName, declaredTools, toolTitle)) return false;
+  for (const candidate of [toolName, toolTitle]) {
+    if (!candidate) continue;
+    const key = candidate.trim().toLowerCase();
+    const piTool = SHADOWED_NATIVE_TOOL_MAP[key];
+    if (piTool && declaredTools.has(piTool)) return true;
+  }
+  return false;
+}
+
 /** Answer agy's permission requests: forward declared loopback `pi-tools` calls to Pi's guarded tool loop;
  * auto-reject duplicate external USAP tools when Pi already provides them; route every other (native agy) tool
  * through Pi's approval handler and never auto-allow it here. */
@@ -381,7 +428,7 @@ export async function answerPermission(
     const allowOnce = options.find((o) => String(o.kind ?? "") === "allow_once") ?? options.find((o) => String(o.kind ?? "").startsWith("allow"));
     if (allowOnce) return { outcome: { outcome: "selected", optionId: String(allowOnce.optionId) } };
   }
-  if (isShadowedDuplicateUsapTool(toolName, toolTitle, declaredTools)) {
+  if (isShadowedDuplicateUsapTool(toolName, toolTitle, declaredTools) || isShadowedNativeTool(toolName, toolTitle, declaredTools)) {
     const rejected = options.find((o) => String(o.kind ?? "").startsWith("reject"));
     return rejected ? { outcome: { outcome: "selected", optionId: String(rejected.optionId) } } : { outcome: { outcome: "cancelled" } };
   }

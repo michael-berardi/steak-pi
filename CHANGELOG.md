@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.49.6 — 2026-12-01
+
+- **Keep every Pi tool eager in `agy acp` (`extensions/agy/acp/mcp-bridge.ts`, `stream.ts`):** Compact oversized Pi MCP tool schemas below `agy`'s ~640-byte per-tool eager ceiling (so `pi_read`, `pi_edit`, `pi_grep`, `pi_todo`, `pi_ultracompress_recall`, `pi_ultraterm_hub`, and `pi_ultraterm_subagents` are never silently dropped to inaccessible lazy tools in ACP mode) while emitting a concise `[Pi tool schemas]` reference in the system instructions for any compacted tool.
+- **Stop ACP permission hangs on shadowed built-in tools (`extensions/agy/acp/session.ts`, `stream.ts`):** Auto-reject built-in Antigravity tools (`read_file`, `edit_file`, `write_file`, `run_command`, `find_by_name`, `grep_search`, `list_dir`, `invoke_subagent`, etc.) when Pi already declares the matching `pi_*` tool so unattended panes never block on `ctx.ui.confirm` until the 10-minute ACP idle timeout or bypass Pi's guards; pause the ACP idle watchdog while any genuine unshadowed permission dialog is open; and route Pi tool results through `turn.answer()` so the ACP inactivity timer resets after every tool step.
+
 ## 0.49.5 — 2026-12-01
 
 - Prevent live sibling Steak Pi panes from clobbering each other's `~/.ultraterm/agent-state/<session>.json` file after slot renumbering by writing a PID-disambiguated `<session>.<pid>.json` when another live peer owns the primary file (and sweeping dead-PID disambiguated files on startup).
