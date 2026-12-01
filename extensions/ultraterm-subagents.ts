@@ -40,7 +40,8 @@ import {
 import { SessionScheduler } from "../src/subagents/scheduler.ts";
 import { canonicalSessionFile, CheckpointStore, diagnoseRun, isInProcessCheckpointCollision, recoveredRun, type Checkpoint } from "../src/subagents/checkpoints.ts";
 import { defaultWorktreeRoot, isSafeWorktreeReceipt, resolveGitRepo, sweepOrphanWorktrees } from "../src/subagents/worktree.ts";
-import { renderSubagentCall, renderSubagentResult, renderSubagentLive } from "../src/subagents/render.ts";
+import { renderSubagentCall, renderSubagentCompactLine, renderSubagentResult, renderSubagentLive } from "../src/subagents/render.ts";
+import { isCompactToolsActive } from "../src/tui/tool-collapse.ts";
 import type { PiWorkerRuntime, PiWorkerRunnerOptions, PiWorkerSessionFactory } from "../src/subagents/pi-worker.ts";
 import type { ClaudeSpawn, ClaudeWorkerRunnerOptions } from "../src/subagents/claude-worker.ts";
 import type { DshSpawn, DshWorkerRunnerOptions, DshWorkerRuntime } from "../src/subagents/dsh-worker.ts";
@@ -2338,7 +2339,11 @@ export function createUltratermSubagentsExtension(
     pi.registerMessageRenderer?.("ultraterm-subagents-complete", (message, options, theme) => {
       const details = message.details as { runs?: RunView[] } | undefined;
       const runs = details?.runs ?? [];
-      return renderSubagentResult({ content: [{ type: "text", text: typeof message.content === "string" ? message.content : "Subagents settled" }], details: runs.length === 1 ? { run: runs[0] } : { runs } }, options, theme);
+      const payload = { content: [{ type: "text", text: typeof message.content === "string" ? message.content : "Subagents settled" }], details: runs.length === 1 ? { run: runs[0] } : { runs } };
+      if (!options?.expanded && isCompactToolsActive()) {
+        return renderSubagentCompactLine(payload, theme);
+      }
+      return renderSubagentResult(payload, options, theme);
     });
 
     // Per-turn route availability: what is up, what is cooling until when, and the next usable route, so a parent

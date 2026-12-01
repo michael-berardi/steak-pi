@@ -312,15 +312,103 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
           tone: recorded ? "success" : "muted",
         });
       }
-    } else {
-      for (const entry of array(envelope.content, 8)) {
-        const text = record(entry).text;
-        if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, options?.expanded ? 40 : 8)) rows.push({ text: line });
+    } else if (details.action === "diagnose") {
+      if (options?.expanded) {
+        for (const entry of array(envelope.content, 8)) {
+          const text = record(entry).text;
+          if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, 40)) rows.push({ text: line });
+        }
+        rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+      } else {
+        const diag = record(details.diagnostics);
+        const runId = sanitize(diag.runId);
+        const state = sanitize(diag.state);
+        const reason = sanitize(diag.reason);
+        const stalled = array(diag.stalledTasks, 64).length;
+        const unanswered = array(diag.unansweredRequests, 64).length;
+        const warnings = array(diag.warnings, 16).length;
+        const readOnly = diag.readOnly === true;
+        const parts = ["Subagents · diagnose"];
+        if (runId) parts.push(runId);
+        if (state) parts.push(state);
+        else if (reason) parts.push(reason);
+        rows.push({
+          text: parts.join(" · "),
+          tone: stalled > 0 || warnings > 0 || readOnly ? "warning" : "muted",
+        });
+        const issues: string[] = [];
+        if (stalled > 0) issues.push(counted(stalled, "stalled task"));
+        if (unanswered > 0) issues.push(counted(unanswered, "unanswered request"));
+        if (warnings > 0) issues.push(counted(warnings, "warning"));
+        if (readOnly) issues.push("read-only");
+        if (issues.length > 0) rows.push({ text: issues.join(" · "), tone: "warning" });
+        rows.push({ text: "Ctrl+O · expand diagnostics", tone: "accent" });
       }
-      if (options?.expanded) rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+    } else {
+      const texts = array(envelope.content, 8)
+        .map((entry) => record(entry).text)
+        .filter((text): text is string => typeof text === "string" && text.trim().length > 0);
+      const looksLikeJson = !options?.expanded && texts.length > 0 && /^[\[{]/.test(texts[0].trimStart());
+      if (looksLikeJson) {
+        const actionName = sanitize(details.action);
+        rows.push({ text: `Subagents · ${actionName || "details"}`, tone: "muted" });
+        rows.push({ text: "Ctrl+O · expand details", tone: "accent" });
+      } else {
+        for (const text of texts) {
+          for (const line of text.split(/\r?\n/).slice(0, options?.expanded ? 40 : 8)) rows.push({ text: line });
+        }
+        if (options?.expanded) rows.push({ text: "Ctrl+O · collapse details", tone: "accent" });
+      }
     }
     if (!rows.length) rows.push({ text: "Subagents · no details", tone: "muted" });
     if (options?.isPartial && !failed) rows.push({ text: "Live progress", tone: "muted" });
     return rows;
   }, theme);
+}
+
+export function renderSubagentCompactLine(result: unknown, theme?: Theme): Component {
+  const envelope = record(result);
+  const details = record(envelope.details);
+  const run = record(details.run);
+  const runs = Array.isArray(details.runs) ? array(details.runs, 66).map(record) : (Array.isArray(run.tasks) ? [run] : []);
+  const failed = envelope.isError === true || runs.some((r) => {
+    const s = sanitize(r.state).toLowerCase();
+    return s === "failed" || s === "timed_out" || s === "aborted";
+  });
+  return {
+    render(width: number): string[] {
+      if (width <= 0) return [];
+      const color = (tone: Tone, text: string) => {
+        if (!theme) return text;
+        const colored = theme.fg(tone, text);
+        return (tone === "error" || tone === "warning") && theme.bold ? theme.bold(colored) : colored;
+      };
+      let label: string;
+      if (runs.length === 1) {
+        const tasks = array(runs[0].tasks, 64).map(record);
+        const singleName = tasks.length === 1 ? sanitize(tasks[0].label) : "";
+        const noun = tasks.length === 1 ? "Subagent" : "Subagents";
+        const detail = singleName ? `${truncate(singleName, 40)} · ${summary(tasks)}` : summary(tasks);
+        label = `${noun} · ${detail}`;
+      } else if (runs.length > 1) {
+        const totalTasks = runs.reduce((acc, r) => acc + array(r.tasks, 64).length, 0);
+        label = `Subagents · ${counted(runs.length, "run")}${totalTasks > 0 ? ` · ${counted(totalTasks, "task")}` : ""}`;
+      } else {
+        label = "Subagents · settled";
+      }
+      const icon = failed ? color("error", "!") : color("success", "✓");
+      const left = ` ${icon} ${color(failed ? "error" : "text", label)}`;
+      const hint = width >= 68 ? color("muted", "ctrl+o") : "";
+      if (hint) {
+        const leftW = visibleWidth(left);
+        const hintW = visibleWidth(hint);
+        const targetW = Math.max(1, width - 1);
+        if (leftW + 2 + hintW <= targetW) {
+          return [`${left}${" ".repeat(targetW - leftW - hintW)}${hint}`];
+        }
+      }
+      return [truncateToWidth(left, width, "…")];
+    },
+    invalidate() {},
+  };
 }

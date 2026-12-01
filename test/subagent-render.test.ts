@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { TuiMainScreen, type Terminal } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { renderSubagentCall, renderSubagentLive, renderSubagentResult, sanitize, truncate } from "../src/subagents/render.ts";
+import { renderSubagentCall, renderSubagentCompactLine, renderSubagentLive, renderSubagentResult, sanitize, truncate } from "../src/subagents/render.ts";
 
 import { setPinnedPanel } from "../src/tui/pinned-panels.ts";
 
@@ -357,7 +357,7 @@ describe("subagent render readability", () => {
 
   it("summarizes route-evidence and record-outcome hub results cleanly when collapsed and expands on Ctrl+O", () => {
     const rawText = [
-      "Route evidence: 2066 task record(s) in /Users/example/.pi/agent/route-evidence.jsonl.",
+      "Route evidence: 2066 task record(s) in /tmp/route-evidence.jsonl.",
       "class agentic-fix · timeWeight 0.0005 · floor 0.6 · explore 0.05",
       "  provider/model-a: healthy · p(pass) 0.90",
     ].join("\n");
@@ -365,7 +365,7 @@ describe("subagent render readability", () => {
       content: [{ type: "text", text: rawText }],
       details: {
         action: "routes",
-        store: { path: "/Users/example/.pi/agent/route-evidence.jsonl", records: 2066, lastError: null },
+        store: { path: "/tmp/route-evidence.jsonl", records: 2066, lastError: null },
         reports: [{ taskClass: "agentic-fix" }, { taskClass: "hard-codegen" }],
       },
     };
@@ -385,5 +385,64 @@ describe("subagent render readability", () => {
       { expanded: false },
     ).render(80).join("\n");
     expect(outcomeCollapsed).toContain("Subagents · recorded outcome · run-1");
+  });
+
+  it("summarizes diagnose hub results without dumping raw JSON when collapsed and expands on Ctrl+O", () => {
+    const diagPayload = {
+      runId: "run-e888ee11",
+      state: "running",
+      timeoutMs: 600000,
+      maxTurns: 64,
+      usageCoverage: "observed assistant events; auxiliary provider billing may not be included",
+      stalledTasks: [],
+      unansweredRequests: [],
+      warnings: [],
+    };
+    const diagResult = {
+      content: [{ type: "text", text: JSON.stringify(diagPayload, null, 2) }],
+      details: { action: "diagnose", diagnostics: diagPayload },
+    };
+
+    const collapsed = renderSubagentResult(diagResult, { expanded: false }).render(80).join("\n");
+    expect(collapsed).toContain("Subagents · diagnose · run-e888ee11 · running");
+    expect(collapsed).toContain("Ctrl+O · expand diagnostics");
+    expect(collapsed).not.toContain("usageCoverage");
+    expect(collapsed).not.toContain("{");
+
+    const withIssues = renderSubagentResult(
+      {
+        content: [{ type: "text", text: JSON.stringify(diagPayload, null, 2) }],
+        details: {
+          action: "diagnose",
+          diagnostics: { ...diagPayload, stalledTasks: [{ taskId: "t1" }], warnings: ["lease drift"] },
+        },
+      },
+      { expanded: false },
+    ).render(80).join("\n");
+    expect(withIssues).toContain("1 stalled task · 1 warning");
+
+    const expanded = renderSubagentResult(diagResult, { expanded: true }).render(80).join("\n");
+    expect(expanded).toContain("usageCoverage");
+    expect(expanded).toContain("Ctrl+O · collapse details");
+
+    const rawJsonFallback = renderSubagentResult(
+      { content: [{ type: "text", text: "{\n  \"foo\": \"bar\"\n}" }], details: { action: "custom-json" } },
+      { expanded: false },
+    ).render(80).join("\n");
+    expect(rawJsonFallback).toContain("Subagents · custom-json");
+    expect(rawJsonFallback).not.toContain("\"foo\"");
+  });
+
+  it("renders a single compact completion line for settled subagent runs", () => {
+    const singleDone = renderSubagentCompactLine({
+      details: { run: { runId: "r1", state: "done", tasks: [{ label: "audit-live-ads", state: "done" }] } },
+    }).render(80).join("\n");
+    expect(singleDone).toContain("✓ Subagent · audit-live-ads · 1 done");
+    expect(singleDone).not.toContain("╭");
+
+    const failedRun = renderSubagentCompactLine({
+      details: { run: { runId: "r2", state: "failed", tasks: [{ label: "worker-a", state: "failed" }] } },
+    }).render(80).join("\n");
+    expect(failedRun).toContain("! Subagent · worker-a · 1 failed");
   });
 });

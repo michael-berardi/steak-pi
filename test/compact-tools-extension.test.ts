@@ -75,12 +75,53 @@ describe("compact-tools extension integration", () => {
     const resolve = resolvers[0];
     const theme = makeTheme();
 
-    // ultraterm_subagents passes straight through untouched.
+    // ultraterm_subagents wraps with renderShell: "self": shows live card while running and collapses once completed.
     const subagentNative: ToolRenderers = {
       renderShell: "self",
-      renderCall: () => new Text("SUBAGENT CARD", 0, 0),
+      renderCall: () => new Text("SUBAGENT LIVE CARD", 0, 0),
+      renderResult: (res: any) => new Text(`SUBAGENT RESULT ${res?.details?.run?.state ?? ""}`, 0, 0),
     };
-    expect(resolve("ultraterm_subagents", () => subagentNative)).toBe(subagentNative);
+    const subRenderer = resolve("ultraterm_subagents", () => subagentNative)!;
+    expect(subRenderer.renderShell).toBe("self");
+    const subCall = subRenderer.renderCall!({ goal: "audit", tasks: [{ label: "audit-worker" }] }, theme, {
+      args: { goal: "audit", tasks: [{ label: "audit-worker" }] },
+      toolCallId: "sub-1",
+      invalidate: vi.fn(),
+      lastComponent: undefined,
+      state: {},
+      cwd: "/repo",
+      executionStarted: true,
+      argsComplete: true,
+      isPartial: true,
+      expanded: false,
+      showImages: true,
+      isError: false,
+    });
+    expect(subCall.render(80).join("\n")).toContain("SUBAGENT LIVE CARD");
+    subRenderer.renderResult!(
+      { content: [{ type: "text", text: "done" }], details: { run: { runId: "r-sub-1", state: "done", tasks: [{ label: "audit-worker", state: "done" }] } } } as never,
+      { expanded: false, isPartial: false },
+      theme,
+      {
+        args: { goal: "audit", tasks: [{ label: "audit-worker" }] },
+        toolCallId: "sub-1",
+        invalidate: vi.fn(),
+        lastComponent: undefined,
+        state: {},
+        cwd: "/repo",
+        executionStarted: true,
+        argsComplete: true,
+        isPartial: false,
+        expanded: false,
+        showImages: true,
+        isError: false,
+      },
+    );
+    const settledSub = stripAnsi(subCall.render(80).join("\n"));
+    expect(settledSub).toContain("✓ Subagent audit-worker · done");
+    expect(settledSub).not.toContain("SUBAGENT LIVE CARD");
+    // Seal so the following regular-tool assertions below start a fresh burst.
+    await emit("message_start", { message: { role: "user", content: [{ type: "text", text: "next" }] } });
 
     // Regular tools get renderShell: "self" and stack consecutive calls.
     const stockBash: ToolRenderers = {
@@ -506,6 +547,17 @@ describe("compact-tools extension integration", () => {
 
     await commands.get("tools")!.handler("verbose", ctx);
     expect(resComp.render(90).join("\n")).toContain("Subagents · route evidence");
+
+    // Quiet diagnose call also stays hidden in compact mode (no raw JSON box) and renders cleanly when verbose/expanded.
+    await commands.get("tools")!.handler("compact", ctx);
+    const diagResult = {
+      content: [{ type: "text" as const, text: JSON.stringify({ runId: "run-9", state: "running", stalledTasks: [] }, null, 2) }],
+      details: { action: "diagnose", diagnostics: { runId: "run-9", state: "running", stalledTasks: [], unansweredRequests: [] } },
+    };
+    const diagCall = wrapped.renderCall!({ action: "diagnose", runId: "run-9" }, theme, { ...baseCtx, args: { action: "diagnose", runId: "run-9" }, toolCallId: "h-diag-1" });
+    const diagRes = wrapped.renderResult!(diagResult as never, { expanded: false, isPartial: false }, theme, { ...baseCtx, args: { action: "diagnose", runId: "run-9" }, toolCallId: "h-diag-1" });
+    expect(diagCall.render(90)).toEqual([]);
+    expect(diagRes.render(90)).toEqual([]);
 
     for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
   });

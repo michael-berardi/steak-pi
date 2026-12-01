@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.49.8 (2026-12-01)
+
+- Collapse completed subagent runs into the compact tool burst steps instead of leaving finished bordered cards in scrollback, and deduplicate repeated `ultraterm_hub` status/wait polls for the same `runId` across interleaved tools and turns so at most one live subagent box ever renders per active run (full card still available via `Ctrl+O` or `/tools verbose`).
+- Hide `ultraterm_hub` `diagnose` and `list` bookkeeping calls in compact TUI mode (unless failed or expanded) and format `diagnose` (and any raw JSON hub payload) cleanly in `renderSubagentResult` instead of dumping raw JSON lines.
+- Render `ultraterm-subagents-complete` notifications as a single compact line when compact tools are enabled (full card on `Ctrl+O` or `/tools verbose`).
+
 ## 0.49.7 — 2026-12-01
 
 - **Hide noisy `ultraterm_hub` route-evidence boxes in compact TUI (`src/tui/tool-collapse.ts`, `extensions/compact-tools.ts`, `src/subagents/render.ts`):** Treat internal `ultraterm_hub` bookkeeping actions (`routes`, `record-outcome`) as quiet in compact mode so they no longer break active tool bursts or dump raw `Route evidence: …` / `timeWeight` diagnostics into the terminal; `Ctrl+O` expansion, `/tools verbose`, and error results still show full details, and standalone collapsed `renderSubagentResult` summarizes `routes` and `record-outcome` in one line.

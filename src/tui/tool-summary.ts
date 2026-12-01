@@ -16,6 +16,7 @@ export type ToolCategory =
   | "write"
   | "command"
   | "todo"
+  | "subagent"
   | "mcp"
   | "other";
 
@@ -861,6 +862,73 @@ export function summarizeToolStep(input: SummarizeInput): ToolStepSummary {
       diffAdded: 0,
       diffRemoved: 0,
       linesWritten: 0,
+      isFailure: hasResult && isError,
+      errorLine: hasResult && isError ? extractErrorLine(resultText) : undefined,
+    };
+  }
+
+  if (toolName === "ultraterm_subagents" || toolName === "ultraterm_hub") {
+    const details = asRecord(asRecord(input.result).details);
+    const run = asRecord(details.run);
+    const runTasks = Array.isArray(run.tasks) ? run.tasks.map(asRecord) : [];
+    const argTasks = Array.isArray(args.tasks) ? args.tasks.map(asRecord) : [];
+    const tasks = runTasks.length > 0 ? runTasks : argTasks;
+    const taskCount = tasks.length;
+    const firstLabel = taskCount === 1 ? truncateToWidth(sanitizeInline(tasks[0]?.label), 40, "…") : "";
+    const action = sanitizeInline(args.action ?? details.action).toLowerCase();
+    const runId = sanitizeInline(args.runId ?? run.runId ?? run.id);
+    const runState = sanitizeInline(run.state).toLowerCase();
+
+    let target: string;
+    if (firstLabel) target = firstLabel;
+    else if (taskCount > 0) target = `${taskCount} ${taskCount === 1 ? "task" : "tasks"}`;
+    else if (toolName === "ultraterm_subagents") target = truncateToWidth(sanitizeInline(args.goal), 40, "…") || "subagents";
+    else if (action && runId) target = `${action} · ${runId}`;
+    else target = action || "subagents";
+
+    let outcome: string | undefined;
+    if (hasResult && !isError && runState && runState !== "running") {
+      if (runTasks.length > 0) {
+        const counts = new Map<string, number>();
+        for (const t of runTasks) {
+          const st = sanitizeInline(t.state).toLowerCase() || "done";
+          counts.set(st, (counts.get(st) ?? 0) + 1);
+        }
+        const done = counts.get("done") ?? 0;
+        const failedCount = counts.get("failed") ?? 0;
+        const timedOut = counts.get("timed_out") ?? 0;
+        const cancelled = (counts.get("cancelled") ?? 0) + (counts.get("aborted") ?? 0);
+        if (done === runTasks.length) {
+          outcome = runTasks.length === 1 ? "done" : `${done} done`;
+        } else {
+          const parts: string[] = [];
+          if (done > 0) parts.push(`${done} done`);
+          if (failedCount > 0) parts.push(`${failedCount} failed`);
+          if (timedOut > 0) parts.push(`${timedOut} timed out`);
+          if (cancelled > 0) parts.push(`${cancelled} cancelled`);
+          outcome = parts.join(" · ") || runState;
+        }
+      } else {
+        outcome = runState.replace(/_/g, " ");
+      }
+    }
+
+    const noun = taskCount === 1 ? "Subagent" : "Subagents";
+    const activeVerb = toolName === "ultraterm_hub" && action === "wait"
+      ? (taskCount === 1 ? "Waiting for subagent" : "Waiting for subagents")
+      : (taskCount === 1 ? "Running subagent" : "Running subagents");
+    return {
+      toolName,
+      category: "subagent",
+      verb: noun,
+      activeVerb,
+      target,
+      mutatedFile: false,
+      isNewOrWrite: false,
+      diffAdded: 0,
+      diffRemoved: 0,
+      linesWritten: 0,
+      outcome,
       isFailure: hasResult && isError,
       errorLine: hasResult && isError ? extractErrorLine(resultText) : undefined,
     };

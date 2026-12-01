@@ -25,7 +25,7 @@ import {
   setThinkingCollapsePredicate,
   uninstallThinkingCollapse,
 } from "../src/tui/thinking-collapse.ts";
-import { ToolBurstStore, isQuietHubAction, registerCompactBurstProbe } from "../src/tui/tool-collapse.ts";
+import { ToolBurstStore, isQuietHubAction, registerCompactBurstProbe, setCompactToolsActive } from "../src/tui/tool-collapse.ts";
 
 const COMPACT_WRAPPER_TAG = Symbol.for("steak-pi.compact-tools.wrapper.v1");
 import { extractResultText, sanitizeInline } from "../src/tui/tool-summary.ts";
@@ -111,6 +111,8 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
     cachedBox?: Component;
   }
   const verboseSlots = new Map<string, VerboseBoxSlot>();
+  const mountedCallIds = new Set<string>();
+  setCompactToolsActive(envEnabled && store.isCompactEnabled());
 
   const stopElapsedTimer = () => {
     if (elapsedTimer !== undefined) {
@@ -165,6 +167,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
   const rebuildFromSession = (ctx: ExtensionContext) => {
     stopElapsedTimer();
     verboseSlots.clear();
+    mountedCallIds.clear();
     activeCtx = ctx;
     if (ctx.mode !== "tui") return;
     syncGlobalExpanded();
@@ -189,78 +192,22 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
     pi.registerToolRenderer((toolName: string, next: () => ToolRenderers | undefined) => {
       if (!envEnabled) return next();
 
-      // Dedicated USAP dispatch card stays untouched (already renderShell: "self").
-      if (toolName === "ultraterm_subagents") {
-        return next();
-      }
-
       const rawNext = next();
       // On cross-version /reload where two Steak Pi packages load, unwrap an earlier compact-tools
       // wrapper so the newer release wraps Pi's stock renderer cleanly instead of double-wrapping.
       const tagged = rawNext as (ToolRenderers & { [COMPACT_WRAPPER_TAG]?: ToolRenderers | undefined }) | undefined;
       const fallback = tagged && COMPACT_WRAPPER_TAG in tagged ? tagged[COMPACT_WRAPPER_TAG] : rawNext;
 
-      // Consecutive `ultraterm_hub` status/wait polls for the same runId collapse to the latest card,
-      // and quiet bookkeeping actions (`routes`, `record-outcome`) stay hidden in compact mode unless
-      // expanded (`ctrl+o`) or failed.
-      if (toolName === "ultraterm_hub") {
-        return {
-          renderShell: "self",
-          renderCall(args: unknown, theme: Theme, context: ToolRenderContext): Component {
-            syncGlobalExpanded();
-            store.registerHubCall(context.toolCallId, args, context.invalidate);
-            const callId = context.toolCallId;
-            const action = asRecord(args).action;
-            const fallbackCtx = { ...context, lastComponent: undefined };
-            let cachedFallback: Component | undefined;
-            return {
-              render(width: number): string[] {
-                if (store.isCompactEnabled()) {
-                  if (!store.isHubAnchor(callId)) return [];
-                  if (!store.isGlobalExpanded() && (!sanitizeInline(action) || isQuietHubAction(action))) return [];
-                }
-                if (!cachedFallback) {
-                  try {
-                    cachedFallback = fallback?.renderCall ? fallback.renderCall(args, theme, fallbackCtx) : EMPTY_COMPONENT;
-                  } catch {
-                    cachedFallback = EMPTY_COMPONENT;
-                  }
-                }
-                return cachedFallback.render(width);
-              },
-              invalidate() { cachedFallback = undefined; },
-            };
-          },
-          renderResult(result, options, theme, context): Component {
-            syncGlobalExpanded();
-            const callId = context.toolCallId;
-            const envelope = asRecord(result);
-            const detailsAction = asRecord(envelope.details).action;
-            const failed = envelope.isError === true || context.isError === true;
-            if (isQuietHubAction(detailsAction)) {
-              store.registerHubCall(callId, { action: detailsAction }, context.invalidate);
-            }
-            const fallbackCtx = { ...context, lastComponent: undefined };
-            let cachedFallback: Component | undefined;
-            return {
-              render(width: number): string[] {
-                if (store.isCompactEnabled() && !options?.expanded && !failed) {
-                  if (!store.isHubAnchor(callId) || isQuietHubAction(detailsAction)) return [];
-                }
-                if (!cachedFallback) {
-                  try {
-                    cachedFallback = fallback?.renderResult ? fallback.renderResult(result, options, theme, fallbackCtx) : EMPTY_COMPONENT;
-                  } catch {
-                    cachedFallback = EMPTY_COMPONENT;
-                  }
-                }
-                return cachedFallback.render(width);
-              },
-              invalidate() { cachedFallback = undefined; },
-            };
-          },
-        };
-      }
+      const isQuietHub = (args: unknown, result?: unknown): boolean => {
+        if (toolName !== "ultraterm_hub") return false;
+        const action = sanitizeInline(asRecord(args).action ?? asRecord(asRecord(result).details).action).toLowerCase();
+        return isQuietHubAction(action);
+      };
+      const isPendingHubAction = (args: unknown, argsComplete?: boolean): boolean => {
+        if (toolName !== "ultraterm_hub") return false;
+        const action = sanitizeInline(asRecord(args).action);
+        return !action && argsComplete !== true;
+      };
 
       const useStockBox = fallback?.renderShell !== "self";
       const makeBoxBgFn = (theme: Theme, isPartial: boolean, isError: boolean) => {
@@ -274,6 +221,30 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
         renderShell: "self",
         renderCall(args: unknown, theme: Theme, context: ToolRenderContext): Component {
           syncGlobalExpanded();
+          const callIdEarly = context.toolCallId;
+          if (toolName === "ultraterm_hub" && (isQuietHub(args) || isPendingHubAction(args, context.argsComplete))) {
+            store.registerHubCall(callIdEarly, args, context.invalidate);
+            const action = asRecord(args).action;
+            const fallbackCtx = { ...context, lastComponent: undefined };
+            let cachedQuietCall: Component | undefined;
+            return {
+              render(width: number): string[] {
+                if (store.isCompactEnabled() && !store.isGlobalExpanded() && (!sanitizeInline(action) || isQuietHubAction(action))) {
+                  return [];
+                }
+                if (!cachedQuietCall) {
+                  try {
+                    cachedQuietCall = fallback?.renderCall ? fallback.renderCall(args, theme, fallbackCtx) : EMPTY_COMPONENT;
+                  } catch {
+                    cachedQuietCall = EMPTY_COMPONENT;
+                  }
+                }
+                return cachedQuietCall.render(width);
+              },
+              invalidate() { cachedQuietCall = undefined; },
+            };
+          }
+          mountedCallIds.add(callIdEarly);
           store.registerCall(context.toolCallId, toolName, args, context.cwd, {
             argsComplete: context.argsComplete,
             executionStarted: context.executionStarted,
@@ -352,6 +323,31 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
         },
         renderResult(result, options, theme, context): Component {
           syncGlobalExpanded();
+          const callIdEarly = context.toolCallId;
+          const envelope = asRecord(result);
+          const detailsAction = asRecord(envelope.details).action;
+          const failed = envelope.isError === true || context.isError === true;
+          if (toolName === "ultraterm_hub" && (isQuietHub(context.args, result) || store.isQuietHubCall(callIdEarly))) {
+            store.registerHubCall(callIdEarly, { action: detailsAction ?? asRecord(context.args).action }, context.invalidate);
+            const fallbackCtx = { ...context, lastComponent: undefined };
+            let cachedQuietRes: Component | undefined;
+            return {
+              render(width: number): string[] {
+                if (store.isCompactEnabled() && !options?.expanded && !failed) {
+                  return [];
+                }
+                if (!cachedQuietRes) {
+                  try {
+                    cachedQuietRes = fallback?.renderResult ? fallback.renderResult(result, options, theme, fallbackCtx) : EMPTY_COMPONENT;
+                  } catch {
+                    cachedQuietRes = EMPTY_COMPONENT;
+                  }
+                }
+                return cachedQuietRes.render(width);
+              },
+              invalidate() { cachedQuietRes = undefined; },
+            };
+          }
           // Always track call & result even while in verbose mode so `/tools compact` <-> `/tools verbose`
           // round-trips cleanly across every existing tool component in the session.
           store.registerCall(context.toolCallId, toolName, context.args, context.cwd, {
@@ -362,7 +358,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
             fallbackRenderers: fallback,
           });
           store.applyResult(context.toolCallId, result, {
-            isError: context.isError,
+            isError: failed,
             isPartial: options.isPartial,
             expanded: options.expanded,
             showImages: context.showImages,
@@ -398,7 +394,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
             render(width: number): string[] {
               // In compact mode, and in verbose mode whenever `renderCall` owns the combined slot,
               // output is rendered strictly by `renderCall` so call+result stay ordered and never double.
-              if (store.isCompactEnabled()) return [];
+              if (store.isCompactEnabled()) return mountedCallIds.has(callId) ? [] : store.renderForToolCall(callId, width, activeTheme);
               const slot = verboseSlots.get(callId);
               if (slot?.callBuilder) return [];
               if (!cachedFallback) {
@@ -434,7 +430,9 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", async () => {
     stopElapsedTimer();
     verboseSlots.clear();
+    mountedCallIds.clear();
     store.reset();
+    setCompactToolsActive(false);
     if (probedSessionKey) {
       registerCompactBurstProbe(probedSessionKey, undefined);
       probedSessionKey = undefined;
@@ -456,6 +454,9 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui") return;
     activeCtx = ctx;
     const msg = asRecord(event.message);
+    if (msg.role === "custom" && msg.customType === "ultraterm-subagents-complete") {
+      store.applySubagentCompletionDetails(msg.details);
+    }
     if (msg.role === "user" || (msg.role === "custom" && msg.display !== false)) {
       store.sealOpenBurst();
     }
@@ -486,10 +487,13 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
       const id = typeof block.id === "string" ? block.id : "";
       const name = typeof block.name === "string" ? block.name : "";
       if (!id || !name) continue;
-      if (name === "ultraterm_subagents") {
-        store.sealOpenBurst();
-      } else if (name === "ultraterm_hub") {
-        store.registerHubCall(id, block.arguments);
+      if (name === "ultraterm_hub") {
+        const action = sanitizeInline(asRecord(block.arguments).action).toLowerCase();
+        if (!action || isQuietHubAction(action)) {
+          store.registerHubCall(id, block.arguments);
+        } else {
+          store.registerCall(id, name, block.arguments, ctx.cwd, { argsComplete: false });
+        }
       } else {
         store.registerCall(id, name, block.arguments, ctx.cwd, { argsComplete: false });
       }
@@ -542,13 +546,12 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui") return;
     activeCtx = ctx;
     if ((event as { parentToolCallId?: string }).parentToolCallId) return;
-    if (event.toolName === "ultraterm_subagents") {
-      store.sealOpenBurst();
-      return;
-    }
     if (event.toolName === "ultraterm_hub") {
-      store.registerHubCall(event.toolCallId, event.args);
-      return;
+      const action = sanitizeInline(asRecord(event.args).action).toLowerCase();
+      if (!action || isQuietHubAction(action)) {
+        store.registerHubCall(event.toolCallId, event.args);
+        return;
+      }
     }
     store.markExecutionStarted(event.toolCallId, event.toolName, event.args, ctx.cwd);
     ensureElapsedTimer();
@@ -557,7 +560,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
   pi.on("tool_execution_update", async (event, ctx) => {
     if (ctx.mode !== "tui") return;
     activeCtx = ctx;
-    if (event.toolName === "ultraterm_subagents" || event.toolName === "ultraterm_hub") return;
+    if (event.toolName === "ultraterm_hub" && store.isQuietHubCall(event.toolCallId)) return;
     store.applyResult(event.toolCallId, event.partialResult, {
       isError: false,
       isPartial: true,
@@ -567,7 +570,9 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
   pi.on("tool_execution_end", async (event, ctx) => {
     if (ctx.mode !== "tui") return;
     activeCtx = ctx;
-    if (event.toolName === "ultraterm_subagents" || event.toolName === "ultraterm_hub") return;
+    if (event.toolName === "ultraterm_hub" && (store.isQuietHubCall(event.toolCallId) || isQuietHubAction(asRecord(asRecord(event.result).details).action))) {
+      return;
+    }
     store.applyResult(event.toolCallId, event.result, {
       isError: event.isError,
       isPartial: false,
@@ -617,6 +622,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
         }
 
         store.setCompactEnabled(nextEnabled);
+        setCompactToolsActive(nextEnabled);
         if (!nextEnabled) stopElapsedTimer();
         else ensureElapsedTimer();
         syncThinkingCollapse();
