@@ -446,7 +446,9 @@ function composerIdentity(
 ): ComposerSegment[] {
   const omitStatus = Boolean(
     snapshot.suppressActiveStatus &&
-    (snapshot.state.phase === "thinking" || snapshot.state.phase === "tool"),
+    (snapshot.state.phase === "thinking" ||
+      snapshot.state.phase === "tool" ||
+      (snapshot.state.agentActive && snapshot.state.phase === "error")),
   );
   const status = statusPresentation(snapshot.state);
   const paintStatus = tonePainter(palette, status.tone);

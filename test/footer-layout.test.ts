@@ -89,6 +89,20 @@ describe("flat-plan routes show plan usage instead of $0.000", () => {
     })).join("\n");
     expect(toolState).not.toContain("tool bash");
 
+    // Transient mid-turn tool error stays suppressed while compact burst owns active status,
+    // whereas settled errors remain visible.
+    const midTurnError = rowsAt(120, snapshot({
+      suppressActiveStatus: true,
+      state: { ...initialCompanionState(), agentActive: true, phase: "error", detail: "bash", hadError: true },
+    })).join("\n");
+    expect(midTurnError).not.toContain("! error");
+
+    const settledError = rowsAt(120, snapshot({
+      suppressActiveStatus: true,
+      state: { ...initialCompanionState(), agentActive: false, phase: "error", detail: "bash", hadError: true },
+    })).join("\n");
+    expect(settledError).toContain("! error");
+
     // Non-duplicate phases stay visible even with suppressActiveStatus.
     const complete = rowsAt(120, snapshot({
       suppressActiveStatus: true,

@@ -54,21 +54,37 @@ function ownedByAncestor(path: string): boolean {
     return isLiveAncestor(Number(owner.pid));
   } catch { return false; }
 }
+const SIBLING_FRESH_MS = 30_000;
+/** Another live peer agent (e.g. a renumbered slot that started under the same ULTRATERM_TMUX_SESSION) owns `path`. */
+function ownedByLiveSibling(path: string, now: number): boolean {
+  try {
+    const owner = JSON.parse(readFileSync(path, "utf8")) as { v?: unknown; pid?: unknown; pidStart?: unknown; at?: unknown };
+    const pid = Number(owner.pid);
+    if (owner.v !== 1 || !Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false;
+    if (typeof owner.pidStart !== "string" || !owner.pidStart) return false;
+    if (typeof owner.at !== "number" || !Number.isFinite(owner.at) || now - owner.at > SIBLING_FRESH_MS) return false;
+    if (!isAlive(pid) || startOf(pid) !== owner.pidStart) return false;
+    return !isLiveAncestor(pid);
+  } catch { return false; }
+}
 const failureDetail = (error: unknown): string => {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   const text = code ?? (error instanceof Error ? error.message : String(error));
   return text.replace(/\s+/g, " ").slice(0, 80);
 };
 
-/** Remove temp files a killed writer left (`<key>.json.<pid>.<hex>.tmp` with a dead PID, and the old fixed `<key>.json.tmp`). */
+/** Remove temp files a killed writer left (`<key>[.<pid>].json.<pid>.<hex>.tmp` with a dead PID, old `<key>.json.tmp`, and dead disambiguated `<key>.<deadpid>.json`). */
 function sweepTemps(dir: string, key: string): void {
   try {
     checkPath(dir);
+    const escaped = key.replace(/[.]/g, "\\.");
+    const tmpRe = new RegExp(`^${escaped}(?:\\.\\d+)?\\.json\\.(\\d+)\\.[0-9a-f]+\\.tmp$`);
+    const siblingRe = new RegExp(`^${escaped}\\.(\\d+)\\.json$`);
     for (const name of readdirSync(dir)) {
-      const match = name === `${key}.json.tmp` ? [name, "0"] : new RegExp(`^${key.replace(/[.]/g, "\\.")}\\.json\\.(\\d+)\\.[0-9a-f]+\\.tmp$`).exec(name);
+      const match = name === `${key}.json.tmp` ? [name, "0"] : (tmpRe.exec(name) ?? siblingRe.exec(name));
       if (!match) continue;
       const pid = Number(match[1]);
-      if (pid > 0 && isAlive(pid)) continue;
+      if (pid > 0 && (pid === process.pid || isAlive(pid))) continue;
       try { unlinkSync(join(dir, name)); } catch { /* best effort */ }
     }
   } catch { /* no directory yet, or not readable: nothing to sweep */ }
@@ -78,9 +94,11 @@ export default function agentStateExtension(pi: ExtensionAPI): void {
   const key = process.env.ULTRATERM_TMUX_SESSION;
   if (!key || !/^[A-Za-z0-9._-]{1,80}$/.test(key)) return;
   const dir = join(process.env.ULTRATERM_HOME || join(homedir(), ".ultraterm"), "agent-state");
-  const path = join(dir, `${key}.json`);
-  let nested = ownedByAncestor(path); // nested process: never writes, never warns, never removes the pane agent's file
+  const primaryPath = join(dir, `${key}.json`);
+  const pidPath = join(dir, `${key}.${process.pid}.json`);
+  let nested = ownedByAncestor(primaryPath); // nested process: never writes, never warns, never removes the pane agent's file
   if (nested) return;
+  let path = ownedByLiveSibling(primaryPath, Date.now()) ? pidPath : primaryPath;
   const ownStart = startOf(process.pid);
   sweepTemps(dir, key);
   const tmpName = () => `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`; // unique per write: no leftover or second writer can block it
@@ -96,9 +114,11 @@ export default function agentStateExtension(pi: ExtensionAPI): void {
   };
   const write = () => {
     if (!ctx || closed || nested) return;
+    const now = Date.now();
+    if (path === primaryPath && ownedByLiveSibling(primaryPath, now)) path = pidPath;
     let fd: number | undefined; let ownTmp = false; const tmp = tmpName();
     try {
-      const now = Date.now(); const subagents = getSubagentCount();
+      const subagents = getSubagentCount();
       const tools = Object.values(state.activeTools); const shellSince = shells.size ? Math.min(...shells.values()) : null;
       const prompt = state.promptDepth > 0;
       // Waiting: a shell running a minute or more, or subagents in flight while the parent itself does nothing else (between
@@ -123,7 +143,7 @@ export default function agentStateExtension(pi: ExtensionAPI): void {
   const update = (action: CompanionAction, context: ExtensionContext) => { ctx = context; state = reduceCompanionState(state, action); write(); };
   const cleanup = () => { if (closed) return; closed = true; clearInterval(timer); unsubscribe(); process.removeListener("exit", cleanup); try { checkPath(path); if (Number((JSON.parse(readFileSync(path, "utf8")) as { pid?: unknown }).pid) === process.pid) unlinkSync(path); } catch {} };
   const unsubscribe = onSubagentActivityChanged(write);
-  const timer = setInterval(() => { nested = ownedByAncestor(path); write(); }, 10_000); timer.unref();
+  const timer = setInterval(() => { nested = ownedByAncestor(primaryPath); write(); }, 10_000); timer.unref();
   process.once("exit", cleanup);
   pi.on("session_start", async (_event, context) => { ctx = context; state = initialCompanionState(); shells.clear(); turn = { kind: "final", endedAt: null }; write(); });
   pi.on("agent_start", async (_event, context) => { turn = { kind: "running", endedAt: null }; shells.clear(); update({ type: "agent_start" }, context); });

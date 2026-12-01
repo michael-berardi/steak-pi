@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.49.5 — 2026-12-01
+
+- Prevent live sibling Steak Pi panes from clobbering each other's `~/.ultraterm/agent-state/<session>.json` file after slot renumbering by writing a PID-disambiguated `<session>.<pid>.json` when another live peer owns the primary file (and sweeping dead-PID disambiguated files on startup).
+- Suppress transient mid-turn `! error` badges in the composer band while an active compact burst (`suppressActiveStatus`) already owns live working status, and keep the live `◆ Thinking` prefix on single failed tool calls while `thinkingAfter` is active; settled errors remain visible.
+- Emit non-secret `claudeAccount` identifiers on Claude Code turn-relay diagnostics so session telemetry attributes alternate-directory runs to the right account.
+
 ## 0.49.4 — 2026-12-01
 
 - Resolve the Claude account router id from `PI_CLAUDE_CODE_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` (or default `~/.claude` for usage ingestion) via `~/.config/ultraterm/claude-accounts.json` whenever `ULTRATERM_PROVIDER_ACCOUNT` is unset or inherited from another account, so owner reserves and live `rate_limit_event` usage reporting stay active for every `CLAUDE_CONFIG_DIR` invocation.

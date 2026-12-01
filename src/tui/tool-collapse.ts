@@ -374,7 +374,9 @@ function renderSingleCollapsed(
   }
 
   if (s.isFailure) {
-    const head = `${pad}${palette.error("!")} ${palette.error(s.verb)} ${palette.text(s.target)}`;
+    const head = thinkingAfter
+      ? `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Thinking"))} ${palette.dim("·")} ${palette.error("!")} ${palette.error(s.verb)} ${palette.muted(s.target)}`
+      : `${pad}${palette.error("!")} ${palette.error(s.verb)} ${palette.text(s.target)}`;
     const lines = [withRightHint(head, "ctrl+o", width, palette)];
     if (s.errorLine) {
       lines.push(clampLine(`${pad}  ${palette.dim("└")} ${palette.error(s.errorLine)}`, width));

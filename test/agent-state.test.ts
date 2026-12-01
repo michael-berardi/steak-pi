@@ -129,6 +129,33 @@ describe("agent state writer", () => {
     rmSync(file(), { recursive: true }); vi.advanceTimersByTime(10000);
     expect(state().pid).toBe(process.pid); expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
   });
+  it("writes a PID-disambiguated file instead of clobbering a live sibling after slot renumbering", async () => {
+    mkdirSync(join(home, "agent-state"), { recursive: true, mode: 0o700 });
+    // Spawn a real short-lived sibling child (alive, not an ancestor, matching pidStart + fresh at).
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+    try {
+      const siblingPid = child.pid!;
+      const siblingRecord = JSON.stringify({ v: 1, pid: siblingPid, pidStart: startOfPid(siblingPid), at: 100_000, state: "working" });
+      writeFileSync(file(), siblingRecord);
+      start(); await emit("session_start"); await emit("agent_start");
+      // The live sibling's primary file stays intact; this writer uses pane.<pid>.json.
+      expect(readFileSync(file(), "utf8")).toBe(siblingRecord);
+      const pidFile = join(home, "agent-state", `pane.${process.pid}.json`);
+      expect(JSON.parse(readFileSync(pidFile, "utf8"))).toMatchObject({ pid: process.pid, state: "working" });
+      await emit("session_shutdown");
+      expect(existsSync(pidFile)).toBe(false);
+      expect(readFileSync(file(), "utf8")).toBe(siblingRecord);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+  it("sweeps dead-PID disambiguated state files at startup", async () => {
+    const dir = join(home, "agent-state"); mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, `pane.${2 ** 22 + 999}.json`), JSON.stringify({ v: 1, pid: 2 ** 22 + 999, state: "idle" }));
+    start(); await emit("session_start");
+    expect(readdirSync(dir)).toEqual(["pane.json"]);
+  });
   it("excludes all extensions from isolated worker resources", () => {
     expect(createIsolatedResourceLoader("task").getExtensions().extensions).toEqual([]);
   });

@@ -567,4 +567,22 @@ describe("tool-collapse", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("keeps live Thinking header on a single failed tool while thinkingAfter is active", () => {
+    const store = new ToolBurstStore(true);
+    const inv = vi.fn();
+    store.onAgentStart();
+    store.registerCall("f1", "bash", { command: "false" }, "/repo", { argsComplete: true, executionStarted: true, invalidate: inv });
+    store.applyResult("f1", { content: [{ type: "text", text: "boom\nCommand exited with code 1" }] }, { isError: true, isPartial: false });
+    store.onToolExecutionEnd();
+    const thinkingLines = store.renderForToolCall("f1", 100).map(stripAnsi).join("\n");
+    expect(thinkingLines).toContain("◆ Thinking");
+    expect(thinkingLines).toContain("! Ran");
+    expect(thinkingLines).toContain("boom");
+
+    store.sealOpenBurst();
+    const settledLines = store.renderForToolCall("f1", 100).map(stripAnsi).join("\n");
+    expect(settledLines).not.toContain("◆ Thinking");
+    expect(settledLines).toContain("! Ran");
+  });
 });

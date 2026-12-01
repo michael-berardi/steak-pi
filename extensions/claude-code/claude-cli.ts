@@ -13,7 +13,7 @@ import { ClaudeWaitLimitError, transportTimeout, waitForOperation } from "./wait
 import { formatSilence, idleLimits, type IdleLimits } from "./idle-policy.ts";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
-import { assertAccountReserve, forgetSessionAccount, reportRateLimit, resolveRequestAccount } from "./account-reserve.ts";
+import { assertAccountReserve, forgetSessionAccount, reportRateLimit, reservedAccountId, resolveRequestAccount } from "./account-reserve.ts";
 import { envFlagEnabled } from "./env.ts";
 import { stableNodePath } from "./stable-node-path.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
@@ -88,6 +88,7 @@ export interface RunClaudeOutput {
     upstreamRequests: number;
     blockedRequests: number;
     requestId?: string;
+    claudeAccount?: string;
   };
   initialUserPrefix?: unknown[];
   initialSystemMessages?: unknown[];
@@ -1421,6 +1422,7 @@ class ClaudeProcess {
 
       // Keep the router's reading current, so the next request's reserve check sees this turn.
       // The session id lets the router refresh the per-account snapshot the usage dial reads, not only its own reading.
+      const claudeAccount = reservedAccountId(accountEnv, { includeUnreservedDefault: true });
       const unrecorded = await reportRateLimit(accountEnv, rateLimit, rateLimitSession);
       if (unrecorded) process.emitWarning(unrecorded, "ClaudeAccountReserve");
 
@@ -1440,6 +1442,7 @@ class ClaudeProcess {
           upstreamRequests: Number(this.relay.used),
           blockedRequests: this.relay.denied,
           requestId: this.relay.requestId,
+          ...(claudeAccount ? { claudeAccount } : {}),
         },
         initialUserPrefix:
           input.initialUserPrefix ?? deriveInitialUserPrefix(this.relay.originalRequestBody, canonicalInitialUser),
