@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.10 (2026-12-01)
+
+- Restore Steak Pi's signature splash of refined crimson red strictly for the composer/brand `accent` (`◆`, `borderAccent`, brand mark) across `steak`, `steak-oled`, and `steak-light`, while keeping the transcript, headings, links, bullets, tool titles, hints, and normal context bar calm and monochrome-first.
+
 ## 0.49.9 (2026-12-01)
 
 - Redesign `steak`, `steak-oled`, and `steak-light` around a calm monochrome-first hierarchy (100% explicit hex tokens, zero xterm-256 indexes, every text token >=4.5:1 WCAG AA): neutral headings, links, bullets, tool titles, and keywords; subtle slate-blue inline code; quiet hairline borders; sparing semantic colors for errors, success/diffs, warnings, and a calm steel-blue prompt accent distinct from error red.
