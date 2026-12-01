@@ -1,6 +1,7 @@
 import { isCatalogExtraRoute, registerCatalogExtras } from "../catalog-extras.ts";
 import { verificationGateFor, verificationGateMode } from "../routing-config.ts";
-import { resolveProjectPolicy, type ProjectPolicy } from "./project-policy.ts";
+import { planOnlyCause, resolveProjectPolicy, type ProjectPolicy } from "./project-policy.ts";
+import { createLaunchedRouteApproval, type PaidApproval } from "../explicit-paid-route.ts";
 import { CODEX_QUOTA, isClaudeRouteStep, isProvenFreeModel, isQuotaTierRoute, quotaTiers } from "./provider-quota.ts";
 import {
   GO_ACCOUNT_LEASE_RENEW_INTERVAL_MS,
@@ -1045,10 +1046,31 @@ export function workerChainFallback(selection: Pick<ModelSelection, "source" | "
     // every hop so a revoked entry stops spending mid-run.
     // A planOnly project never hops onto a paid route and a noClaude project never onto Claude: the same
     // policy the dispatch applied, carried into every mid-run hop.
-    approvePaidRoute: policy.planOnly !== undefined ? () => false : AUTOMATIC_CHAIN_APPROVAL,
+    approvePaidRoute: policy.planOnly !== undefined ? planOnlyRefusal(policy) : AUTOMATIC_CHAIN_APPROVAL,
     ...(policy.noClaude !== undefined ? { skipRoute: isClaudeStep } : {}),
     ...(onFallback ? { onFallback } : {}),
   };
+}
+
+/** A plan-only project's paid approval: refuses every route and says that policy is why. */
+function planOnlyRefusal(policy: ProjectPolicy): PaidApproval {
+  const refuse: PaidApproval = () => false;
+  refuse.denialReason = () => planOnlyCause(policy);
+  return refuse;
+}
+
+/**
+ * The paid-route approval for a run whose route was named explicitly (`source: "override"`, a USAP `model` or
+ * `profile`): exactly the launched route, only while it is in both the operator's reviewed table and allowlist
+ * (re-read per request, so removing the entry revokes it at once). It never covers another route or a fallback
+ * (an override run has no chain). A plan-only project gets none. Chain runs carry theirs in
+ * {@link workerChainFallback}; every other run gets none, as before.
+ */
+export function workerPaidApproval(selection: Pick<ModelSelection, "source"> | undefined, launched: PiModel,
+  policy: ProjectPolicy = {}): PaidApproval | undefined {
+  if (selection?.source !== "override") return undefined;
+  if (policy.planOnly !== undefined) return planOnlyRefusal(policy);
+  return createLaunchedRouteApproval({ provider: launched.provider, id: launched.id, baseUrl: launched.baseUrl });
 }
 
 /** Receipt for a real pre-output hop: `from->to` in chain order plus the answering
@@ -1256,8 +1278,11 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
       const taskCwd = task.cwd ?? run.cwd;
       // A catalog-free refusal belongs to the dispatch walk, not a per-worker
       // hop that could bypass quota preflight or split a wave across routes.
-      const chain = account || free ? undefined : workerChainFallback(run.selection, runtime.model, chainFallback,
-        resolveProjectPolicy(taskCwd, task.ownedPaths ?? []));
+      const projectPolicy = resolveProjectPolicy(taskCwd, task.ownedPaths ?? []);
+      const chain = account || free ? undefined : workerChainFallback(run.selection, runtime.model, chainFallback, projectPolicy);
+      // An explicitly named route carries an approval for exactly itself (when reviewed and allowlisted); created once
+      // so every re-guard below sees the same approval and does not re-wrap providers.
+      const paidApproval = account || free || chain ? undefined : workerPaidApproval(run.selection, runtime.model, projectPolicy);
       const sdk = options.sessionFactory ? undefined : await initialize(loadPiSdk());
       signal.throwIfAborted();
       const nativeManagers = sdk ?? managers;
@@ -1314,7 +1339,7 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
           }
           assertSubscriptionRequest(reservedModel, modelRuntime.isUsingOAuth(reservedModel.provider));
         }
-        guardModelRuntime(modelRuntime, chain, runtime.model);
+        guardModelRuntime(modelRuntime, chain, runtime.model, paidApproval);
       }
       signal.throwIfAborted();
       if (leaseFailure) throw leaseFailure;
@@ -1337,7 +1362,7 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
       if (leaseFailure) throw leaseFailure;
       // Session creation may refresh model configuration. Guard the resulting
       // catalog again, and each subsequent controlled turn, before dispatch.
-      if (modelRuntime) guardModelRuntime(modelRuntime, chain, runtime.model);
+      if (modelRuntime) guardModelRuntime(modelRuntime, chain, runtime.model, paidApproval);
       // Surface the checkpoint path so the parent can persist continuation state.
       const checkpoint = sessionManager.getSessionFile();
       if (typeof checkpoint === "string" && checkpoint.length > 0) {
@@ -1404,7 +1429,7 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
         }
         if (event.type === "turn_start") {
           answered = false;
-          if (modelRuntime) guardModelRuntime(modelRuntime, chain, runtime.model);
+          if (modelRuntime) guardModelRuntime(modelRuntime, chain, runtime.model, paidApproval);
           if (turnLimitReached) return;
           if (turns >= maxTurns) {
             turnLimitReached = true;

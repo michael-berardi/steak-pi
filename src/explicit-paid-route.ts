@@ -92,6 +92,25 @@ export function isAllowlistedPaidRoute(
   return route !== undefined && readApprovedPaidRoutes(configPath).some(candidate => sameRoute(route, candidate));
 }
 
+/** A paid-route approval. `denialReason` names why it refused a route when that cause is
+ * something other than "not in the reviewed table and allowlist" (the default denial). */
+export type PaidApproval = ((model: Route) => boolean) & { denialReason?: (model: Route) => string | undefined };
+
+/**
+ * The approval for a worker run whose route was named explicitly (a USAP `model` or
+ * `profile` override): exactly the launched route and nothing else — no sibling, no
+ * fallback, no unreviewed route — and only while that route passes the same check
+ * automatic chains use (in both the reviewed table and the allowlist), re-read on
+ * every request so removing the entry revokes it at once.
+ */
+export function createLaunchedRouteApproval(launched: Route, configPath?: string): PaidApproval {
+  const route: Route = { provider: launched.provider, id: launched.id, baseUrl: launched.baseUrl };
+  const approve: PaidApproval = (model) => sameRoute(route, model) && isAllowlistedPaidRoute(model, configPath ?? paidRoutesPath());
+  approve.denialReason = (model) => sameRoute(route, model) ? undefined
+    : `this run's paid-route approval covers only its explicitly named route ${label(route)}, not ${label(model)}`;
+  return approve;
+}
+
 /** Allowlist-only approval for automatic default routing. The called model must
  * itself be the reviewed route; approval is never inherited by a sibling route. */
 export function createAllowlistApproval(configPath?: string): (model: Route) => boolean {

@@ -11,7 +11,7 @@ import { assertActiveModelIdentity, isRetiredModelSelector } from "./retired-mod
 import { missingConfigKey, routingConfig, routingConfigOrEmpty, RoutingConfigError, type ExpertReviewConfig, type SubscriptionRouteCheck } from "./routing-config.ts";
 import { DSH_NOT_INSTALLED, dshModelShapeBlock, resolveDshExecutable } from "./subagents/dsh-routes.ts";
 import type { QuotaSnapshot } from "./subagents/provider-quota.ts";
-import { authHeadersMatch, gatedMeteredStream, isSubscriptionOrLocalRoute, matchesSubscriptionCheck, subscriptionRouteChecks, SUBSCRIPTION_FIRST_ERROR } from "./subscription-first-routing.ts";
+import { authHeadersMatch, gatedMeteredStream, isSubscriptionOrLocalRoute, matchesSubscriptionCheck, subscriptionRouteChecks, SUBSCRIPTION_FIRST_KEY } from "./subscription-first-routing.ts";
 
 type Registry = ExtensionContext["modelRegistry"];
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -22,7 +22,13 @@ type GuardRegistry = Pick<Registry, "getAll" | "getProvider" | "getRegisteredNat
   hasConfiguredAuth?: Registry["hasConfiguredAuth"];
 };
 const GUARD_MARKER = Symbol.for("steak-pi.model-route-policy.v4-explicit-paid");
-type PaidApproval = (model: Model) => boolean;
+/** `denialReason` (optional) names why the approval refused a route when that is not "not in the reviewed table
+ * and allowlist"; see {@link createLaunchedRouteApproval} in explicit-paid-route.ts. */
+type PaidApproval = ((model: Model) => boolean) & { denialReason?: (model: Model) => string | undefined };
+/** Why `approval` refused `model`, for the gate's denial: undefined when no approval applies to this request (the
+ * allowlist was never consulted), null for the reviewed table/allowlist, otherwise the approval's own reason. */
+const approvalRefusal = (approval: PaidApproval | undefined, model: Model): string | null | undefined =>
+  approval === undefined ? undefined : approval.denialReason?.(model) ?? null;
 type NativeStream = ReturnType<Provider["streamSimple"]>;
 type GuardMark = { root: Provider; approval?: PaidApproval; chain?: ChainFallbackOptions };
 const guardMark = (provider: Provider) => (provider as unknown as Record<symbol, unknown>)[GUARD_MARKER] as GuardMark | undefined;
@@ -132,7 +138,7 @@ export function assertSubscriptionRequest(model: Model, usingOAuth: boolean): vo
 /** Supported native-provider composition; exceptions here stop dispatch, unlike event hooks. */
 export function guardProvider(provider: Provider, usingOAuth: () => boolean,
   getGoKey: (() => Promise<string | undefined>) | undefined = async () => {
-    throw new Error(`${SUBSCRIPTION_FIRST_ERROR} Provider authentication introspection is unavailable.`);
+    throw new Error("Provider authentication introspection is unavailable, so the subscription-first check fails closed.");
   }, original?: Provider,
   getProviderAuth?: GuardRegistry["getProviderAuth"], approval?: PaidApproval,
   chain?: ChainFallbackOptions): Provider {
@@ -156,7 +162,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
       if (getProviderAuth) {
         let auth: Awaited<ReturnType<NonNullable<GuardRegistry["getProviderAuth"]>>>;
         try { auth = await getProviderAuth(model.provider); }
-        catch { throw new Error(SUBSCRIPTION_FIRST_ERROR); }
+        catch { throw new Error(`Paid route denied for ${model.provider}/${model.id}: Pi could not read ${model.provider}'s authentication to tell a subscription (OAuth) request from a metered one, so the request fails closed.`); }
         oauth = auth?.source === "OAuth" &&
           (options?.apiKey === auth.auth.apiKey) &&
           authHeadersMatch(auth.auth.apiKey, model.headers, options?.headers);
@@ -190,7 +196,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
         await ensureTemporaryFreeMetadata(model.id); assertTemporaryFreeRequest(model); return false;
       }, async () => undefined, () => provider.stream(model, context, temporaryFreeOptions(model, options)), options?.signal, () => true);
       const inner = metering && !isSubscriptionOrLocalRoute(model, false)
-        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.stream(model, context, options), options?.signal, () => approval?.(model) === true)
+        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.stream(model, context, options), options?.signal, () => approval?.(model) === true, () => approvalRefusal(approval, model))
         : provider.stream(model, context, options);
       return chain ? withPreOutputChainFallback(inner as unknown as NativeStream, model, options?.signal, chain,
         (target) => chainRouteStream(chain, target, options, (provider, target) => provider.stream(target, context, options))) : inner;
@@ -201,7 +207,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
         await ensureTemporaryFreeMetadata(model.id); assertTemporaryFreeRequest(model); return false;
       }, async () => undefined, () => provider.streamSimple(model, context, temporaryFreeOptions(model, options)), options?.signal, () => true);
       const inner = metering && !isSubscriptionOrLocalRoute(model, false)
-        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.streamSimple(model, context, options), options?.signal, () => approval?.(model) === true)
+        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.streamSimple(model, context, options), options?.signal, () => approval?.(model) === true, () => approvalRefusal(approval, model))
         : provider.streamSimple(model, context, options);
       return chain ? withPreOutputChainFallback(inner, model, options?.signal, chain,
         (target) => chainRouteStream(chain, target, options, (provider, target) => provider.streamSimple(target, context, options))) : inner;
@@ -210,7 +216,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
       check(model);
       if (isTemporaryFreeModel(model)) throw new TemporaryFreeRouteRequestError("Temporary free route denied: deferred requests are unsupported.");
       if (metering && !isSubscriptionOrLocalRoute(model, false)) {
-        return gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.fetchDeferred!(model, handle, options), options?.signal, () => approval?.(model) === true);
+        return gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.fetchDeferred!(model, handle, options), options?.signal, () => approval?.(model) === true, () => approvalRefusal(approval, model));
       }
       return provider.fetchDeferred!(model, handle, options);
     }) as NonNullable<Provider["fetchDeferred"]> } : {}),
@@ -274,7 +280,7 @@ export function createRegistryGuard(approval?: PaidApproval, chain?: ChainFallba
         const auth = await registry.getProviderAuth!(first);
         const key = auth?.auth.apiKey;
         if (!key && (auth || registry.hasConfiguredAuth?.({ provider: first } as Model))) {
-          throw new Error(SUBSCRIPTION_FIRST_ERROR);
+          throw new Error(`${SUBSCRIPTION_FIRST_KEY} ${first} is configured but its credential could not be read`);
         }
         return key;
       } : undefined;
@@ -289,7 +295,7 @@ export function createRegistryGuard(approval?: PaidApproval, chain?: ChainFallba
  * optional chain installs the same pre-output hop inside an isolated child runtime;
  * `active` names the run's own provider so it is guarded even before its
  * credentials resolve (only dispatch-capable providers are guarded). */
-export function guardModelRuntime(runtime: ModelRuntime, fallback?: ChainFallbackInput, active?: Pick<Model, "provider">): void {
+export function guardModelRuntime(runtime: ModelRuntime, fallback?: ChainFallbackInput, active?: Pick<Model, "provider">, paidApproval?: PaidApproval): void {
   // SDK virtual routing runs at each model call, not just the next user turn.
   // Optional only for legacy/test SDK facades: preferred-free admission fails
   // without its virtual catalog entry, never impersonating a physical route.
@@ -300,7 +306,9 @@ export function guardModelRuntime(runtime: ModelRuntime, fallback?: ChainFallbac
       isUsingOAuth: model => runtime.isUsingOAuth(model.provider),
     }) });
   }
-  const approval = fallback?.approvePaidRoute;
+  // A chain run's approval rides its fallback; a run without one (an explicitly named route) may carry its own,
+  // which covers only that exact route (see createLaunchedRouteApproval).
+  const approval = fallback?.approvePaidRoute ?? paidApproval;
   const chain: ChainFallbackOptions | undefined = fallback && {
     ...fallback,
     registry: {

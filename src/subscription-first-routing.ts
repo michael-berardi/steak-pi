@@ -3,7 +3,7 @@ import { createRequire, findPackageJSON } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { routingConfigOrEmpty, type SubscriptionRouteCheck } from "./routing-config.ts";
+import { ROUTING_CONFIG_LABEL, routingConfigOrEmpty, type SubscriptionRouteCheck } from "./routing-config.ts";
 
 type Model = NonNullable<ExtensionContext["model"]>;
 type NativeProvider = NonNullable<ReturnType<ExtensionContext["modelRegistry"]["getProvider"]>>;
@@ -23,7 +23,35 @@ function createNativeStream(): NativeStream {
   }
   return streamFactory!();
 }
+/** The denial when a paid-route approval WAS consulted and the exact route is not in both its reviewed table and
+ * allowlist. Every other cause has its own wording (see {@link subscriptionFirstDenial}): this one is never used
+ * for a request that carried no approval, because then the allowlist was not consulted. */
 export const SUBSCRIPTION_FIRST_ERROR = "Paid route denied: this exact metered route is not in the operator's reviewed paid-route table and allowlist (~/.pi/agent/paid-routes.json). Review and allow it there, or select an approved or subscription route.";
+/** The routing.json key that turns the subscription-first veto on. */
+export const SUBSCRIPTION_FIRST_KEY = "subscriptionFirstProvider";
+/** Why a request is held at the subscription-first gate. */
+export type SubscriptionFirstState = "not-exhausted" | "unreadable";
+
+/**
+ * The denial a metered request gets from the subscription-first gate, naming its true cause:
+ * - no paid-route approval applied (`approvalRefusal` undefined): the veto itself, and that the allowlist was not consulted;
+ * - an approval refused because the route is not reviewed and allowlisted (`null`): {@link SUBSCRIPTION_FIRST_ERROR}, plus the veto;
+ * - an approval refused for another reason (a string, for example a plan-only project): that reason, plus the veto.
+ */
+export function subscriptionFirstDenial(model: { provider: string; id?: string }, state: SubscriptionFirstState, approvalRefusal?: string | null): string {
+  const route = model.id ? `${model.provider}/${model.id}` : model.provider;
+  const first = routingConfigOrEmpty().subscriptionFirstProvider;
+  const gate = first === undefined
+    ? "the subscription-first check could not read provider authentication, so metered routes fail closed"
+    : state === "not-exhausted"
+      ? `subscription-first: ${first} is configured (${SUBSCRIPTION_FIRST_KEY} in ${ROUTING_CONFIG_LABEL}) and has not reported quota exhaustion in this process`
+      : `subscription-first: ${first} is configured (${SUBSCRIPTION_FIRST_KEY} in ${ROUTING_CONFIG_LABEL}) and its credential could not be read to check for quota exhaustion, so metered routes fail closed`;
+  if (approvalRefusal === undefined) {
+    return `Paid route denied for ${route}: ${gate}. This request carried no paid-route approval, so the paid-route allowlist was not consulted; an automatic chain step, or a worker route named explicitly that is in both "reviewed" and "allow" of ~/.pi/agent/paid-routes.json, carries one.`;
+  }
+  if (approvalRefusal === null) return `${SUBSCRIPTION_FIRST_ERROR} Route: ${route}. It needs that approval because ${gate}.`;
+  return `Paid route denied for ${route}: ${approvalRefusal}. It needs a paid-route approval because ${gate}.`;
+}
 const MAX_GRANT_MS = 5 * 60_000;
 const STATE = Symbol.for("steak-pi.subscription-first.v1");
 const GENERATION = Symbol.for("steak-pi.subscription-first.generation.v1");
@@ -123,22 +151,27 @@ export function hasConfirmedGoExhaustion(key: string, now = Date.now()): boolean
   return true;
 }
 
-/** Credential lookup must not swallow errors: uncertain configuration fails closed. */
+/** Credential lookup must not swallow errors: uncertain configuration fails closed. `approvalRefusal` is why the
+ * request's paid-route approval refused it (see {@link subscriptionFirstDenial}); the denial names that cause. */
 export async function assertSubscriptionFirst(
-  model: Pick<Model, "provider" | "baseUrl">,
+  model: Pick<Model, "provider" | "baseUrl"> & { id?: string },
   oauth: boolean,
   getGoKey: () => Promise<string | undefined>,
+  approvalRefusal?: string | null,
 ): Promise<void> {
   if (isSubscriptionOrLocalRoute(model, oauth)) return;
   let key: string | undefined;
-  try { key = await getGoKey(); } catch { throw new Error(SUBSCRIPTION_FIRST_ERROR); }
-  if (key && !hasConfirmedGoExhaustion(key)) throw new Error(SUBSCRIPTION_FIRST_ERROR);
+  try { key = await getGoKey(); } catch { throw new Error(subscriptionFirstDenial(model, "unreadable", approvalRefusal)); }
+  if (key && !hasConfirmedGoExhaustion(key)) throw new Error(subscriptionFirstDenial(model, "not-exhausted", approvalRefusal));
 }
 
-/** Await the billing gate BEFORE invoking a metered adapter (not an event hook). */
+/** Await the billing gate BEFORE invoking a metered adapter (not an event hook). `approvalRefusal`, asked only when
+ * `explicitlyApproved()` is false, says why: undefined when no approval applies to this request, null when the
+ * approval's reviewed table/allowlist refused it, or the approval's own reason. */
 export function gatedMeteredStream(model: Model, oauth: boolean | (() => Promise<boolean>),
   getGoKey: () => Promise<string | undefined>, invoke: () => NativeStream,
-  signal?: AbortSignal, explicitlyApproved: () => boolean = () => false): NativeStream {
+  signal?: AbortSignal, explicitlyApproved: () => boolean = () => false,
+  approvalRefusal: () => string | null | undefined = () => undefined): NativeStream {
   const output = createNativeStream();
   void (async () => {
     let terminal = false;
@@ -146,13 +179,17 @@ export function gatedMeteredStream(model: Model, oauth: boolean | (() => Promise
       if (signal?.aborted) throw new Error("Request cancelled before billing authorization.");
       const effectiveOAuth = typeof oauth === "function" ? await oauth() : oauth;
       let evidenceKey: string | undefined;
-      if (!explicitlyApproved()) await assertSubscriptionFirst(model, effectiveOAuth, async () => {
-        evidenceKey = await getGoKey();
-        return evidenceKey;
-      });
+      let refusal: string | null | undefined;
+      if (!explicitlyApproved()) {
+        refusal = approvalRefusal();
+        await assertSubscriptionFirst(model, effectiveOAuth, async () => {
+          evidenceKey = await getGoKey();
+          return evidenceKey;
+        }, refusal);
+      }
       // Authorization awaits yield to other Go work. Recheck revocation in the
       // same synchronous turn as adapter invocation, with no intervening await.
-      if (evidenceKey && !hasConfirmedGoExhaustion(evidenceKey)) throw new Error(SUBSCRIPTION_FIRST_ERROR);
+      if (evidenceKey && !hasConfirmedGoExhaustion(evidenceKey)) throw new Error(subscriptionFirstDenial(model, "not-exhausted", refusal));
       if (signal?.aborted) throw new Error("Request cancelled before billing authorization.");
       for await (const event of invoke()) {
         output.push(event);

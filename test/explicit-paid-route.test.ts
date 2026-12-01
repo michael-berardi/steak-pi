@@ -45,6 +45,10 @@ function provider() {
   return providerFor(model);
 }
 const drain = async (stream: ReturnType<Parameters<typeof guardProvider>[0]["streamSimple"]>) => { const events = []; for await (const event of stream) events.push(event); return events; };
+/** A denial after a paid-route approval was consulted and its reviewed table/allowlist refused the route. */
+const ALLOWLIST_DENIAL = expect.stringContaining(SUBSCRIPTION_FIRST_ERROR);
+/** A denial with no paid-route approval at all: the subscription-first veto, never blaming the unconsulted allowlist. */
+const VETO_ONLY = expect.stringMatching(/^Paid route denied for \S+: subscription-first: opencode-go is configured \(subscriptionFirstProvider in ~\/\.config\/ultraterm\/routing\.json\) and has not reported quota exhaustion in this process\. This request carried no paid-route approval, so the paid-route allowlist was not consulted/);
 describe("explicit paid route permission", () => {
   it("requires launch intent, selected model and persistent exact route; revocation is immediate", () => {
     const { path, approve } = approval();
@@ -63,7 +67,8 @@ describe("explicit paid route permission", () => {
     expect(hasConfirmedGoExhaustion(key)).toBe(false);
     const denied = guardProvider(base, () => false, async () => key);
     const events = await drain(denied.streamSimple(model, emptyContext()));
-    expect(events[0]).toMatchObject({ type: "error", error: { errorMessage: SUBSCRIPTION_FIRST_ERROR } });
+    expect(events[0]).toMatchObject({ type: "error", error: { errorMessage: VETO_ONLY } });
+    expect((events[0] as any).error.errorMessage).not.toContain("not in the operator's reviewed paid-route table");
     expect(base.streamSimple).toHaveBeenCalledTimes(1);
     expect(isRetryableAssistantError((events[0] as any).error)).toBe(false);
     expect(isRetryableAssistantError({ stopReason: "error", errorMessage: "HTTP 429" })).toBe(true);
@@ -145,7 +150,7 @@ describe("explicit paid route permission", () => {
     expect(approve(glm)).toBe(false);
     const base = providerFor(glm);
     const guarded = guardProvider(base, () => false, async () => "synthetic-glm-key", undefined, undefined, approve);
-    expect((await drain(guarded.streamSimple(glm, emptyContext())))[0]).toMatchObject({ type: "error", error: { errorMessage: SUBSCRIPTION_FIRST_ERROR } });
+    expect((await drain(guarded.streamSimple(glm, emptyContext())))[0]).toMatchObject({ type: "error", error: { errorMessage: ALLOWLIST_DENIAL } });
     expect(base.streamSimple).not.toHaveBeenCalled();
   });
 
@@ -168,9 +173,9 @@ describe("explicit paid route permission", () => {
     expect((await drain(allowed.streamSimple(deepseek, emptyContext())))[0].type).toBe("done");
     expect(hasConfirmedGoExhaustion(key)).toBe(false);
     // No approval, and an approval for the sibling product, both stay blocked.
-    for (const approvalFn of [undefined, approvalFor("xiaomi/mimo-v2.6-pro", xiaomi).approve]) {
+    for (const [approvalFn, denial] of [[undefined, VETO_ONLY], [approvalFor("xiaomi/mimo-v2.6-pro", xiaomi).approve, ALLOWLIST_DENIAL]] as const) {
       const guarded = guardProvider(base, () => false, async () => key, undefined, undefined, approvalFn);
-      expect((await drain(guarded.streamSimple(deepseek, emptyContext())))[0]).toMatchObject({ type: "error", error: { errorMessage: SUBSCRIPTION_FIRST_ERROR } });
+      expect((await drain(guarded.streamSimple(deepseek, emptyContext())))[0]).toMatchObject({ type: "error", error: { errorMessage: denial } });
     }
     expect(base.streamSimple).toHaveBeenCalledTimes(1);
     // A Xiaomi grant and the Inco grant cannot authorize one another.
@@ -228,7 +233,7 @@ describe("operator /model paid authorization across all approved profiles", () =
       for (const method of ["stream", "streamSimple"] as const) {
         const events = await drain(current[method](target, emptyContext()));
         if (expected === "error") {
-          expect(events[0]).toMatchObject({ type: "error", error: { errorMessage: SUBSCRIPTION_FIRST_ERROR } });
+          expect(events[0]).toMatchObject({ type: "error", error: { errorMessage: ALLOWLIST_DENIAL } });
           expect(isRetryableAssistantError((events[0] as any).error)).toBe(false);
         } else expect(events[0].type).toBe("done");
       }

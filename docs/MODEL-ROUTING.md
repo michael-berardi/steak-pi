@@ -252,8 +252,23 @@ that exact reviewed, allowed route when it is the model Pi resolved at launch.
 Operator `/model` switching approves the selected route while it stays reviewed
 and allowed; switching away approves nothing else.
 
+A USAP worker whose route was named explicitly (`model` or `profile`, receipt
+`source: "override"`) carries an approval for exactly that launched route, and only
+while it is reviewed and allowed (re-read on every request, so removing the entry
+revokes it at once). It covers no other model in the same run, no fallback (an
+explicit route never hops) and no unreviewed route. A `planOnlyProjects` project
+gets none. Automatic chain runs keep the chain's allowlist grant; other runs carry
+no approval.
+
 Policy denials use a deterministic message without transient-status keywords, so
-Pi's native retry classifier treats them as nonretryable.
+Pi's native retry classifier treats them as nonretryable. Each names its true
+cause: a route the consulted approval refused because it is not in both tables
+(`Paid route denied: this exact metered route is not in the operator's reviewed
+paid-route table and allowlist ...`), an approval for a different route, a
+plan-only project, or — when the request carried no approval, so the allowlist
+was never consulted — the subscription-first veto itself (`subscription-first:
+<provider> is configured (subscriptionFirstProvider in routing.json) and has not
+reported quota exhaustion in this process`).
 
 ## Native USAP selection
 
