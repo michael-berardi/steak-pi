@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.47.2 (2026-11-30)
+
+- **Stop the Antigravity (`agy models`) probe storm (`extensions/agy/`).** `listAgyModels` now merges concurrent callers (single-flight), caches failures with exponential backoff (60 s to 30 min, with a 15 min floor on `HARD_THROTTLE` / `RESOURCE_EXHAUSTED` / `429` / rate-limit output), shares a private `0600` cross-process file cache (`~/.pi/agent/agy-probe-cache.json`, 10 min positive TTL, 30 s cross-process probe floor with expiring `O_EXCL` claim lock, URL scrubbing), and always runs probes from `os.homedir()` instead of `process.cwd()`. `/agy-status` may bypass the positive TTL while still honoring the 30 s floor. Documented in `docs/AGY.md` and `PRIVACY.md`.
+- **Approve explicitly named allowlisted paid routes for USAP overrides (`src/explicit-paid-route.ts`, `src/subagents/pi-worker.ts`, `src/subscription-first-routing.ts`, `src/model-route-policy.ts`).** A worker run whose route was explicitly named via USAP `model` or `profile` now receives `createLaunchedRouteApproval` covering only that exact launched `(provider, id, baseUrl)` while it passes the reviewed-table + allowlist check (re-read per request, never widening to siblings or fallbacks). Plan-only projects (`planOnlyProjects`) remain denied, and subscription-first denials now report their true cause instead of blaming the allowlist when it was not consulted.
+- **Named errors for malformed USAP tool arguments (`extensions/ultraterm-subagents.ts`).** Calling `ultraterm_subagents` without `tasks` now throws `MissingTasks` instead of crashing on `tasks.some(...)`; invalid or missing `ultraterm_hub` actions list valid actions and suggest the nearest (`abort`/`stop`/`kill` -> `cancel`, `result`/`output` -> `status`); missing `runId` names the action and points to `list`.
+
 ## 0.47.1 (2026-11-27)
 
 - **The Google AI Ultra plan port steps aside for Pi's own provider.** When the running Pi ships `google-ai-plan` itself (earendil-works/pi PR 12614 once merged), Steak Pi no longer registers its port over it, so Pi's built-in sign-in is kept.
