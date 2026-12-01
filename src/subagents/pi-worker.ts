@@ -1,4 +1,6 @@
 import { isCatalogExtraRoute, registerCatalogExtras } from "../catalog-extras.ts";
+import { closeAcpSession } from "../../extensions/agy/acp/session.ts";
+import { createAgyProvider, PROVIDER_ID as AGY_PROVIDER_ID } from "../../extensions/agy/provider.ts";
 import { verificationGateFor, verificationGateMode } from "../routing-config.ts";
 import { planOnlyCause, resolveProjectPolicy, type ProjectPolicy } from "./project-policy.ts";
 import { createLaunchedRouteApproval, type PaidApproval } from "../explicit-paid-route.ts";
@@ -1190,6 +1192,7 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
       releasePromptWait();
       void abortSession();
     };
+    let agySessionKey: string | undefined;
     signal.addEventListener("abort", onAbort, { once: true });
 
     try {
@@ -1329,6 +1332,14 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
       const createRuntime = options.createModelRuntime ?? sdk?.ModelRuntime.create;
       const modelRuntime = createRuntime ? await initialize(createRuntime({ signal, ...(account ? isolatedAgentPaths(account.agentDir) : {}) })) : undefined;
       if (modelRuntime) {
+        if (runtime.model.provider === AGY_PROVIDER_ID) {
+          agySessionKey = task.id;
+          modelRuntime.registerNativeProvider(createAgyProvider({
+            sessionKey: agySessionKey,
+            cwd: taskCwd,
+            initialModels: [runtime.model as never],
+          }));
+        }
         if (isCatalogExtraRoute(`${runtime.model.provider}/${runtime.model.id}`)) registerCatalogExtras(modelRuntime);
         assertSubscriptionRequest(runtime.model, modelRuntime.isUsingOAuth(runtime.model.provider));
         if (accountProvider === "codex") {
@@ -1502,6 +1513,9 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
         session?.dispose();
       } catch {
         // Disposal is best effort after the worker has reached a terminal state.
+      }
+      if (agySessionKey) {
+        await closeAcpSession(agySessionKey).catch(() => {});
       }
       if (account) {
         const failure = finalAssistant?.stopReason === "error" ? finalAssistant.errorMessage ?? "" : "";

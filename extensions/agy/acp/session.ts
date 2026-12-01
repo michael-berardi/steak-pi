@@ -43,6 +43,8 @@ export interface AcpSessionOptions {
   bin: string;
   cwd: string;
   env: Record<string, string | undefined>;
+  /** Isolates concurrent ACP sessions (for example parallel USAP workers) in the same process. */
+  sessionKey?: string;
   /** Tool declarations from Pi's normalized transcript, advertised over the loopback MCP bridge. */
   tools?: BridgeTool[];
   toolLoop?: AcpToolLoop;
@@ -224,21 +226,47 @@ async function answerPermission(params: any, handler: AcpPermissionHandler | und
   return rejected ? { outcome: { outcome: "selected", optionId: String(rejected.optionId) } } : { outcome: { outcome: "cancelled" } };
 }
 
-let active: AcpSession | undefined;
-let creating: Promise<AcpSession> | undefined;
+const DEFAULT_SESSION_KEY = "default";
+const activeSessions = new Map<string, AcpSession>();
+const creatingSessions = new Map<string, Promise<AcpSession>>();
 
-/** Create lazily on first ACP inference and reuse for the whole Pi session. */
+/** Create lazily on first ACP inference and reuse per sessionKey (defaulting to the main Pi session). */
 export async function getAcpSession(options: AcpSessionOptions): Promise<AcpSession> {
-  if (active && !active.closed) return active;
-  if (creating) return creating;
-  creating = AcpSession.create(options).then((session) => { active = session; return session; }).finally(() => { creating = undefined; });
-  return creating;
+  const key = options.sessionKey || DEFAULT_SESSION_KEY;
+  const existing = activeSessions.get(key);
+  if (existing && !existing.closed) return existing;
+  const inflight = creatingSessions.get(key);
+  if (inflight) return inflight;
+  const promise = AcpSession.create(options)
+    .then((session) => { activeSessions.set(key, session); return session; })
+    .finally(() => { if (creatingSessions.get(key) === promise) creatingSessions.delete(key); });
+  creatingSessions.set(key, promise);
+  return promise;
+}
+
+/** Close one isolated ACP session (for example when a USAP leaf finishes or aborts) without touching sibling sessions. */
+export async function closeAcpSession(sessionKey: string): Promise<void> {
+  const key = sessionKey || DEFAULT_SESSION_KEY;
+  const closing: AcpSession[] = [];
+  const existing = activeSessions.get(key);
+  activeSessions.delete(key);
+  if (existing) closing.push(existing);
+  const inflight = creatingSessions.get(key);
+  creatingSessions.delete(key);
+  if (inflight) {
+    try { closing.push(await inflight); } catch { /* creation already reports its own cause */ }
+  }
+  await Promise.all(closing.map((session) => session.close()));
 }
 
 /** Branch, compaction and new session make the live ACP conversation unsafe to reuse. */
 export async function resetAcpSessions(): Promise<void> {
-  const closing = [active];
-  active = undefined;
-  if (creating) { try { closing.push(await creating); } catch { /* creation already reports its own cause */ } }
-  await Promise.all(closing.filter(Boolean).map((session) => session!.close()));
+  const closing = [...activeSessions.values()];
+  activeSessions.clear();
+  const inflight = [...creatingSessions.values()];
+  creatingSessions.clear();
+  for (const pending of inflight) {
+    try { closing.push(await pending); } catch { /* creation already reports its own cause */ }
+  }
+  await Promise.all(closing.map((session) => session.close()));
 }

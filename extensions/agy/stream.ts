@@ -66,7 +66,11 @@ export function progressLine(name: string, info: { parameters?: unknown; error?:
   return `${PROGRESS_MARK}${cleanAgyText(name, 60) || "tool"}${oneLine ? `: ${oneLine}` : ""}${failed}`;
 }
 
-export function streamAgy(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {
+export function streamAgy(
+  model: Model<any>,
+  context: TranscriptContext,
+  options?: SimpleStreamOptions & { cwd?: string },
+): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
   const output: AssistantMessage = { role: "assistant", content: [], api: model.api, provider: model.provider || PROVIDER_ID, model: model.id, usage: emptyUsage(), stopReason: "pending", timestamp: Date.now() };
   let started = false, textIndex = -1;
@@ -85,7 +89,7 @@ export function streamAgy(model: Model<any>, context: TranscriptContext, options
   void (async () => {
     try {
       const env = process.env;
-      const cwd = process.cwd();
+      const cwd = options?.cwd || process.cwd();
       const built = buildPrompt(context.messages, model.id);
       const args = buildArgs({ model: model.id, cwd, effort: effortFor(options?.reasoning), mode: agyMode(env), conversation: built.conversation });
       const timeoutMs = options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : Number(env.STEAK_PI_AGY_TIMEOUT_MS) > 0 ? Number(env.STEAK_PI_AGY_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS;

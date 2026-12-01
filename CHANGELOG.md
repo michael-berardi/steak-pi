@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.48.0 (2026-12-01)
+
+### Added
+- Support `agy/*` (Google Antigravity CLI) as a first-class USAP subagent route through Steak Pi's ACP bridge: `pi-worker` registers an isolated `agy` provider per leaf (`sessionKey`, task `cwd`, pre-populated model) and closes the leaf's ACP child and loopback MCP bridge on completion or abort.
+- Add `harness: "agy"` to `HARNESS_IDS` and optional operator-configured `agyDefaults` (`{ worker, reviewer, thinking }`) in `routing.json` (provider-neutral: no default model is shipped), dispatching `agy/<model-id>` leaves through Pi's guarded tool sandbox (`ownedPaths`, `readPaths`, relay steering, checkpoints, and worktree isolation).
+- Treat `agy` (`baseUrl: "process://agy"`) as a built-in CLI subscription route in `isSubscriptionOrLocalRoute` (matching `claude-code`), so `agy/*` runs without metered paid-route denial and works in plan-only projects.
+
 ## 0.47.2 (2026-11-30)
 
 - **Stop the Antigravity (`agy models`) probe storm (`extensions/agy/`).** `listAgyModels` now merges concurrent callers (single-flight), caches failures with exponential backoff (60 s to 30 min, with a 15 min floor on `HARD_THROTTLE` / `RESOURCE_EXHAUSTED` / `429` / rate-limit output), shares a private `0600` cross-process file cache (`~/.pi/agent/agy-probe-cache.json`, 10 min positive TTL, 30 s cross-process probe floor with expiring `O_EXCL` claim lock, URL scrubbing), and always runs probes from `os.homedir()` instead of `process.cwd()`. `/agy-status` may bypass the positive TTL while still honoring the 30 s floor. Documented in `docs/AGY.md` and `PRIVACY.md`.

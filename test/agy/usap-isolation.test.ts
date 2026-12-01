@@ -1,0 +1,226 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { closeAcpSession, getAcpSession, resetAcpSessions } from "../../extensions/agy/acp/session.ts";
+import { createAgyProvider } from "../../extensions/agy/provider.ts";
+import { createUltratermSubagentsExtension } from "../../extensions/ultraterm-subagents.ts";
+import { parseRoutingConfig, RoutingConfigError, setRoutingConfigOverride } from "../../src/routing-config.ts";
+import { isSubscriptionOrLocalRoute } from "../../src/subscription-first-routing.ts";
+import { HARNESS_IDS, type WorkerRunContext } from "../../src/subagents/types.ts";
+
+const FAKE = new URL("./fake-acp.mjs", import.meta.url).pathname;
+
+describe("Antigravity CLI (agy) subscription boundary", () => {
+  it("accepts only the built-in process://agy route, with or without OAuth", () => {
+    expect(isSubscriptionOrLocalRoute({ provider: "agy", baseUrl: "process://agy" }, false)).toBe(true);
+    expect(isSubscriptionOrLocalRoute({ provider: "agy", baseUrl: "process://agy" }, true)).toBe(true);
+  });
+
+  it.each([
+    "https://generativelanguage.googleapis.com",
+    "process://agy/extra",
+    "process://other",
+    "process://user@agy",
+    "https://agy",
+  ])("does not authorize agy on %s", (baseUrl) => {
+    expect(isSubscriptionOrLocalRoute({ provider: "agy", baseUrl }, false)).toBe(false);
+  });
+
+  it("does not exempt another provider using process://agy", () => {
+    expect(isSubscriptionOrLocalRoute({ provider: "openrouter", baseUrl: "process://agy" }, false)).toBe(false);
+  });
+});
+
+describe("Antigravity ACP per-session isolation for concurrent USAP workers", () => {
+  let dir: string;
+  const saved = { ...process.env };
+
+  beforeEach(async () => {
+    await resetAcpSessions();
+    dir = mkdtempSync(join(tmpdir(), "agy-usap-isolation-"));
+    const log = join(dir, "acp.log");
+    writeFileSync(log, "");
+    Object.assign(process.env, {
+      STEAK_PI_AGY_BIN: FAKE,
+      FAKE_ACP_LOG: log,
+      STEAK_PI_AGY_TRANSPORT: "acp",
+    });
+  });
+
+  afterEach(async () => {
+    await resetAcpSessions();
+    for (const key of Object.keys(process.env)) {
+      if (!(key in saved)) delete process.env[key];
+    }
+    Object.assign(process.env, saved);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("isolates distinct sessionKeys and closes one without disrupting siblings", async () => {
+    const [a, b] = await Promise.all([
+      getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "leaf-a" }),
+      getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "leaf-b" }),
+    ]);
+    expect(a).not.toBe(b);
+    expect(a.closed).toBe(false);
+    expect(b.closed).toBe(false);
+
+    // Same key reuses its own session
+    const aAgain = await getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "leaf-a" });
+    expect(aAgain).toBe(a);
+
+    // Closing leaf-a leaves leaf-b open and untouched
+    await closeAcpSession("leaf-a");
+    expect(a.closed).toBe(true);
+    expect(b.closed).toBe(false);
+    const bAgain = await getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "leaf-b" });
+    expect(bAgain).toBe(b);
+  });
+
+  it("exposes pre-populated initialModels on createAgyProvider without probing agy models", () => {
+    const initial = {
+      id: "synthetic-model-1",
+      name: "Synthetic Model 1",
+      api: "agy-stream-json" as const,
+      provider: "agy",
+      baseUrl: "process://agy",
+      input: ["text"] as ("text" | "image")[],
+      reasoning: true,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 64_000,
+    };
+    const provider = createAgyProvider({ sessionKey: "leaf-initial", cwd: dir, initialModels: [initial] });
+    expect(provider.getModels().map((m) => m.id)).toEqual(["synthetic-model-1"]);
+  });
+});
+
+describe("USAP harness: agy and agyDefaults", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "agy-usap-harness-"));
+    setRoutingConfigOverride({});
+  });
+
+  afterEach(() => {
+    setRoutingConfigOverride(undefined);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const agyModel = {
+    id: "synthetic-agy-1",
+    name: "Synthetic Agy 1",
+    api: "agy-stream-json",
+    provider: "agy",
+    baseUrl: "process://agy",
+    input: ["text"],
+    reasoning: true,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 64_000,
+  } as any;
+
+  function makeHost(runner: (ctx: WorkerRunContext) => Promise<any>) {
+    const tools = new Map<string, any>();
+    const pi = {
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      on: () => {},
+      appendEntry: () => {},
+      sendMessage: () => {},
+      registerCommand: () => {},
+      registerShortcut: () => {},
+    } as any;
+    const ext = createUltratermSubagentsExtension({ createRunner: () => runner, profiles: [], startupWindowMs: 500 });
+    ext(pi);
+    const registry = {
+      find: (provider: string, id: string) => (provider === "agy" && id === agyModel.id ? agyModel : undefined),
+      getAll: () => [agyModel],
+      getAvailable: () => [agyModel],
+      hasConfiguredAuth: () => true,
+      isUsingOAuth: () => false,
+      getProvider: (provider: string) => (provider === "agy" ? { streamSimple: () => {} } : undefined),
+    } as any;
+    const ctx = {
+      cwd: dir,
+      model: agyModel,
+      thinkingLevel: "medium",
+      modelRegistry: registry,
+      sessionManager: { getSessionId: () => "sess-agy", getSessionFile: () => undefined },
+      ui: { setStatus: () => {}, notify: () => {} },
+    } as any;
+    return { tool: tools.get("ultraterm_subagents")!, ctx };
+  }
+
+  it("includes agy in HARNESS_IDS and validates agyDefaults in routing.json", () => {
+    expect(HARNESS_IDS).toContain("agy");
+    const parsed = parseRoutingConfig({
+      agyDefaults: { worker: "agy/synthetic-agy-1", reviewer: "synthetic-agy-1", thinking: "high" },
+    });
+    expect(parsed.agyDefaults).toEqual({
+      worker: "agy/synthetic-agy-1",
+      reviewer: "synthetic-agy-1",
+      thinking: "high",
+    });
+    expect(() => parseRoutingConfig({ agyDefaults: { thinking: "ultra" } })).toThrow(RoutingConfigError);
+  });
+
+  it("dispatches harness: agy with explicit bare or prefixed model and records harness=agy", async () => {
+    const seen: Array<{ harness?: string; model: string; thinking: string }> = [];
+    const runner = vi.fn(async (context: WorkerRunContext) => {
+      seen.push({ harness: context.run.harness, model: context.run.model, thinking: context.run.thinkingLevel });
+      return { state: "done", output: "ok", turns: 1, toolErrors: 0, toolSuccesses: 0, truncated: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+    });
+    const { tool, ctx } = makeHost(runner);
+    const result = await tool.execute("call-1", {
+      goal: "Verify agy harness dispatch",
+      harness: "agy",
+      model: "synthetic-agy-1",
+      tasks: [{ label: "review", role: "reviewer", task: "Inspect changes" }],
+    }, undefined, undefined, ctx);
+    expect(result.isError).not.toBe(true);
+    expect(seen).toEqual([{ harness: "agy", model: "agy/synthetic-agy-1", thinking: "medium" }]);
+  });
+
+  it("resolves agyDefaults.reviewer and agyDefaults.thinking when harness: agy omits model and thinking", async () => {
+    setRoutingConfigOverride({
+      agyDefaults: { worker: "agy/synthetic-agy-1", reviewer: "synthetic-agy-1", thinking: "high" },
+    });
+
+    const seen: Array<{ harness?: string; model: string; thinking: string }> = [];
+    const runner = vi.fn(async (context: WorkerRunContext) => {
+      seen.push({ harness: context.run.harness, model: context.run.model, thinking: context.run.thinkingLevel });
+      return { state: "done", output: "ok", turns: 1, toolErrors: 0, toolSuccesses: 0, truncated: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+    });
+    const { tool, ctx } = makeHost(runner);
+    const result = await tool.execute("call-2", {
+      goal: "Defaulted agy review",
+      harness: "agy",
+      tasks: [{ label: "review", role: "reviewer", task: "Inspect changes" }],
+    }, undefined, undefined, ctx);
+    expect(result.isError).not.toBe(true);
+    expect(seen).toEqual([{ harness: "agy", model: "agy/synthetic-agy-1", thinking: "high" }]);
+  });
+
+  it("refuses profile, claudeAccount, foreign provider models, missing agyDefaults, and requireImages on text-only agy", async () => {
+    setRoutingConfigOverride({});
+
+    const { tool, ctx } = makeHost(vi.fn());
+    await expect(tool.execute("c1", {
+      goal: "g", harness: "agy", profile: "steak-pi/x", tasks: [{ label: "r", role: "reviewer", task: "t" }],
+    }, undefined, undefined, ctx)).rejects.toThrow(/profile selectors are refused/i);
+    await expect(tool.execute("c2", {
+      goal: "g", harness: "agy", claudeAccount: "primary", model: "agy/synthetic-agy-1", tasks: [{ label: "r", role: "reviewer", task: "t" }],
+    }, undefined, undefined, ctx)).rejects.toThrow(/does not apply to harness agy/i);
+    await expect(tool.execute("c3", {
+      goal: "g", harness: "agy", model: "openai/gpt-5", tasks: [{ label: "r", role: "reviewer", task: "t" }],
+    }, undefined, undefined, ctx)).rejects.toThrow(/runs only agy\/<model-id>/i);
+    await expect(tool.execute("c4", {
+      goal: "g", harness: "agy", tasks: [{ label: "r", role: "reviewer", task: "t" }],
+    }, undefined, undefined, ctx)).rejects.toThrow(/agyDefaults\.reviewer/);
+    await expect(tool.execute("c5", {
+      goal: "g", harness: "agy", model: "agy/synthetic-agy-1", requireImages: true, tasks: [{ label: "r", role: "reviewer", task: "t" }],
+    }, undefined, undefined, ctx)).rejects.toThrow(/does not advertise image input/i);
+  });
+});

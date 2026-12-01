@@ -20,8 +20,11 @@ export const USAP_VERSION = "1.3" as const;
  * write and shell leaves; writes are scoped by CLI permission rules);
  * `"steak-dsh"` is the DSH headless CLI with the Steak DSH bundle on an exact
  * `steak-dsh/<provider>/<model-id>` registry route (writes scoped by CLI owned-path
- * rules; no relay steering; session continuity via `--session-id`). The field is omitted on records that never left the Pi default. */
-export const HARNESS_IDS = ["pi", "claude-code", "steak-dsh"] as const;
+ * rules; no relay steering; session continuity via `--session-id`);
+ * `"agy"` runs an exact `agy/<model-id>` route over `agy acp --process-per-session`
+ * through Pi's guarded tool sandbox (full `ownedPaths`, `readPaths`, relay steering,
+ * checkpoints, and worktree isolation). The field is omitted on records that never left the Pi default. */
+export const HARNESS_IDS = ["pi", "claude-code", "steak-dsh", "agy"] as const;
 export type HarnessId = (typeof HARNESS_IDS)[number];
 /** Worktree isolation policy for a wave. `"auto"` isolates multi-writer git waves (`>=2` `mayEdit: true` tasks). */
 export const WORKSPACE_MODES = ["auto", "worktree", "shared"] as const;

@@ -9,7 +9,7 @@ import { AVAILABILITY_TTL_MS, computeAvailability, freeRouteHeldUntil, holdFreeR
 import { CLAUDE_REVIEW_SHELL_REFUSED, isClaudeReadOnlyReview } from "../src/subagents/claude-review-permissions.ts";
 import { requireRouteReason, ROUTE_REASON_MAX_LENGTH, ROUTE_REASON_MIN_LENGTH } from "../src/subagents/route-reason.ts";
 import { canFallbackReview, implicitReviewFallbackRoute, implicitReviewRoute, isReadOnlyReviewWave, recordReviewFallback } from "../src/subagents/reviewer-fallback.ts";
-import { parseRoute, routeLabel, routingConfigOrEmpty, DSH_ROUTE_PREFIX, TASK_CLASS_MAX_LENGTH, verificationGateFor, verificationGateMode } from "../src/routing-config.ts";
+import { missingConfigKey, parseRoute, routeLabel, RoutingConfigError, routingConfigOrEmpty, DSH_ROUTE_PREFIX, TASK_CLASS_MAX_LENGTH, verificationGateFor, verificationGateMode } from "../src/routing-config.ts";
 import { existsSync, statSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PersistenceHealth } from "../src/subagents/persistence-health.ts";
@@ -163,7 +163,7 @@ export const ultratermSubagentsSchema = Type.Object({
   model: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Exact authenticated provider/model for all tasks; mutually exclusive with profile." })),
   claudeAccount: Type.Optional(Type.String({ pattern: "^[a-z0-9]+(-[a-z0-9]+)*$", minLength: 1, maxLength: 24, description: "Claude subscription account id from claude-accounts.json, e.g. primary, b, team-2. Task-scoped. Requires a Claude subscription route; unknown, unavailable, Pi and API selections fail closed. Never changes defaults or enables credits." })),
   profile: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Native harness/profile route (e.g. steak-pi/profile-name); mutually exclusive with model. Operator-retired routes are rejected." })),
-  harness: Type.Optional(Type.Unsafe<HarnessId>({ type: "string", enum: [...HARNESS_IDS], description: "Execution harness. pi (default) is the native runner; claude-code is the official headless Claude CLI on the operator's claudeCodeDefaults model unless model names one of its pinned routes, at the operator's claudeCodeDefaults.effort for that model, else medium, unless thinking asks for high/xhigh with a thinkingReason; workers, scouts and reviewers alike, with CLI-enforced ownedPaths; no Bash for read-only reviewers. Image review reads staged files under cwd with native Read. steak-dsh is the DSH headless CLI with the Steak DSH bundle on an exact steak-dsh/<provider>/<model-id> registry route (model may also be the inner provider/model with this harness); CLI-enforced ownedPaths, no shell unless allowBash, session continuity via --session-id, no relay steering." })),
+  harness: Type.Optional(Type.Unsafe<HarnessId>({ type: "string", enum: [...HARNESS_IDS], description: "Execution harness. pi (default) is the native runner; claude-code is the official headless Claude CLI on the operator's claudeCodeDefaults model unless model names one of its pinned routes, at the operator's claudeCodeDefaults.effort for that model, else medium, unless thinking asks for high/xhigh with a thinkingReason; workers, scouts and reviewers alike, with CLI-enforced ownedPaths; no Bash for read-only reviewers. Image review reads staged files under cwd with native Read. steak-dsh is the DSH headless CLI with the Steak DSH bundle on an exact steak-dsh/<provider>/<model-id> registry route (model may also be the inner provider/model with this harness); CLI-enforced ownedPaths, no shell unless allowBash, session continuity via --session-id, no relay steering. agy runs an exact agy/<model-id> route (or the operator's agyDefaults model) over agy acp --process-per-session through Pi's guarded tool sandbox with full ownedPaths, readPaths, relay steering, checkpoints, and worktree isolation." })),
   workspace: Type.Optional(Type.Unsafe<WorkspaceMode>({ ...WorkspaceSchema, description: "Workspace isolation mode: auto (default) isolates >=2 mayEdit tasks in per-task git worktrees outside the repo while single-writer and read-only waves stay shared; worktree forces isolated git worktrees (fails closed outside git); shared disables worktree isolation. Never auto-pushes." })),
   requireImages: Type.Optional(Type.Boolean({ description: "Require advertised image input; no silent fallback. Claude Code uses native Read on staged image files under cwd or a read-only artifact root declared with readPaths, not inline attachments." })),
   constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4_000 }), { maxItems: 64 })),
@@ -2501,6 +2501,45 @@ export function createUltratermSubagentsExtension(
         }
         requested = { ...requested, harness: "steak-dsh", model: dshRouteOf(inner) };
       }
+      // An explicit `harness: "agy"` route runs an exact `agy/<model-id>` route (or the operator's
+      // `agyDefaults` model) over `agy acp --process-per-session` inside Pi's guarded tool sandbox.
+      if (requested.harness === "agy") {
+        if (requested.profile !== undefined) {
+          throw new Error("USAP harness agy runs only an exact agy/<model-id> route; profile selectors are refused, and no fallback was selected.");
+        }
+        if (requested.claudeAccount !== undefined) {
+          throw new Error("claudeAccount selects a Claude subscription account and does not apply to harness agy; no run was started and no fallback was selected.");
+        }
+        const agyDefaults = routingConfigOrEmpty().agyDefaults;
+        const allRev = requested.tasks.length > 0 && requested.tasks.every((task) => task.role === "reviewer");
+        let agyRoute = requested.model;
+        if (agyRoute === undefined) {
+          const configured = allRev ? (agyDefaults?.reviewer ?? agyDefaults?.worker) : agyDefaults?.worker;
+          if (!configured) {
+            throw new RoutingConfigError(`${missingConfigKey("AGY model", allRev ? "agyDefaults.reviewer" : "agyDefaults.worker")} Or name model agy/<model-id> explicitly.`);
+          }
+          agyRoute = configured;
+        }
+        if (agyRoute.includes("/") && !agyRoute.startsWith("agy/")) {
+          throw new Error(`USAP harness agy runs only agy/<model-id> routes (received ${JSON.stringify(agyRoute)}); no run was started and no fallback was selected.`);
+        }
+        const normalizedAgy = agyRoute.startsWith("agy/") ? agyRoute : `agy/${agyRoute}`;
+        if (normalizedAgy === "agy/" || normalizedAgy.slice(4).includes("/")) {
+          throw new Error(`USAP harness agy requires model agy/<model-id> (or <model-id>); received ${JSON.stringify(agyRoute)}. No run was started and no fallback was selected.`);
+        }
+        const defaultThinking = requested.thinking === undefined ? agyDefaults?.thinking : undefined;
+        requested = {
+          ...requested,
+          harness: "agy",
+          model: normalizedAgy,
+          ...(defaultThinking !== undefined ? {
+            thinking: defaultThinking,
+            ...(defaultThinking === "high" || defaultThinking === "xhigh"
+              ? { thinkingReason: "Operator-configured agyDefaults.thinking default for harness agy." }
+              : {}),
+          } : {}),
+        };
+      }
       const startupWindowMs = dependencies.startupWindowMs ?? DEFAULT_STARTUP_WINDOW_MS;
       // Do not let a mixed implicit wave silently bypass the configured review
       // standard or spend expert quota on routine implementation leaves.
@@ -3390,7 +3429,7 @@ export function createUltratermSubagentsExtension(
             goal: snapshot.goal, constraints: snapshot.constraints, contract: snapshot.contract,
             model: targetModel, thinking: snapshot.thinkingLevel as DispatchInput["thinking"],
             ...(snapshot.claudeAccount === undefined ? {} : { claudeAccount: snapshot.claudeAccount }),
-            ...(snapshot.harness === "claude-code" ? { harness: "claude-code" as const } : dshResume ? { harness: "steak-dsh" as const } : {}),
+            ...(snapshot.harness === "claude-code" ? { harness: "claude-code" as const } : dshResume ? { harness: "steak-dsh" as const } : snapshot.harness === "agy" ? { harness: "agy" as const } : {}),
             ...(snapshot.workspace === undefined ? {} : { workspace: snapshot.workspace }),
             requireImages: snapshot.selection?.images === true,
             thinkingReason: overrideModel !== undefined && overrideModel !== snapshot.model

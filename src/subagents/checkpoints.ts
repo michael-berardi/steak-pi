@@ -388,8 +388,12 @@ export class CheckpointStore {
     if (original.resumedFrom) throw new Error(`Resume refused: ${id} is already a resumed attempt of ${original.resumedFrom}; a task is resumed at most once`);
     if (successor.resumedFrom !== id) throw new Error("Resume refused: the successor does not record the run it resumes");
     if (successor.maxTurns > original.maxTurns || successor.timeoutMs > original.timeoutMs) throw new Error("Resume refused: a resume never raises the original turn or time budget");
-    const allowOverride = options?.allowModelOverride === true && (original.harness ?? "pi") === "pi" && (successor.harness ?? "pi") === "pi";
-    if ((successor.harness ?? "pi") !== (original.harness ?? "pi")
+    const originalHarness = original.harness ?? "pi";
+    const successorHarness = successor.harness ?? "pi";
+    const allowOverride = options?.allowModelOverride === true
+      && (originalHarness === "pi" || originalHarness === "agy")
+      && successorHarness === originalHarness;
+    if (successorHarness !== originalHarness
       || successor.thinkingLevel !== original.thinkingLevel
       || (!allowOverride && successor.model !== original.model)) {
       throw new Error("Resume refused: a resume stays on the original route");

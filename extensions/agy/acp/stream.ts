@@ -69,12 +69,21 @@ export function buildAcpPrompt(messages: readonly any[], fresh: boolean): string
 const emptyUsage = (): AssistantMessage["usage"] => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 
 /** Hand a fallback turn to the existing headless stream, preserving its events verbatim. */
-async function forwardHeadless(target: AssistantMessageEventStream, model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions): Promise<void> {
+async function forwardHeadless(
+  target: AssistantMessageEventStream,
+  model: Model<any>,
+  context: TranscriptContext,
+  options?: SimpleStreamOptions & { cwd?: string },
+): Promise<void> {
   for await (const event of streamAgy(model, context, options)) target.push(event as never);
   target.end();
 }
 
-export function streamAgyAcp(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {
+export function streamAgyAcp(
+  model: Model<any>,
+  context: TranscriptContext,
+  options?: SimpleStreamOptions & { sessionKey?: string; cwd?: string },
+): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
   const output: AssistantMessage = { role: "assistant", content: [], api: model.api, provider: model.provider || "agy", model: model.id, usage: emptyUsage(), stopReason: "pending", timestamp: Date.now() };
   let started = false, textIndex = -1, thinkingIndex = -1;
@@ -109,22 +118,23 @@ export function streamAgyAcp(model: Model<any>, context: TranscriptContext, opti
     try {
       const env = process.env;
       const transport = resolveTransport(env);
-      const cwd = process.cwd();
-      if (transport === "headless") { await forwardHeadless(stream, model, context, options); return; }
+      const cwd = options?.cwd || process.cwd();
+      const sessionKey = options?.sessionKey || (typeof options?.sessionId === "string" && options.sessionId ? options.sessionId : undefined);
+      if (transport === "headless") { await forwardHeadless(stream, model, context, { ...options, cwd }); return; }
       if (transport === "auto" && !(await probeAcpSupport({ bin: agyBin(env), env, cwd, signal: options?.signal }))) {
         acpLog("agy acp --help failed or reported no ACP support; falling back to headless agy");
-        await forwardHeadless(stream, model, context, options);
+        await forwardHeadless(stream, model, context, { ...options, cwd });
         return;
       }
       const tools = toolsFromContext(context);
       let session;
       try {
-        session = await getAcpSession({ bin: agyBin(env), cwd, env, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
+        session = await getAcpSession({ bin: agyBin(env), cwd, env, sessionKey, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
       } catch (error) {
         if (transport !== "auto") throw error;
         const cause = error instanceof Error ? error.message : String(error);
         acpLog(`ACP initialize failed: ${cleanAgyText(cause, 200)}; falling back to headless agy`);
-        await forwardHeadless(stream, model, context, options);
+        await forwardHeadless(stream, model, context, { ...options, cwd });
         return;
       }
       session.toolLoop.setTools(tools);

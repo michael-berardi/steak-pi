@@ -371,7 +371,7 @@ export function resolveWorkerSelection(
   // The winning step's harness rides the selection: a harness-qualified class or chain step sets the
   // run's harness, while the model stays the inner registry route.
   const winningStep: WorkerRouteStep | undefined = classHit ? classHit.entry.step : chained?.step;
-  const harness: HarnessId = winningStep?.harness === "steak-dsh" ? "steak-dsh" : "pi";
+  const harness: HarnessId = winningStep?.harness === "steak-dsh" ? "steak-dsh" : input.harness === "agy" ? "agy" : "pi";
   assertSubscriptionRequest(model, registry.isUsingOAuth(model));
   // Selection is not dispatch: lazy official proof is fetched at the call boundary.
   if (isTemporaryFreeModel(model)) assertTemporaryFreeRequest(model, undefined, undefined, false);

@@ -1,10 +1,19 @@
-import { createProvider } from "@earendil-works/pi-ai";
+import { createProvider, type Model } from "@earendil-works/pi-ai";
 import { streamAgyAcp } from "./acp/stream.ts";
 import { AgyError } from "./errors.ts";
 import { API_ID, listAgyModels, probeAgyModels, PROVIDER_ID, toPiModel } from "./models.ts";
 import { streamAgy } from "./stream.ts";
 
 export const MARKER_KEY = "agy-external";
+
+export interface AgyProviderOptions {
+  /** Isolates concurrent ACP sessions (for example parallel USAP workers) in the same process. */
+  sessionKey?: string;
+  /** Working directory for `agy acp` / headless `agy` runs (defaults to process.cwd()). */
+  cwd?: string;
+  /** Pre-populated models (e.g. a USAP worker's already-resolved model) to avoid redundant `agy models` probes. */
+  initialModels?: readonly Model<typeof API_ID>[];
+}
 
 /**
  * Status for `agy-status` and for check(): ok with the model count (and why a cached answer was used), or the named cause.
@@ -17,7 +26,8 @@ export async function agyStatus(signal?: AbortSignal, options: { force?: boolean
   } catch (error) { return { ok: false, error: error instanceof AgyError ? error : new AgyError("failed", String((error as Error)?.message ?? error)) }; }
 }
 
-export function createAgyProvider() {
+export function createAgyProvider(options: AgyProviderOptions = {}) {
+  const { sessionKey, cwd, initialModels } = options;
   return createProvider({
     id: PROVIDER_ID,
     name: "Google Antigravity CLI (agy)",
@@ -36,13 +46,17 @@ export function createAgyProvider() {
         },
       },
     },
-    models: [],
+    models: initialModels ? [...initialModels] : [],
     async fetchModels({ signal }) {
       return (await listAgyModels(process.env, signal)).map(toPiModel);
     },
     // streamSimple honours STEAK_PI_AGY_TRANSPORT / STEAK_DSH_AGY_TRANSPORT (acp | headless | auto).
     // stream (non-simple) keeps the original headless behaviour.
-    api: { stream: streamAgy, streamSimple: streamAgyAcp },
+    api: {
+      stream: (model, context, streamOptions) => streamAgy(model, context, cwd ? { ...streamOptions, cwd } : streamOptions),
+      streamSimple: (model, context, streamOptions) =>
+        streamAgyAcp(model, context, (sessionKey || cwd) ? { ...streamOptions, ...(sessionKey ? { sessionKey } : {}), ...(cwd ? { cwd } : {}) } : streamOptions),
+    },
   });
 }
 

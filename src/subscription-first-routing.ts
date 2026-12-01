@@ -87,6 +87,9 @@ export function isSubscriptionOrLocalRoute(model: Pick<Model, "provider" | "base
   // Claude Code spends the operator's own Claude subscription through the installed
   // CLI; the built-in adapter refuses API keys, proxies and usage-credit overage itself.
   if (model.provider === "claude-code") return model.baseUrl === "process://claude-code";
+  // Antigravity CLI (agy) spends the operator's own Google Antigravity plan through the
+  // installed official CLI rather than a metered API key.
+  if (model.provider === "agy") return model.baseUrl === "process://agy";
   return subscriptionRouteChecks().some((check) => (!check.oauth || oauth) && matchesSubscriptionCheck(check, model));
 }
 

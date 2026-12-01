@@ -196,6 +196,12 @@ export interface ClaudeCodeDefaultsConfig {
   /** Exact Claude model id -> effort, chosen by the operator. No shipped entry selects a model. */
   effort?: Readonly<Record<string, ClaudeCodeEffort>>;
 }
+export interface AgyDefaultsConfig {
+  worker?: string;
+  reviewer?: string;
+  /** Default thinking level for harness "agy" when the caller names none. No shipped entry selects a model. */
+  thinking?: ClaudeCodeEffort;
+}
 export interface ImplicitReviewConfig { route: string; fallback?: string }
 /** `fix`: the parent runs a writable review-and-fix pass on the reviewer route (findings-only does not count);
  * `review`: one bounded read-only verification. Absent: `fix` for a route listed in `freeRoutes`, else `review`. */
@@ -238,6 +244,7 @@ export interface RoutingConfig {
   interactiveChainModel?: InteractiveChainModelConfig;
   claudeFallbackTier?: ClaudeFallbackTierConfig;
   claudeCodeDefaults?: ClaudeCodeDefaultsConfig;
+  agyDefaults?: AgyDefaultsConfig;
   implicitReview?: ImplicitReviewConfig;
   verificationGates?: readonly VerificationGateConfig[];
   /** Operator allowlist of free routes (the gate): a route is free only when listed here AND the raw models.json entry has an all-zero cost row (unreadable: not free). */
@@ -668,6 +675,22 @@ export function parseRoutingConfig(raw: unknown): RoutingConfig {
       ...(entry.worker !== undefined ? { worker: text(entry.worker, "claudeCodeDefaults.worker") } : {}),
       ...(entry.reviewer !== undefined ? { reviewer: text(entry.reviewer, "claudeCodeDefaults.reviewer") } : {}),
       ...(effort !== undefined ? { effort } : {}),
+    };
+  }
+  if (raw.agyDefaults !== undefined) {
+    const entry = raw.agyDefaults;
+    if (!object(entry)) return fail("agyDefaults", "expected { worker, reviewer, thinking }");
+    let thinking: ClaudeCodeEffort | undefined;
+    if (entry.thinking !== undefined) {
+      if (typeof entry.thinking !== "string" || !(CLAUDE_CODE_EFFORTS as readonly string[]).includes(entry.thinking)) {
+        return fail("agyDefaults.thinking", `expected ${CLAUDE_CODE_EFFORTS.join(", ")}`);
+      }
+      thinking = entry.thinking as ClaudeCodeEffort;
+    }
+    config.agyDefaults = {
+      ...(entry.worker !== undefined ? { worker: text(entry.worker, "agyDefaults.worker") } : {}),
+      ...(entry.reviewer !== undefined ? { reviewer: text(entry.reviewer, "agyDefaults.reviewer") } : {}),
+      ...(thinking !== undefined ? { thinking } : {}),
     };
   }
   if (raw.implicitReview !== undefined) {
