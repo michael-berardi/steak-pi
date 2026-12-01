@@ -210,4 +210,19 @@ describe("the provider tool loop", () => {
     expect(calls).toHaveLength(1);
     expect(entries().find((e) => e.event === "mcp/tools/list")?.result).toEqual(["pi_read", "pi_write"]);
   });
+
+  it("pauses the ACP idle watchdog while Pi is executing a long-running parked tool call", async () => {
+    process.env.FAKE_ACP_SCENARIO = "tool";
+    process.env.STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS = "180";
+    try {
+      const signal = new AbortController().signal;
+      const first = await collect(streamAgyAcp(model(), context(), { signal } as never));
+      expect(first.message.stopReason).toBe("toolUse");
+      await new Promise((r) => setTimeout(r, 360));
+      const second = await collect(streamAgyAcp(model(), continuation(first.message, toolResults(first.message)), { signal } as never));
+      expect(second.message.stopReason).toBe("stop");
+    } finally {
+      delete process.env.STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS;
+    }
+  });
 });

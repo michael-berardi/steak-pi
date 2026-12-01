@@ -35,7 +35,7 @@ export function acpError(error: unknown, phase: "initialize" | "prompt"): AgyErr
     return new AgyError("signed-out", `agy is not signed in (ACP said: ${cleanAgyText(error.rpc.message)}); run agy once to sign in.`, { cause: error });
   }
   const message = cleanAgyText(error instanceof Error ? error.message : String(error));
-  if (/timed out|no ACP response/i.test(message)) return new AgyError("timeout", `ACP ${phase} timed out: ${message}`, { cause: error });
+  if (/timed out|no ACP response|no ACP activity/i.test(message)) return new AgyError("timeout", `ACP ${phase} timed out: ${message}`, { cause: error });
   return new AgyError("protocol", `ACP ${phase} failed: ${message}`, { cause: error });
 }
 
@@ -115,6 +115,7 @@ export class AcpSession {
       );
       child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4_000); });
       toolLoop.setCanceller(() => { peer?.notify("session/cancel", { sessionId: self?.sessionId }); });
+      toolLoop.setActivityHook(() => { peer?.touch(); });
       peer = createJsonRpcPeer({
         input: child.stdout!,
         // A child that cannot start must fail the initialize request, not hang it.
@@ -285,7 +286,12 @@ export class AcpSession {
       const result = await this.peer.request<{ stopReason?: string; usage?: RawAcpUsage }>("session/prompt", {
         sessionId: this.sessionId,
         prompt: [{ type: "text", text }],
-      }, { signal: options.signal, timeoutMs: options.timeoutMs ?? 1_800_000 });
+      }, {
+        signal: options.signal,
+        timeoutMs: options.timeoutMs ?? 600_000,
+        idle: true,
+        isIdlePaused: () => turn.hasUnansweredCalls(),
+      });
       if (result?.usage && typeof result.usage === "object") {
         const normalized = normalizeAcpUsage(result.usage);
         this.lastUsage = normalized;

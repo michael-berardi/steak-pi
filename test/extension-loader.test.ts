@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,7 +35,32 @@ describe("Pi extension resource loader integration", () => {
     const loaded = loader.getExtensions();
     expect(loaded.errors).toEqual([]);
     expect(loaded.extensions.length).toBeGreaterThanOrEqual(20);
-    // Regression check: google-ai-plan must load cleanly without tripping Pi's jiti pi-ai compat alias.
+    expect(
+      loaded.extensions.some((ext) => ext.path.endsWith("/extensions/google-ai-plan/index.ts")),
+    ).toBe(true);
+  }, 30_000);
+
+  it("loads every Steak Pi extension from an external git-style checkout without local node_modules", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "steak-pi-git-loader-"));
+    tempDirs.push(tmp);
+    const gitCheckout = join(tmp, "git", "example.invalid", "steak-pi");
+    const agentDir = join(tmp, "agent");
+    cpSync(join(PACKAGE_ROOT, "package.json"), join(gitCheckout, "package.json"));
+    cpSync(join(PACKAGE_ROOT, "extensions"), join(gitCheckout, "extensions"), { recursive: true });
+    cpSync(join(PACKAGE_ROOT, "src"), join(gitCheckout, "src"), { recursive: true });
+
+    const loader = new DefaultResourceLoader({
+      cwd: tmp,
+      agentDir,
+      additionalExtensionPaths: [gitCheckout],
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+    });
+    await loader.reload();
+
+    const loaded = loader.getExtensions();
+    expect(loaded.errors).toEqual([]);
     expect(
       loaded.extensions.some((ext) => ext.path.endsWith("/extensions/google-ai-plan/index.ts")),
     ).toBe(true);

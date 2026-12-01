@@ -99,6 +99,16 @@ async function handle(message) {
   if (method === "session/prompt") {
     log({ event: "prompt", count: ++promptCount, params });
     if (scenario === "prompt-auth") { send({ jsonrpc: "2.0", id, error: { code: -32000, message: "Authentication required" } }); return; }
+    if (scenario === "hang") { return; }
+    if (scenario === "slow-stream") {
+      const chunk = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
+      for (const piece of ["step 1 ", "step 2 ", "step 3 ", "step 4 ", "step 5 ", "done."]) {
+        await new Promise((r) => setTimeout(r, 70));
+        chunk({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: piece } });
+      }
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
     const chunk = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
     chunk({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking about " } });
     chunk({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "the request" } });

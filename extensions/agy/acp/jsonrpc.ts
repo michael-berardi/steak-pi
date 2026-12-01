@@ -10,11 +10,26 @@ export class AcpRpcError extends Error {
   }
 }
 
-interface Pending { resolve: (value: unknown) => void; reject: (error: Error) => void }
+interface Pending {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  touch?: () => void;
+}
+
+export interface AcpRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  /** When true, timeoutMs acts as an inactivity watchdog reset on every inbound ACP frame (and peer.touch())
+   *  and held while isIdlePaused() returns true (e.g. while Pi is executing a parked MCP tool call). */
+  idle?: boolean;
+  isIdlePaused?: () => boolean;
+}
 
 export interface AcpPeer {
-  request<T = unknown>(method: string, params: unknown, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<T>;
+  request<T = unknown>(method: string, params: unknown, options?: AcpRequestOptions): Promise<T>;
   notify(method: string, params: unknown): void;
+  /** Reset any pending idle-mode request watchdogs (called on MCP tool activity). */
+  touch(): void;
   log: (direction: "in" | "out", message: string) => void;
   close(cause?: Error): void;
 }
@@ -35,6 +50,9 @@ export function createJsonRpcPeer(options: {
   const output = options.output;
   input.setEncoding("utf8");
 
+  const touchPending = () => {
+    for (const request of pending.values()) request.touch?.();
+  };
   const write = (message: unknown) => {
     if (closed) return;
     output.write(`${JSON.stringify(message)}\n`);
@@ -52,6 +70,7 @@ export function createJsonRpcPeer(options: {
     let message: any;
     try { message = JSON.parse(text); } catch { return; }
     if (!message || typeof message !== "object") return;
+    touchPending();
     if (message.id !== undefined && (message.method === undefined || message.method === null)) {
       const request = pending.get(message.id);
       if (!request) return;
@@ -88,16 +107,43 @@ export function createJsonRpcPeer(options: {
 
   return {
     log: (_direction, _message) => { /* the session owns bounded diagnostics */ },
-    request<T>(method: string, params: unknown, requestOptions: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> {
+    touch: touchPending,
+    request<T>(method: string, params: unknown, requestOptions: AcpRequestOptions = {}): Promise<T> {
       if (closed) return Promise.reject(new Error(`${method}: ${closed.message}`));
       const id = nextId++;
+      const timeoutMs = requestOptions.timeoutMs ?? 120_000;
       return new Promise<T>((resolve, reject) => {
         let timer: NodeJS.Timeout | undefined;
-        const settle = (fn: () => void) => { if (timer) clearTimeout(timer); requestOptions.signal?.removeEventListener("abort", onAbort); pending.delete(id); fn(); };
+        let done = false;
+        const settle = (fn: () => void) => {
+          if (done) return;
+          done = true;
+          if (timer) clearTimeout(timer);
+          requestOptions.signal?.removeEventListener("abort", onAbort);
+          pending.delete(id);
+          fn();
+        };
         const onAbort = () => settle(() => reject(new Error(`${method}: cancelled by Pi`)));
-        pending.set(id, { resolve: (value) => settle(() => resolve(value as T)), reject: (error) => settle(() => reject(error)) });
-        timer = setTimeout(() => settle(() => reject(new Error(`${method}: no ACP response within ${requestOptions.timeoutMs}ms`))), requestOptions.timeoutMs ?? 120_000);
-        timer.unref();
+        const arm = () => {
+          if (done) return;
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (done) return;
+            if (requestOptions.idle && requestOptions.isIdlePaused?.()) {
+              arm();
+              return;
+            }
+            const label = requestOptions.idle ? "no ACP activity" : "no ACP response";
+            settle(() => reject(new Error(`${method}: ${label} within ${timeoutMs}ms`)));
+          }, timeoutMs);
+          timer.unref();
+        };
+        pending.set(id, {
+          resolve: (value) => settle(() => resolve(value as T)),
+          reject: (error) => settle(() => reject(error)),
+          touch: requestOptions.idle ? arm : undefined,
+        });
+        arm();
         if (requestOptions.signal?.aborted) { onAbort(); return; }
         requestOptions.signal?.addEventListener("abort", onAbort, { once: true });
         write({ jsonrpc: "2.0", id, method, params });

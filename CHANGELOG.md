@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.49.3 — 2026-12-01
+
+- **Activity-aware ACP inactivity watchdog (`extensions/agy/acp/jsonrpc.ts`, `session.ts`, `tool-loop.ts`, `stream.ts`):** Replaced the fixed 30-minute wall-clock timeout on `session/prompt` (which killed actively streaming multi-step turns mid-sentence with `no ACP response within 1800000ms`) with a 10-minute inactivity watchdog (`STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS`) that resets on every inbound ACP frame and pauses while Pi executes a parked MCP tool call, while still timing out and recycling genuinely hung sessions.
+- **Universal Pi 1.0.4 `google-ai-plan` subpath resolution for git/npm installs without local `node_modules` (`extensions/google-ai-plan/pi-ai-subpath.ts`, `test/extension-loader.test.ts`):** Resolved `@earendil-works/pi-ai/dist` through `createRequire().resolve("@earendil-works/pi-ai/compat")` and `NODE_PATH` in addition to ancestor directory walks, so `pi install git:...` checkouts with zero local `node_modules` load cleanly under Pi 1.0.4.
+- **Git-install version detection and update cleanup (`bin/steak-pi`, `test/steak-pi-updater.test.ts`):** Matched unpinned `git:` repository entries in `pi_spec()`, read the installed git/local package's real `package.json` version in `loaded_version()`, and compared against `loaded_version()` (pruning stale duplicate entries) during `steak-pi update`.
+
 ## 0.49.2 — 2026-12-01
 
 - **Google AI Plan extension loader fix (`extensions/google-ai-plan/pi-ai-subpath.ts`, `vendor/callback-server.ts`, `google-interactions.ts`):** Resolved internal `@earendil-works/pi-ai` dist subpaths via `createRequire` instead of static subpath imports that Pi 1.0.4's jiti `@earendil-works/pi-ai -> dist/compat.js` prefix alias rewrote into broken paths, eliminating the startup extension load error. Added a real Pi `DefaultResourceLoader` regression test (`test/extension-loader.test.ts`) verifying every extension in `package.json` loads with zero errors.

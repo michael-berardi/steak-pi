@@ -65,3 +65,27 @@ it("uninstall removes the update cache, preferences and auto-update log", () => 
   expect(fs.existsSync(log)).toBe(false);
   expect(JSON.parse(fs.readFileSync(settings, "utf8"))).toEqual({ theme: "keep" });
 });
+
+it("detects and updates an unpinned git install using its actual installed package version", () => {
+  const agent = path.join(root, "agent");
+  const gitPkg = path.join(agent, "git", "github.com/michael-berardi/steak-pi");
+  fs.mkdirSync(gitPkg, { recursive: true });
+  fs.writeFileSync(path.join(gitPkg, "package.json"), JSON.stringify({ name: "steak-pi", version: "0.40.0" }));
+  fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ packages: ["git:github.com/michael-berardi/steak-pi"] }));
+  const status = spawnSync("/bin/sh", [path.resolve("bin/steak-pi"), "status"], {
+    cwd: root,
+    encoding: "utf8",
+    env: { PATH: `${root}/bin:/usr/bin:/bin`, HOME: root, PI_CODING_AGENT_DIR: agent },
+  });
+  expect(status.status).toBe(0);
+  expect(status.stdout).toContain("git:github.com/michael-berardi/steak-pi  (v0.40.0)");
+
+  const upd = spawnSync("/bin/sh", [path.resolve("bin/steak-pi"), "update"], {
+    cwd: root,
+    encoding: "utf8",
+    env: { PATH: `${root}/bin:/usr/bin:/bin`, HOME: root, PI_CODING_AGENT_DIR: agent, TEST_ROOT: root, TEST_CURL_FAIL: "0" },
+  });
+  expect(upd.status, upd.stderr).toBe(0);
+  expect(upd.stdout).toContain("Steak Pi 0.40.0 -> 99.1.2");
+  expect(fs.readFileSync(path.join(root, "install"), "utf8")).toBe("install\ngit:github.com/michael-berardi/steak-pi@v99.1.2\n");
+});

@@ -279,4 +279,40 @@ describe("session lifecycle", () => {
     forgetInProcessProbes();
     expect(readCachedContextWindows(key, env)["cold-start-model"]).toBe(1_048_576);
   });
+
+  it("keeps actively streaming ACP turns alive past the idle timeout instead of killing them by wall clock", async () => {
+    process.env.FAKE_ACP_SCENARIO = "slow-stream";
+    process.env.STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS = "200";
+    try {
+      const { message } = await collect(model(), [user("stream slowly")]);
+      expect(message.stopReason).toBe("stop");
+      const text = message.content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
+      expect(text).toBe("step 1 step 2 step 3 step 4 step 5 done.");
+    } finally {
+      delete process.env.STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS;
+      delete process.env.FAKE_ACP_SCENARIO;
+      await resetAcpSessions();
+    }
+  });
+
+  it("times out a genuinely silent ACP turn after idle timeout and recycles the poisoned session", async () => {
+    process.env.FAKE_ACP_SCENARIO = "hang";
+    process.env.STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS = "180";
+    try {
+      const first = await collect(model(), [user("hang forever")]);
+      expect(first.message.stopReason).toBe("error");
+      expect(first.message.errorMessage).toContain("ACP prompt timed out");
+      expect(first.message.errorMessage).toContain("no ACP activity within 180ms");
+      const sessionsBefore = entries().filter((e) => e.event === "session/new").length;
+      delete process.env.FAKE_ACP_SCENARIO;
+      delete process.env.STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS;
+      const resumed = await collect(model(), [user("recover")]);
+      expect(resumed.message.stopReason).toBe("stop");
+      expect(entries().filter((e) => e.event === "session/new").length).toBeGreaterThan(sessionsBefore);
+    } finally {
+      delete process.env.STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS;
+      delete process.env.FAKE_ACP_SCENARIO;
+      await resetAcpSessions();
+    }
+  });
 });

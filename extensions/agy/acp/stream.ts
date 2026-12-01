@@ -240,12 +240,13 @@ export function streamAgyAcp(
 
       if (freshTurn) {
         const promptText = buildAcpPrompt(context.messages, session.isFresh, tools.length > 0);
-        // One ACP `session/prompt` spans an entire multi-step tool loop (including long test suites), so never let a
-        // short single-HTTP-call timeout kill an actively progressing turn; cancellation still flows via `options.signal`.
-        const envTurnTimeout = Number(env.STEAK_PI_AGY_ACP_TURN_TIMEOUT_MS);
-        const turnTimeoutMs = Number.isFinite(envTurnTimeout) && envTurnTimeout > 0
-          ? envTurnTimeout
-          : Math.max(options?.timeoutMs ?? 0, 1_800_000);
+        // One ACP `session/prompt` spans an entire multi-step tool loop (including long test suites), so use an
+        // inactivity timeout (reset on every ACP frame and paused while Pi runs a parked MCP tool call) rather than
+        // a wall-clock deadline that would kill an actively progressing turn; cancellation still flows via `options.signal`.
+        const envIdleTimeout = Number(env.STEAK_PI_AGY_ACP_IDLE_TIMEOUT_MS ?? env.STEAK_PI_AGY_ACP_TURN_TIMEOUT_MS);
+        const turnTimeoutMs = Number.isFinite(envIdleTimeout) && envIdleTimeout > 0
+          ? envIdleTimeout
+          : Math.max(options?.timeoutMs ?? 0, 600_000);
         void session.prompt(promptText, { modelId: model.id, reasoning: options?.reasoning, signal: options?.signal, timeoutMs: turnTimeoutMs })
           .then((result) => turn!.settle({ stopReason: result.stopReason }), (error) => turn!.settle({ error }));
       }

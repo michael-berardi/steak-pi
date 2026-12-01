@@ -25,6 +25,7 @@ export class AcpTurn {
   readonly onCall: (call: ParkedCall) => void = (call) => { this.pendingCalls.push(call); this.callHandler?.(call); };
   private readonly pendingCalls: ParkedCall[] = [];
   private callHandler?: (call: ParkedCall) => void;
+  private activityHandler?: () => void;
   private readonly listeners = new Set<(update: TurnUpdate) => void>();
   private resolveEnd!: (result: { stopReason?: string; error?: unknown }) => void;
   private readonly end = new Promise<{ stopReason?: string; error?: unknown }>((resolve) => { this.resolveEnd = resolve; });
@@ -35,6 +36,7 @@ export class AcpTurn {
     return () => { this.listeners.delete(listener); };
   }
   setCallHandler(handler: (call: ParkedCall) => void | undefined): void { this.callHandler = handler; }
+  setActivityHandler(handler: (() => void) | undefined): void { this.activityHandler = handler; }
   emit(update: TurnUpdate): void {
     this.updates.push(update);
     for (const listener of this.listeners) listener(update);
@@ -55,6 +57,7 @@ export class AcpTurn {
     const call = this.calls.get(id);
     if (!call || call.answered) return false;
     call.resolve(result);
+    this.activityHandler?.();
     return true;
   }
 }
@@ -64,14 +67,20 @@ export class AcpToolLoop {
   tools: BridgeTool[] = [];
   turn?: AcpTurn;
   private cancelTurn?: () => void;
+  private activityHook?: () => void;
 
   setCanceller(cancel: () => void): void { this.cancelTurn = cancel; }
+  setActivityHook(hook: (() => void) | undefined): void {
+    this.activityHook = hook;
+    this.turn?.setActivityHandler(hook);
+  }
   setTools(tools: BridgeTool[]): void { this.tools = tools; }
   source(): BridgeToolSource {
     return { list: () => this.tools, call: (request) => this.park(request) };
   }
   startTurn(): AcpTurn {
     const turn = new AcpTurn();
+    turn.setActivityHandler(this.activityHook);
     this.turn = turn;
     return turn;
   }
@@ -88,6 +97,7 @@ export class AcpToolLoop {
   private park(request: BridgeCallRequest): Promise<BridgeToolResult> {
     const turn = this.turn;
     if (!turn) return Promise.reject(new Error(`Pi tool ${request.name} is unavailable: no ACP turn is active`));
+    this.activityHook?.();
     return new Promise<BridgeToolResult>((resolve, reject) => {
       const call: ParkedCall = {
         ...request,

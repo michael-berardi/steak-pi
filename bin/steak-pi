@@ -106,6 +106,8 @@ pi_spec() {
   [ -f "$SETTINGS" ] || return 1
   hit=$(grep -o "\"[^\"]*$REPO@[^\"]*\"" "$SETTINGS" | head -n 1)
   [ -n "$hit" ] && { printf '%s' "$hit" | tr -d '"'; return 0; }
+  hit=$(grep -o "\"[^\"]*$REPO\(\.git\)\?\"" "$SETTINGS" | head -n 1)
+  [ -n "$hit" ] && { printf '%s' "$hit" | tr -d '"'; return 0; }
   # Pi stores local paths relative to the agent directory, including Homebrew's opt path.
   hit=$(grep -o '"[^"]*opt/steak-pi/libexec"' "$SETTINGS" | head -n 1)
   [ -n "$hit" ] && { printf '%s' "$hit" | tr -d '"'; return 0; }
@@ -247,11 +249,21 @@ release_root() {
   printf '%s' "$abs"
 }
 
-# The version Pi loads: the pinned release folder when there is one (a Homebrew CLI can be older), else this CLI's.
+# The version Pi loads: the pinned release folder or installed git/local Pi package when present, else this CLI's.
 loaded_version() {
   if release_root >/dev/null 2>&1; then
     v=$(pi_spec) || v=""; v=${v%/package}; v=${v##*/}
     [ -n "$v" ] && { printf '%s' "$v"; return 0; }
+  fi
+  if current=$(pi_spec); then
+    case "$current" in
+      git:*|*"$REPO"*) loc="$PI_DIR/git/$REPO";;
+      /*) loc="$current";;
+      *) loc="$PI_DIR/$current";;
+    esac
+    if v=$(pkg_version "$loc" 2>/dev/null) && [ -n "$v" ]; then
+      printf '%s' "$v"; return 0
+    fi
   fi
   printf '%s' "$VERSION"
 }
@@ -526,10 +538,19 @@ cmd_update() {
         say "Pi points at the managed opt path ($current); it picks up the upgrade automatically."
         exit 0
         ;;
-      "git:$REPO@"*)
+      "git:$REPO"|"git:$REPO.git"|"git:$REPO@"*|"https://$REPO"|"https://$REPO.git"|"https://$REPO@"*)
         say "Re-pinning the pi package to v$NEW_VERSION:"
         say "  pi install git:$REPO@v$NEW_VERSION"
-        exec pi install "git:$REPO@v$NEW_VERSION"
+        pi install "git:$REPO@v$NEW_VERSION" || exit $?
+        if [ -f "$SETTINGS" ] && command -v node >/dev/null 2>&1; then
+          stale=$(steak_entries_except "git:$REPO@v$NEW_VERSION" 2>/dev/null) || stale=""
+          if [ -n "$stale" ]; then
+            printf '%s\n' "$stale" | while IFS= read -r entry; do
+              pi remove "$entry" >/dev/null 2>&1 || true
+            done
+          fi
+        fi
+        exit 0
         ;;
       "")
         say "Pi-side integration is not installed. Run 'steak-pi install' to add it."
@@ -545,11 +566,20 @@ cmd_update() {
   say "Resolving the latest Steak Pi release..."
   latest_release || die "cannot reach GitHub. Install a release manually: pi install $GIT_SPEC"
   [ -n "$TAG" ] || die "no published x.y.z release found. Install manually: pi install $GIT_SPEC"
-  if ! is_newer "$TAG" "$VERSION"; then say "Steak Pi is up to date ($VERSION)."; exit 0; fi
-  confirm_install "$VERSION" "$TAG"
+  have=$(loaded_version)
+  if ! is_newer "$TAG" "$have"; then say "Steak Pi is up to date ($have)."; exit 0; fi
+  confirm_install "$have" "$TAG"
   say "Updating pi package to $TAG:"
   say "  pi install git:$REPO@$TAG"
   pi install "git:$REPO@$TAG" || exit $?
+  if [ -f "$SETTINGS" ] && command -v node >/dev/null 2>&1; then
+    stale=$(steak_entries_except "git:$REPO@$TAG" 2>/dev/null) || stale=""
+    if [ -n "$stale" ]; then
+      printf '%s\n' "$stale" | while IFS= read -r entry; do
+        pi remove "$entry" >/dev/null 2>&1 || true
+      done
+    fi
+  fi
   offer_auto
 }
 
