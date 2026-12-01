@@ -150,7 +150,7 @@ export function streamAgyAcp(
         session = await getAcpSession({ bin: agyBin(env), cwd, env, sessionKey, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
         const existingTurn = session.toolLoop.turn;
         const canRecycle = !existingTurn || (existingTurn.settled && !existingTurn.hasUnansweredCalls());
-        if (canRecycle && tools.some((tool) => !session.advertisedTools.has(tool.name))) {
+        if (session.poisoned || (canRecycle && tools.some((tool) => !session.advertisedTools.has(tool.name)))) {
           await closeAcpSession(sessionKey ?? "");
           session = await getAcpSession({ bin: agyBin(env), cwd, env, sessionKey, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
         }
@@ -230,7 +230,13 @@ export function streamAgyAcp(
 
       if (freshTurn) {
         const promptText = buildAcpPrompt(context.messages, session.isFresh, tools.length > 0);
-        void session.prompt(promptText, { modelId: model.id, reasoning: options?.reasoning, signal: options?.signal, timeoutMs: options?.timeoutMs })
+        // One ACP `session/prompt` spans an entire multi-step tool loop (including long test suites), so never let a
+        // short single-HTTP-call timeout kill an actively progressing turn; cancellation still flows via `options.signal`.
+        const envTurnTimeout = Number(env.STEAK_PI_AGY_ACP_TURN_TIMEOUT_MS);
+        const turnTimeoutMs = Number.isFinite(envTurnTimeout) && envTurnTimeout > 0
+          ? envTurnTimeout
+          : Math.max(options?.timeoutMs ?? 0, 1_800_000);
+        void session.prompt(promptText, { modelId: model.id, reasoning: options?.reasoning, signal: options?.signal, timeoutMs: turnTimeoutMs })
           .then((result) => turn!.settle({ stopReason: result.stopReason }), (error) => turn!.settle({ error }));
       }
 
@@ -244,6 +250,7 @@ export function streamAgyAcp(
       if (onAbort && options?.signal) options.signal.removeEventListener("abort", onAbort);
 
       if (outcome.kind === "abort") {
+        session.poisoned = true;
         session.cancelTurn("ACP turn cancelled");
         emitParkedCalls();
         endBlocks();
@@ -298,8 +305,13 @@ export function streamAgyAcp(
       unsubscribe?.();
       if (debounce) clearTimeout(debounce);
       if (turn) turn.failCalls("ACP turn failed");
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/timed out|Can't add this prompt|waiting for a permission|code -32603/i.test(msg)) {
+        const sessionKey = options?.sessionKey || (typeof options?.sessionId === "string" && options.sessionId ? options.sessionId : undefined);
+        await closeAcpSession(sessionKey ?? "").catch(() => {});
+      }
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-      output.errorMessage = error instanceof Error ? error.message : String(error);
+      output.errorMessage = msg;
       stream.push({ type: "error", reason: output.stopReason, error: output });
       stream.end();
     }

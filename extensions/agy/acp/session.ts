@@ -65,6 +65,8 @@ export class AcpSession {
   private options: AcpConfigOption[];
   turns = 0;
   closed = false;
+  /** Set when a turn timed out, aborted, or returned a stuck-session error (-32603), so the next turn recycles cleanly. */
+  poisoned = false;
   contextWindow?: number;
   lastUsage?: ReturnType<typeof normalizeAcpUsage>;
 
@@ -207,7 +209,12 @@ export class AcpSession {
       }, { signal: options.signal, timeoutMs: options.timeoutMs ?? 1_800_000 });
       return { stopReason: String(result?.stopReason ?? "end_turn"), usage: this.lastUsage };
     } catch (error) {
-      throw acpError(error, "prompt");
+      const named = acpError(error, "prompt");
+      if (named.kind === "timeout" || /Can't add this prompt|waiting for a permission|code -32603/i.test(named.message)) {
+        this.poisoned = true;
+        this.cancelTurn("ACP prompt failed");
+      }
+      throw named;
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
     }

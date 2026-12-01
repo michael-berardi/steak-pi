@@ -205,4 +205,21 @@ describe("session lifecycle", () => {
     expect(entries().filter((e) => e.event === "argv").length).toBeGreaterThan(first + 1);
     await resetAcpSessions();
   });
+
+  it("recycles a poisoned ACP session after an abort so the next resume starts cleanly", async () => {
+    process.env.FAKE_ACP_SCENARIO = "cancel";
+    const controller = new AbortController();
+    const events: any[] = [];
+    const stream = streamAgyAcp(model(), ctx(user("go")), { signal: controller.signal } as never);
+    await waitFor(() => entries().some((e) => e.event === "prompt"));
+    controller.abort();
+    for await (const event of stream) events.push(event);
+    expect(events.at(-1)).toMatchObject({ type: "error", reason: "aborted" });
+    const sessionsBefore = entries().filter((e) => e.event === "session/new").length;
+    delete process.env.FAKE_ACP_SCENARIO;
+    const resumed = await collect(model(), [user("resume")]);
+    expect(resumed.message.stopReason).toBe("stop");
+    expect(entries().filter((e) => e.event === "session/new").length).toBeGreaterThan(sessionsBefore);
+    await resetAcpSessions();
+  });
 });

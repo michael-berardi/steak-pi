@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.48.5 (2026-12-01)
+
+### Fixed
+- Keep `agy acp` `session/prompt` alive for multi-step tool turns (30-minute floor, configurable via `STEAK_PI_AGY_ACP_TURN_TIMEOUT_MS`, cancellation still instant via `AbortSignal`) instead of letting Pi's 300 s single-HTTP-request timeout kill long tool loops mid-run.
+- Automatically recycle poisoned `agy acp` sessions after a prompt timeout, abort, or stuck-prompt `-32603` error (`Can't add this prompt to session ... waiting for a permission or question answer`) so automatic retries and manual `resume` recover cleanly on a fresh session instead of failing repeatedly.
+
 ## 0.48.4 (2026-12-01)
 
 ### Fixed
