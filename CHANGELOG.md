@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.48.4 (2026-12-01)
+
+### Fixed
+- Pass `STEAK_PI_ACP_HOST=1` to `agy acp --process-per-session` so plugins installed in `agy` (such as `steak-antigravity`) do not boot a duplicate nested USAP MCP bridge or duplicate hooks inside a Steak Pi session.
+- Forward `agy acp` `session/request_permission` calls matching `MCP Tool pi_<tool>` titles (in addition to `mcp_pi-tools_pi_<tool>` names) straight to Pi's guarded tool loop, and auto-reject external shadowed `ultraterm_subagents` / `ultraterm_hub` MCP calls when Pi already provides them over `pi-tools` — eliminating `"Allow agy to MCP Tool ultraterm_hub?"` permission prompts and keeping USAP subagents visible inside Steak Pi's UI.
+- Keep `ultraterm_hub` active at `session_start` on `agy` provider sessions and recycle an idle ACP session when Pi activates new tools mid-session so `pi_ultraterm_hub` and dynamically enabled tools are always advertised to `agy acp`.
+
 ## 0.48.3 (2026-12-01)
 
 ### Fixed

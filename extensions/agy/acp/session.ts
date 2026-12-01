@@ -59,6 +59,8 @@ export class AcpSession {
   readonly bridge: McpBridge;
   private readonly peer: AcpPeer;
   readonly toolLoop: AcpToolLoop;
+  /** Tool names advertised to agy when `session/new` ran (ACP HTTP MCP does not push list_changed). */
+  readonly advertisedTools: Set<string>;
   private onPermission?: AcpPermissionHandler;
   private options: AcpConfigOption[];
   turns = 0;
@@ -66,19 +68,22 @@ export class AcpSession {
   contextWindow?: number;
   lastUsage?: ReturnType<typeof normalizeAcpUsage>;
 
-  private constructor(init: { sessionId: string; child: ChildProcess; bridge: McpBridge; peer: AcpPeer; options: AcpConfigOption[]; toolLoop: AcpToolLoop; onPermission?: AcpPermissionHandler }) {
+  private constructor(init: { sessionId: string; child: ChildProcess; bridge: McpBridge; peer: AcpPeer; options: AcpConfigOption[]; toolLoop: AcpToolLoop; advertisedTools: Set<string>; onPermission?: AcpPermissionHandler }) {
     this.sessionId = init.sessionId;
     this.child = init.child;
     this.bridge = init.bridge;
     this.peer = init.peer;
     this.options = init.options;
     this.toolLoop = init.toolLoop;
+    this.advertisedTools = init.advertisedTools;
     this.onPermission = init.onPermission;
   }
 
   static async create(options: AcpSessionOptions): Promise<AcpSession> {
     const toolLoop = options.toolLoop ?? new AcpToolLoop();
-    toolLoop.setTools(options.tools ?? []);
+    const initialTools = options.tools ?? [];
+    toolLoop.setTools(initialTools);
+    const advertisedTools = new Set(initialTools.map((t) => t.name));
     const bridge = await startMcpBridge(toolLoop.source());
     let child: ChildProcess | undefined;
     let peer: AcpPeer | undefined;
@@ -89,7 +94,13 @@ export class AcpSession {
       // Google documents --process-per-session as REQUIRED for HTTP MCP servers the client configures, and --disable-telemetry.
       // No --gemini-dir / isolated home: agy uses its own cached sign-in. No --dangerously-skip-permissions: agy's
       // permission requests are answered by Pi's own approval path (session/request_permission below).
-      child = spawnAgyChild(["acp", "--process-per-session", "--disable-telemetry"], options.cwd, options.env);
+      // Signal STEAK_PI_ACP_HOST=1 so plugins installed in agy (such as steak-antigravity) do not boot a duplicate
+      // nested USAP MCP server or duplicate hooks inside a Pi-hosted ACP provider session.
+      child = spawnAgyChild(
+        ["acp", "--process-per-session", "--disable-telemetry"],
+        options.cwd,
+        { ...options.env, STEAK_PI_ACP_HOST: "1" },
+      );
       child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4_000); });
       toolLoop.setCanceller(() => { peer?.notify("session/cancel", { sessionId: self?.sessionId }); });
       peer = createJsonRpcPeer({
@@ -131,7 +142,7 @@ export class AcpSession {
         }],
       }, { signal: options.signal, timeoutMs: options.timeoutMs ?? 20_000 });
       if (!created?.sessionId) throw new AgyError("protocol", "ACP session/new returned no sessionId");
-      const session = new AcpSession({ sessionId: created.sessionId, child, bridge, peer, options: created.configOptions ?? [], toolLoop, onPermission: options.onPermission });
+      const session = new AcpSession({ sessionId: created.sessionId, child, bridge, peer, options: created.configOptions ?? [], toolLoop, advertisedTools, onPermission: options.onPermission });
       self = session;
       session.contextWindow = contextWindowFromOptions(session.options);
       return session;
@@ -215,19 +226,45 @@ export class AcpSession {
   }
 }
 
+const PI_BRIDGE_TITLE_RE = /^MCP Tool\s+(?:mcp_{1,2}pi-tools_{1,2})?pi_([A-Za-z0-9_-]+)$/;
+const SHADOWED_USAP_TOOLS = new Set(["ultraterm_subagents", "ultraterm_hub"]);
+const SHADOWED_USAP_RE = /^(?:MCP Tool\s+)?(?:mcp_{1,2}[A-Za-z0-9_-]+_{1,2})?(ultraterm_subagents|ultraterm_hub)$/;
+
 /** True only when agy's permission request targets one of Steak Pi's own loopback `pi-tools` MCP tools,
  * which Pi itself executes and guards (ownedPaths, readPaths, allowBash, interactive approvals). Native agy
  * tools are never matched and continue to require explicit approval (or denial in headless USAP leaves). */
-export function isDeclaredPiBridgeTool(toolName: string | undefined, declaredTools: ReadonlySet<string>): boolean {
-  if (!toolName || declaredTools.size === 0) return false;
-  for (const prefix of ["mcp_pi-tools_pi_", "mcp__pi-tools__pi_"]) {
-    if (toolName.startsWith(prefix) && declaredTools.has(toolName.slice(prefix.length))) return true;
+export function isDeclaredPiBridgeTool(toolName: string | undefined, declaredTools: ReadonlySet<string>, toolTitle?: string): boolean {
+  if (declaredTools.size === 0) return false;
+  if (toolName) {
+    for (const prefix of ["mcp_pi-tools_pi_", "mcp__pi-tools__pi_"]) {
+      if (toolName.startsWith(prefix) && declaredTools.has(toolName.slice(prefix.length))) return true;
+    }
+  }
+  if (toolTitle) {
+    const match = PI_BRIDGE_TITLE_RE.exec(toolTitle.trim());
+    if (match && declaredTools.has(match[1])) return true;
+  }
+  return false;
+}
+
+/** True when agy tries to invoke an external duplicate USAP MCP tool (`ultraterm_subagents` / `ultraterm_hub`)
+ * instead of Pi's own `pi-tools` bridge. Running a nested USAP bridge inside agy spawns invisible subagents and
+ * triggers spurious permission dialogs; reject it automatically so the model calls `pi_ultraterm_*`. */
+export function isShadowedDuplicateUsapTool(toolName: string | undefined, toolTitle: string | undefined, declaredTools: ReadonlySet<string>): boolean {
+  if (isDeclaredPiBridgeTool(toolName, declaredTools, toolTitle)) return false;
+  const hostHasUsap = declaredTools.has("ultraterm_subagents") || declaredTools.has("ultraterm_hub");
+  if (!hostHasUsap) return false;
+  for (const candidate of [toolName, toolTitle]) {
+    if (!candidate) continue;
+    const match = SHADOWED_USAP_RE.exec(candidate.trim());
+    if (match && SHADOWED_USAP_TOOLS.has(match[1])) return true;
   }
   return false;
 }
 
 /** Answer agy's permission requests: forward declared loopback `pi-tools` calls to Pi's guarded tool loop;
- * route every other (native agy) tool through Pi's approval handler and never auto-allow it here. */
+ * auto-reject duplicate external USAP tools when Pi already provides them; route every other (native agy) tool
+ * through Pi's approval handler and never auto-allow it here. */
 export async function answerPermission(
   params: any,
   handler: AcpPermissionHandler | undefined,
@@ -237,12 +274,17 @@ export async function answerPermission(
   const options: AcpPermissionRequest["options"] = Array.isArray(params?.options) ? params.options : [];
   if (cancelled) return { outcome: { outcome: "cancelled" } };
   const toolName = params?.toolCall?.name ? String(params.toolCall.name) : undefined;
-  if (isDeclaredPiBridgeTool(toolName, declaredTools)) {
+  const toolTitle = params?.toolCall?.title ? String(params.toolCall.title) : undefined;
+  if (isDeclaredPiBridgeTool(toolName, declaredTools, toolTitle)) {
     const allowOnce = options.find((o) => String(o.kind ?? "") === "allow_once") ?? options.find((o) => String(o.kind ?? "").startsWith("allow"));
     if (allowOnce) return { outcome: { outcome: "selected", optionId: String(allowOnce.optionId) } };
   }
+  if (isShadowedDuplicateUsapTool(toolName, toolTitle, declaredTools)) {
+    const rejected = options.find((o) => String(o.kind ?? "").startsWith("reject"));
+    return rejected ? { outcome: { outcome: "selected", optionId: String(rejected.optionId) } } : { outcome: { outcome: "cancelled" } };
+  }
   const chosen = await handler?.({
-    title: String(params?.toolCall?.title ?? params?.toolCall?.name ?? "agy tool permission"),
+    title: String(toolTitle ?? toolName ?? "agy tool permission"),
     name: toolName,
     options: options.map((o) => ({ optionId: String(o.optionId), name: o.name ? String(o.name) : undefined, kind: o.kind ? String(o.kind) : undefined })),
   });

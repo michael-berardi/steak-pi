@@ -8,7 +8,7 @@ import { ASSUMED_CONTEXT_WINDOW } from "../models.ts";
 import { PROMPT_MAX_BYTES, tailBytes } from "../prompt.ts";
 import { streamAgy } from "../stream.ts";
 import { learnedContextWindows, learnedEfforts, thinkingLevelMapFromOptions } from "./options.ts";
-import { getAcpSession, type TurnUpdate } from "./session.ts";
+import { closeAcpSession, getAcpSession, type AcpSession, type TurnUpdate } from "./session.ts";
 import { acpLog, probeAcpSupport, resolveTransport } from "./transport.ts";
 import { AcpToolLoop, toolError, type AcpTurn, type ParkedCall } from "./tool-loop.ts";
 import type { BridgeTool, BridgeToolResult } from "./mcp-bridge.ts";
@@ -63,7 +63,7 @@ function systemTextOf(message: any): string {
 export function buildAcpPrompt(messages: readonly any[], fresh: boolean, hasBridgeTools = false): string {
   const systemParts = messages.filter((m) => m?.role === "system").map(systemTextOf).filter(Boolean);
   if (hasBridgeTools) {
-    systemParts.push("Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_) for reading files, searching, editing, and running commands; built-in Antigravity filesystem/shell tools are disabled in this Pi-guarded session.");
+    systemParts.push("Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_, including pi_ultraterm_subagents and pi_ultraterm_hub for subagents) for reading files, searching, editing, running commands, and delegating subagents; built-in Antigravity tools and external MCP servers are disabled in this Pi-guarded session.");
   }
   const system = systemParts.join("\n\n");
   let last = -1;
@@ -145,9 +145,15 @@ export function streamAgyAcp(
         return;
       }
       const tools = toolsFromContext(context);
-      let session;
+      let session: AcpSession;
       try {
         session = await getAcpSession({ bin: agyBin(env), cwd, env, sessionKey, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
+        const existingTurn = session.toolLoop.turn;
+        const canRecycle = !existingTurn || (existingTurn.settled && !existingTurn.hasUnansweredCalls());
+        if (canRecycle && tools.some((tool) => !session.advertisedTools.has(tool.name))) {
+          await closeAcpSession(sessionKey ?? "");
+          session = await getAcpSession({ bin: agyBin(env), cwd, env, sessionKey, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
+        }
       } catch (error) {
         if (transport !== "auto") throw error;
         const cause = error instanceof Error ? error.message : String(error);

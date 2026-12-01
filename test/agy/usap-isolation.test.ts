@@ -296,4 +296,38 @@ describe("USAP harness: agy and agyDefaults", () => {
       goal: "g", harness: "agy", model: "agy/synthetic-agy-1", requireImages: true, tasks: [{ label: "r", role: "reviewer", task: "t" }],
     }, undefined, undefined, ctx)).rejects.toThrow(/does not advertise image input/i);
   });
+
+  it("auto-forwards pi-tools permissions (name or title), auto-rejects shadowed external USAP tools, and recycles ACP when tools grow", async () => {
+    const { answerPermission, isDeclaredPiBridgeTool, isShadowedDuplicateUsapTool } = await import("../../extensions/agy/acp/session.ts");
+    const declared = new Set(["read", "ultraterm_subagents", "ultraterm_hub"]);
+    expect(isDeclaredPiBridgeTool("mcp_pi-tools_pi_ultraterm_hub", declared)).toBe(true);
+    expect(isDeclaredPiBridgeTool("mcp__pi-tools__pi_ultraterm_subagents", declared)).toBe(true);
+    expect(isDeclaredPiBridgeTool(undefined, declared, "MCP Tool pi_ultraterm_hub")).toBe(true);
+    expect(isDeclaredPiBridgeTool("pi_read", declared, "read a file")).toBe(false);
+    expect(isDeclaredPiBridgeTool(undefined, declared, "MCP Tool ultraterm_hub")).toBe(false);
+    expect(isDeclaredPiBridgeTool("read_file", declared)).toBe(false);
+    expect(isShadowedDuplicateUsapTool(undefined, "MCP Tool ultraterm_hub", declared)).toBe(true);
+    expect(isShadowedDuplicateUsapTool("mcp_steak-antigravity_usap_ultraterm_subagents", undefined, declared)).toBe(true);
+    expect(isShadowedDuplicateUsapTool("mcp_pi-tools_pi_ultraterm_hub", "MCP Tool pi_ultraterm_hub", declared)).toBe(false);
+    expect(isShadowedDuplicateUsapTool("read_file", "Read File", declared)).toBe(false);
+
+    let prompted = false;
+    const handler = async () => { prompted = true; return "allow-once"; };
+    const options = [
+      { optionId: "allow-once", kind: "allow_once", name: "Yes" },
+      { optionId: "reject-once", kind: "reject_once", name: "No" },
+    ];
+    // Declared pi-tools call: auto-allowed without prompting the user.
+    const piRes = await answerPermission({ toolCall: { title: "MCP Tool pi_ultraterm_hub" }, options }, handler, false, declared);
+    expect(piRes).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
+    expect(prompted).toBe(false);
+    // Shadowed duplicate external USAP tool: auto-rejected without prompting the user.
+    const dupRes = await answerPermission({ toolCall: { title: "MCP Tool ultraterm_hub" }, options }, handler, false, declared);
+    expect(dupRes).toEqual({ outcome: { outcome: "selected", optionId: "reject-once" } });
+    expect(prompted).toBe(false);
+    // Genuine native agy tool: still goes through the user's approval handler.
+    const nativeRes = await answerPermission({ toolCall: { name: "read_file", title: "Read File" }, options }, handler, false, declared);
+    expect(nativeRes).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
+    expect(prompted).toBe(true);
+  });
 });

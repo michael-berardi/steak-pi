@@ -2384,10 +2384,12 @@ export function createUltratermSubagentsExtension(
       setStatus(current, ctx);
       flushCompletions(current);
       // The hub only acts on existing runs: expose it when this session has
-      // checkpointed or live runs, otherwise after the first dispatch.
+      // checkpointed or live runs, or on ACP-backed agy sessions (where tools/list
+      // is cached at session/new), otherwise after the first dispatch.
       if (deferredToolsEnabled()) {
         const hasRuns = current.coordinator.list().length > 0 || (current.store?.list().length ?? 0) > 0;
-        setToolActive(pi, "ultraterm_hub", hasRuns);
+        const agyProvider = ctx.model?.provider === "agy";
+        setToolActive(pi, "ultraterm_hub", hasRuns || agyProvider);
         if (hasRuns) signalStart(pi, "dispatch runs");
       }
     });
