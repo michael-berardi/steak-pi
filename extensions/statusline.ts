@@ -36,6 +36,7 @@ import {
 import { contextPressure } from "../src/tui/context-pressure.ts";
 import { ensureThinkingCollapseInstalled, registerActiveTui } from "../src/tui/thinking-collapse.ts";
 import { isCompactBurstActive } from "../src/tui/tool-collapse.ts";
+import { disposeMainScreenClicks, ensureMainScreenClicks } from "../src/tui/main-screen-clicks.ts";
 import { isFreeModelId, ProratedSpendTracker, type ModelCostRates } from "../src/tui/prorated-spend.ts";
 import { isFlatPlanRoute } from "../src/subscription-first-routing.ts";
 import { effectiveAgyContextWindow } from "./agy/acp/options.ts";
@@ -165,6 +166,7 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
 
     ctx.ui.setHeader((tui, theme) => {
       registerActiveTui(tui);
+      ensureMainScreenClicks(tui, process.env, (message) => ctx.ui.notify(message, "warning"));
       return {
         invalidate() {},
         render(width: number) {
@@ -375,6 +377,7 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async (_event, ctx) => {
     spendTracker.dispose();
+    disposeMainScreenClicks();
     signalMode = ctx.mode;
     signalActivity("idle", true);
   });

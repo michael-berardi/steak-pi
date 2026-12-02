@@ -187,7 +187,8 @@ tmux_private resize-window -t "$SESSION:0" -x 120 -y 34
 sleep 0.3
 WIDE_TEXT="$(tmux_private capture-pane -p -t "$SESSION:0.0")"
 printf '%s\n' "$WIDE_TEXT" | grep -Fq "12 steps"
-printf '%s\n' "$WIDE_TEXT" | grep -Fq "ctrl+o"
+# A resumed session has only finished bursts: none of them repeats the ctrl+o hint.
+! printf '%s\n' "$WIDE_TEXT" | grep -Fq "ctrl+o" || { echo "Finished bursts must not show the ctrl+o hint" >&2; printf '%s\n' "$WIDE_TEXT" >&2; exit 1; }
 
 tmux_private resize-window -t "$SESSION:0" -x 40 -y 34
 sleep 0.3
@@ -215,5 +216,38 @@ for ((i = 0; i < 40 * WAIT_SCALE; i++)); do
   sleep 0.1
 done
 ! capture | grep -Fq "click to collapse" || { echo "Expected second click to collapse burst" >&2; exit 1; }
+
+# Click-to-expand in regular (main-screen) mode, the mode UltraTerm launches inside tmux.
+tmux_private kill-session -t "$SESSION" >/dev/null 2>&1 || true
+SERVER_PID=""
+tmux_private new-session -d -s "$SESSION" -x 90 -y 34 \
+  "env PI_CODING_AGENT_DIR='$TMP/config' PI_OFFLINE=1 PI_TELEMETRY=0 STEAK_PI_NO_UPDATE_CHECK=1 ULTRATERM_MOUSE_CLICKS=1 '$PI_EXECUTABLE' --tui-mode regular --no-extensions -e '$ROOT' --session '$TMP/sessions/fixture.jsonl'"
+record_ownership
+wait_for "All done: 42 tests pass"
+sleep 0.5
+[[ "$(tmux_private display -p -t "$SESSION:0.0" '#{mouse_standard_flag}#{mouse_sgr_flag}')" == "11" ]] || { echo "Expected regular mode to enable click reporting (1000+1006)" >&2; exit 1; }
+FLAGS="$(tmux_private display -p -t "$SESSION:0.0" "#{mouse_all_flag}#{mouse_button_flag}")"; [[ "$FLAGS" == "00" ]] || { echo "Click reporting must not request motion or drag events (all/button=$FLAGS)" >&2; exit 1; }
+REG_ROW="$(tmux_private capture-pane -p -t "$SESSION:0.0" | awk '/12 steps/ { print NR; exit }')"
+[[ -n "$REG_ROW" ]] || { echo "Could not locate burst row for regular-mode click test" >&2; capture >&2; exit 1; }
+tmux_private send-keys -t "$SESSION:0.0" -l "$(printf '\033[<0;5;%dM\033[<0;5;%dm' "$REG_ROW" "$REG_ROW")"
+wait_for "click to collapse"
+REG_ROW="$(tmux_private capture-pane -p -t "$SESSION:0.0" | awk '/click to collapse/ { print NR; exit }')"
+tmux_private send-keys -t "$SESSION:0.0" -l "$(printf '\033[<0;5;%dM\033[<0;5;%dm' "$REG_ROW" "$REG_ROW")"
+for ((i = 0; i < 40 * WAIT_SCALE; i++)); do
+  if ! tmux_private capture-pane -p -t "$SESSION:0.0" | grep -Fq "click to collapse"; then break; fi
+  sleep 0.1
+done
+! tmux_private capture-pane -p -t "$SESSION:0.0" | grep -Fq "click to collapse" || { echo "Expected second regular-mode click to collapse burst" >&2; exit 1; }
+# No mouse report leaks into the editor as text.
+! tmux_private capture-pane -p -t "$SESSION:0.0" | grep -Fq "[<0;" || { echo "Mouse report leaked into the editor" >&2; exit 1; }
+# Without the host opt-in, regular mode leaves the mouse alone.
+tmux_private kill-session -t "$SESSION" >/dev/null 2>&1 || true
+SERVER_PID=""
+tmux_private new-session -d -s "$SESSION" -x 90 -y 34 \
+  "env PI_CODING_AGENT_DIR='$TMP/config' PI_OFFLINE=1 PI_TELEMETRY=0 STEAK_PI_NO_UPDATE_CHECK=1 '$PI_EXECUTABLE' --tui-mode regular --no-extensions -e '$ROOT' --session '$TMP/sessions/fixture.jsonl'"
+record_ownership
+wait_for "All done: 42 tests pass"
+sleep 0.5
+[[ "$(tmux_private display -p -t "$SESSION:0.0" '#{mouse_standard_flag}')" == "0" ]] || { echo "Regular mode must not enable mouse reporting without ULTRATERM_MOUSE_CLICKS" >&2; exit 1; }
 
 echo "Compact tools live Pi 1.0.4 smoke passed (compact=$COMPACT_LINES, click=$CLICK_LINES, expanded=$EXPANDED_LINES, verbose=$VERBOSE_LINES, back=$BACK_LINES; 40/90/120 cols)."

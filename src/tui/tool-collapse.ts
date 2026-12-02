@@ -121,6 +121,8 @@ export type BurstRenderMode = "collapsed" | "click-expanded" | "global-expanded"
 
 export interface RenderBurstOptions {
   mode: BurstRenderMode;
+  /** Show the right-aligned `ctrl+o` hint (only the live burst does). Default true. */
+  showHint?: boolean;
   now?: number;
   theme?: Theme;
   invalidateAnchor?: () => void;
@@ -193,6 +195,12 @@ function formatElapsed(ms: number): string {
 function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
   return `${count} ${count === 1 ? singular : pluralForm}`;
 }
+
+/**
+ * The `ctrl+o` hint is shown only on the live (open) burst. ctrl+o is one global toggle, so
+ * printing it on every finished block is noise; finished blocks expand by clicking them.
+ */
+const EXPAND_HINT = "ctrl+o";
 
 /** Right-align an optional muted hint (like `ctrl+o`) on a line when there is generous room. */
 function withRightHint(left: string, hint: string, width: number, palette: ToolPalette): string {
@@ -396,8 +404,10 @@ function renderSingleCollapsed(
   palette: ToolPalette,
   now: number,
   thinkingAfter: boolean,
+  showHint = true,
 ): string[] {
   const s = call.summary;
+  const hint = showHint ? EXPAND_HINT : "";
   const pad = " ";
 
   if (call.status === "preparing") {
@@ -422,7 +432,7 @@ function renderSingleCollapsed(
     const head = thinkingAfter
       ? `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Thinking"))} ${palette.dim("·")} ${palette.error("!")} ${palette.muted(`${s.verb} ${s.target}`)}`
       : `${pad}${palette.error("!")} ${palette.muted(`${s.verb} ${s.target}`)}`;
-    const lines = [withRightHint(head, "ctrl+o", width, palette)];
+    const lines = [withRightHint(head, hint, width, palette)];
     if (s.errorLine) {
       lines.push(clampLine(`${pad}  ${palette.dim("└")} ${palette.muted(s.errorLine)}`, width));
     }
@@ -443,13 +453,13 @@ function renderSingleCollapsed(
 
   if (thinkingAfter) {
     const head = `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Thinking"))} ${palette.dim("·")} ${palette.muted(s.verb)} ${palette.muted(s.target)}${tail}`;
-    const showHint = s.category === "command" || s.category === "edit" || s.category === "write" || s.category === "mcp" || s.category === "subagent";
-    return [withRightHint(head, showHint ? "ctrl+o" : "", width, palette)];
+    const hintable = s.category === "command" || s.category === "edit" || s.category === "write" || s.category === "mcp" || s.category === "subagent";
+    return [withRightHint(head, hintable ? hint : "", width, palette)];
   }
 
   const head = `${pad}${palette.success("✓")} ${palette.muted(`${s.verb} ${s.target}`)}${tail}`;
-  const showHint = s.category === "command" || s.category === "edit" || s.category === "write" || s.category === "mcp" || s.category === "subagent";
-  return [withRightHint(head, showHint ? "ctrl+o" : "", width, palette)];
+  const hintable = s.category === "command" || s.category === "edit" || s.category === "write" || s.category === "mcp" || s.category === "subagent";
+  return [withRightHint(head, hintable ? hint : "", width, palette)];
 }
 
 type BurstPhase = "settled" | "running" | "thinking";
@@ -581,7 +591,7 @@ function formatMutatedFilesRow(files: readonly AggregatedFile[], budget: number,
 }
 
 /** Render a pure-exploration burst as a single crisp line. */
-function renderPureExploration(stats: BurstStats, width: number, palette: ToolPalette): string[] {
+function renderPureExploration(stats: BurstStats, width: number, palette: ToolPalette, showHint = true): string[] {
   const pad = " ";
   const uniqueReads = [...new Set(stats.readTargets.map((t) => t.split("/").pop() || t))];
   let body: string;
@@ -597,7 +607,7 @@ function renderPureExploration(stats: BurstStats, width: number, palette: ToolPa
     body = palette.muted(`Explored ${parts.join(" · ") || plural(stats.total, "step")}`);
   }
   const line = `${pad}${palette.success("✓")} ${body}`;
-  return [withRightHint(line, "ctrl+o", width, palette)];
+  return [withRightHint(line, showHint ? EXPAND_HINT : "", width, palette)];
 }
 
 /** Render a collapsed burst (1–3 lines total). */
@@ -607,22 +617,23 @@ function renderCollapsedBurst(
   width: number,
   palette: ToolPalette,
   now: number,
+  showHint = true,
 ): string[] {
   if (calls.length === 0) return [];
   if (calls.length === 1) {
-    return renderSingleCollapsed(calls[0], width, palette, now, thinkingAfter);
+    return renderSingleCollapsed(calls[0], width, palette, now, thinkingAfter, showHint);
   }
 
   const stats = analyzeBurst(calls);
   const phase: BurstPhase = stats.activeCalls.length > 0 ? "running" : thinkingAfter ? "thinking" : "settled";
 
   if (stats.pureExploration && phase === "settled") {
-    return renderPureExploration(stats, width, palette);
+    return renderPureExploration(stats, width, palette, showHint);
   }
 
   const pad = " ";
   const headerRaw = buildHeaderParts(stats, palette, width - (width >= 68 ? 8 : 0), phase);
-  const header = withRightHint(headerRaw, "ctrl+o", width, palette);
+  const header = withRightHint(headerRaw, showHint ? EXPAND_HINT : "", width, palette);
   const details: string[] = [];
   const detailBudget = Math.max(10, width - 6);
 
@@ -886,7 +897,8 @@ function renderGlobalExpandedBurst(
   }
   const stats = analyzeBurst(calls);
   const headerRaw = buildHeaderParts(stats, palette, width - (width >= 68 ? 20 : 0), stats.activeCalls.length > 0 ? "running" : "settled");
-  const lines: string[] = [withRightHint(headerRaw, "ctrl+o to collapse", width, palette)];
+  // No per-block "ctrl+o to collapse": ctrl+o is one global toggle, so repeating it on every block is noise.
+  const lines: string[] = [clampLine(headerRaw, width)];
   calls.forEach((call, idx) => {
     if (idx > 0) lines.push(clampLine(` ${palette.dim("─".repeat(Math.max(4, Math.min(36, width - 2))))}`, width));
     lines.push(...renderNativeDetail(call, width, theme, palette, now, invalidateAnchor));
@@ -910,7 +922,7 @@ export function renderBurst(
   if (options.mode === "global-expanded") {
     return renderGlobalExpandedBurst(calls, width, options.theme, palette, now, options.invalidateAnchor);
   }
-  return renderCollapsedBurst(calls, thinkingAfter, width, palette, now);
+  return renderCollapsedBurst(calls, thinkingAfter, width, palette, now, options.showHint ?? true);
 }
 
 /**
@@ -999,7 +1011,9 @@ export class ToolBurstStore {
     if (this.globalExpanded === expanded) return;
     this.globalExpanded = expanded;
     if (expanded) {
-      this.sealOpenBurst();
+      // Every burst is re-versioned below and repainted only when `notify` is set.
+      this.sealRegularBurst(false);
+      this.openHubGroupId = undefined;
     } else {
       for (const call of this.calls.values()) {
         this.clearFallbackTimers(call);
@@ -1078,17 +1092,18 @@ export class ToolBurstStore {
     }
   }
 
-  private sealRegularBurst(): void {
+  private sealRegularBurst(notify = true): void {
     if (this.openBurstId === undefined) return;
     const burst = this.bursts.get(this.openBurstId);
-    if (burst) {
-      burst.sealed = true;
-      if (burst.thinkingAfter) {
-        burst.thinkingAfter = false;
-        this.bumpAndInvalidateAnchor(burst);
-      }
-    }
     this.openBurstId = undefined;
+    if (burst) {
+      const wasSealed = burst.sealed;
+      burst.sealed = true;
+      burst.thinkingAfter = false;
+      // Sealing drops the live-only ctrl+o hint; the block sits right above the new prose, so this
+      // repaint stays inside the visible viewport (no scrollback wipe).
+      if (!wasSealed && notify) this.bumpAndInvalidateAnchor(burst);
+    }
   }
 
   /** Seal the current open burst and hub poll group (called on user message, assistant prose, subagent card, compaction, etc.). */
@@ -1718,7 +1733,8 @@ export class ToolBurstStore {
     const hasRunning = members.some((m) => m.status === "running");
     const elapsedBucket = hasRunning ? Math.floor(now / 1000) : 0;
     const stepSig = stepMembers.map((c) => `${c.toolCallId}:${c.status}:${c.summary.outcome ?? ""}`).join(",");
-    const cacheKey = `${burst.version}|${width}|${mode}|${elapsedBucket}|${stepSig}`;
+    const showHint = this.isHintBurst(burst);
+    const cacheKey = `${burst.version}|${width}|${mode}|${elapsedBucket}|${stepSig}|${showHint ? 1 : 0}`;
     if (burst.cacheKey === cacheKey && burst.cachedTheme === theme && burst.cachedLines) {
       return burst.cachedLines;
     }
@@ -1735,7 +1751,7 @@ export class ToolBurstStore {
       // in collapsed mode, subagent calls stack cleanly into the burst summary with no duplicate inline card.
       lines = stepMembers.length === 0
         ? []
-        : renderCollapsedBurst(stepMembers, burst.thinkingAfter, width, palette, now);
+        : renderCollapsedBurst(stepMembers, burst.thinkingAfter, width, palette, now, showHint);
     } else {
       const rawExpanded = stepMembers.length > 0 ? stepMembers : members;
       const expandedMembers = mode === "global-expanded"
@@ -1769,6 +1785,11 @@ export class ToolBurstStore {
 
   getCall(toolCallId: string): ToolCallRecord | undefined {
     return this.calls.get(toolCallId);
+  }
+
+  /** Only the live (open, unsealed) burst carries the ctrl+o hint. */
+  private isHintBurst(burst: ToolBurst): boolean {
+    return !burst.sealed && this.openBurstId === burst.id;
   }
 
   private resolveBurstMode(burst: ToolBurst, members: readonly ToolCallRecord[], anchor: ToolCallRecord): BurstRenderMode {

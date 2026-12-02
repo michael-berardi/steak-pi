@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.49.15 (2026-12-02)
+
+- **`ctrl+o` hint only on the live tool burst (`src/tui/tool-collapse.ts`, `src/subagents/render.ts`):** Finished tool bursts, failed single steps and settled subagent lines no longer repeat a right-aligned `ctrl+o`; it shows only on the burst still in progress and disappears when the burst is sealed. The `ctrl+o` expanded view no longer repeats `ctrl+o to collapse` on every block.
+- **Click to expand in regular (tmux) mode (`src/tui/main-screen-clicks.ts`, `extensions/statusline.ts`):** Pi's regular TUI never enabled mouse reporting, so clicking a finished block did nothing. Steak Pi now turns on press/release click reporting (no motion) when UltraTerm sets `ULTRATERM_MOUSE_CLICKS=1` (or `STEAK_PI_CLICK_EXPAND=1`), maps the clicked row to the rendered line with a cursor-position query and Pi's own cursor bookkeeping, and passes a normal click to Pi's components, so any finished burst opens and closes with a click. Reporting is switched off whenever the terminal stops (exit, suspend, external editor). `STEAK_PI_CLICK_EXPAND=0` turns it off.
+- Pin README and INSTALL examples to the current version (the documentation test had drifted to 0.49.11).
+
 ## 0.49.14 (2026-12-02)
 
 - **Deduplicate active USAP subagent rendering and suppress stray poll entries (`src/tui/tool-collapse.ts`):** Remove the duplicate inline `renderLiveSubagentCard` bordered box from collapsed tool bursts so running `ultraterm_subagents` dispatches stack cleanly inside the collapsed step summary (while keeping the pinned active `Subagents` pane above the editor), and suppress finished non-error routine `ultraterm_hub` polls (`status`/`wait`/`inbox`/`list`) for runs already dispatched in an earlier burst so no stray standalone subagent calls remain in scrollback. Failed dispatches keep their concise error line, and click / `Ctrl+O` expansion preserves full subagent task details.

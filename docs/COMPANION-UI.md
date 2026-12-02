@@ -114,7 +114,7 @@ collapse into one outcome-focused block (1–3 lines) using Pi's native
 `registerToolRenderer` + `renderShell: "self"` API:
 
 ```text
- ✓ 7 steps · 3 files · committed a7c3e91 · 1 recovered · 3 commands         ctrl+o
+ ✓ 7 steps · 3 files · committed a7c3e91 · 1 recovered · 3 commands
    ├ src/ip-guard.ts 142 lines · src/web-fetch.ts +5 -2 · src/config.ts +1 -1
    └ ✓ npx vitest run test/web-fetch.test.ts · 48 passed
 ```
@@ -127,8 +127,15 @@ collapse into one outcome-focused block (1–3 lines) using Pi's native
   members return `[]` and never mutate again once superseded.
 - **Repeated `Thinking...` suppression:** `ctrl+t` reveals thinking; per-block
   placeholders on tool-only turns inside bursts are hidden.
-- **Inspection on demand:** click a collapsed burst for a 1-line-per-step tree,
-  or press `ctrl+o` for full native tool output and syntax-highlighted diffs.
+- **Inspection on demand:** click any collapsed burst, including finished ones,
+  for a 1-line-per-step tree (click again to close it), or press `ctrl+o` for
+  full native tool output and syntax-highlighted diffs everywhere. Only the live
+  burst shows the `ctrl+o` hint; finished bursts do not repeat it.
+- **Clicks in UltraTerm's regular mode:** Steak Pi turns on click reporting
+  (press and release only) when UltraTerm sets `ULTRATERM_MOUSE_CLICKS=1`,
+  which it does once plain drag still selects text in the pane. Force it on or
+  off with `STEAK_PI_CLICK_EXPAND=1` or `0`. Reporting is switched off whenever
+  Pi stops or suspends, so the shell never receives mouse codes.
 - **Toggle / opt-out:** run `/tools verbose` or `/tools compact` in-session, or
   launch with `STEAK_PI_COMPACT_TOOLS=0` to keep stock Pi tool boxes.
 

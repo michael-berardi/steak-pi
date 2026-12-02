@@ -399,7 +399,8 @@ export function renderSubagentCompactLine(result: unknown, theme?: Theme): Compo
       }
       const icon = failed ? color("error", "!") : color("success", "✓");
       const left = ` ${icon} ${color("muted", label)}`;
-      const hint = width >= 68 ? color("muted", "ctrl+o") : "";
+      // Settled runs carry no ctrl+o hint: it is one global toggle; click the line to open it.
+      const hint = "";
       if (hint) {
         const leftW = visibleWidth(left);
         const hintW = visibleWidth(hint);

@@ -3,8 +3,9 @@
  *
  * Stacks and collapses consecutive tool calls into a concise, outcome-focused
  * summary (1–3 lines) using Pi's native `registerToolRenderer` + `renderShell: "self"`.
- * - Single-click on a collapsed burst reveals a clean 1-line-per-step breakdown.
- * - `ctrl+o` expands full native tool output (including syntax-highlighted diffs).
+ * - Single-click on a collapsed burst (live or finished) reveals a clean 1-line-per-step breakdown.
+ * - `ctrl+o` expands full native tool output (including syntax-highlighted diffs); only the live
+ *   burst shows the `ctrl+o` hint.
  * - `/tools [compact|verbose]` toggles mode live; `STEAK_PI_COMPACT_TOOLS=0` disables.
  * - Suppresses repeated `Thinking...` placeholder lines inside tool bursts;
  *   `ctrl+t` reveals thinking, while per-block placeholders inside bursts are hidden.
