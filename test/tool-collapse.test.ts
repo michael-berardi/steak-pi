@@ -628,7 +628,7 @@ describe("tool-collapse", () => {
     expect(store.hasOpenBurst()).toBe(true);
   });
 
-  it("keeps at most one live subagent box across interleaved tools/polls and collapses it into steps on completion", () => {
+  it("stacks running subagents and hub polls into collapsed steps without a duplicate inline live card, and preserves Ctrl+O details", () => {
     const store = new ToolBurstStore(true);
     const theme = { fg: (_t: string, s: string) => s, bold: (s: string) => s } as any;
     const subRenderers = {
@@ -674,15 +674,16 @@ describe("tool-collapse", () => {
       details: { action: "status", run: { runId: "run-1", state: "running", elapsedLabel: "2m 14s", tasks: [{ label: "audit-live-ads", state: "running" }] } },
     }, { isError: false, isPartial: false });
 
-    // Only ONE burst, only anchor h1 renders, and ONLY the latest 2m 14s live box shows (no 2s duplicate).
+    // Only ONE burst, only anchor h1 renders, and NO duplicate inline bordered subagent card while running
+    // (live per-task progress belongs to the pinned `subagents` panel).
     expect(store.getBursts()).toHaveLength(1);
     expect(store.renderForToolCall("d1", 90, theme)).toEqual([]);
     const whileRunning = store.renderForToolCall("h1", 90, theme).map(stripAnsi).join("\n");
-    expect(whileRunning).toContain("running · 2m 14s");
-    expect(whileRunning).not.toContain("2s");
-    expect(whileRunning.match(/╭── Subagents/g)?.length).toBe(1);
+    expect(whileRunning).not.toContain("╭── Subagents");
+    expect(whileRunning).toContain("4 steps");
+    expect(whileRunning).toContain("1 subagent");
 
-    // Wait finishes run-1 with state: done -> live box collapses cleanly into the steps!
+    // Wait finishes run-1 with state: done -> still stacked cleanly with no stray poll count.
     store.registerCall("h2", "ultraterm_hub", { action: "wait", runId: "run-1" }, "/repo", {
       argsComplete: true,
       executionStarted: true,
@@ -698,14 +699,19 @@ describe("tool-collapse", () => {
     expect(afterDone).toContain("4 steps");
     expect(afterDone).toContain("1 subagent");
 
+    // Click-expanding the anchor reveals the 1-line-per-step breakdown including the subagent step.
+    store.registerCall("h2", "ultraterm_hub", { action: "wait", runId: "run-1" }, "/repo", { expanded: true, fallbackRenderers: subRenderers });
+    const clickExpanded = store.renderForToolCall("h2", 90, theme).map(stripAnsi).join("\n");
+    expect(clickExpanded).toContain("click to collapse");
+    expect(clickExpanded).toContain("Subagent audit-live-ads · done");
+
     // Ctrl+O global expand reveals the settled run details (3m 10s done, not stale 2s running).
     store.setGlobalExpanded(true);
-    store.registerCall("h2", "ultraterm_hub", { action: "wait", runId: "run-1" }, "/repo", { expanded: true, fallbackRenderers: subRenderers });
     const expanded = store.renderForToolCall("h2", 90, theme).map(stripAnsi).join("\n");
     expect(expanded).toContain("Subagents · done · 3m 10s · exp=true");
   });
 
-  it("collapses earlier turn subagent boxes when a later turn polls or completes the same runId", () => {
+  it("suppresses stray standalone hub poll entries across turns and updates the original dispatch on completion", () => {
     const store = new ToolBurstStore(true);
     const theme = { fg: (_t: string, s: string) => s, bold: (s: string) => s } as any;
     const subRenderers = {
@@ -729,9 +735,12 @@ describe("tool-collapse", () => {
     }, { isError: false, isPartial: false });
     store.sealOpenBurst(); // assistant emitted prose between turns
 
-    expect(store.renderForToolCall("d1", 90, theme).join("\n")).toContain("running · 2s");
+    // Burst 1 shows a compact single line (no duplicate inline bordered box).
+    const burst1WhileRunning = store.renderForToolCall("d1", 90, theme).map(stripAnsi).join("\n");
+    expect(burst1WhileRunning).not.toContain("╭── Subagents");
+    expect(burst1WhileRunning).toContain("Subagent audit-live-ads");
 
-    // Turn 2: standalone status poll in a new burst -> Burst 1 drops its live box!
+    // Turn 2: standalone status poll in a new burst -> no stray standalone poll entry or bordered card.
     const inv2 = vi.fn();
     store.registerCall("h1", "ultraterm_hub", { action: "status", runId: "run-1" }, "/repo", {
       argsComplete: true,
@@ -747,15 +756,114 @@ describe("tool-collapse", () => {
 
     expect(inv1).toHaveBeenCalled();
     expect(store.renderForToolCall("d1", 90, theme).map(stripAnsi).join("\n")).not.toContain("╭── Subagents");
-    expect(store.renderForToolCall("h1", 90, theme).join("\n")).toContain("running · 2m 14s");
+    expect(store.renderForToolCall("h1", 90, theme)).toEqual([]);
 
-    // Background completion notice settles run-1 -> Burst 2 (poll-only) vanishes and Burst 1 shows done!
+    // Background completion notice settles run-1 -> Burst 2 stays hidden and Burst 1 shows done!
     store.applySubagentCompletionDetails({
       runs: [{ runId: "run-1", state: "done", tasks: [{ label: "audit-live-ads", state: "done" }] }],
     });
     expect(inv2).toHaveBeenCalled();
     expect(store.renderForToolCall("h1", 90, theme)).toEqual([]);
     expect(store.renderForToolCall("d1", 90, theme).map(stripAnsi).join("\n")).toContain("Subagent audit-live-ads · done");
+  });
+
+  it("stacks failed and running subagent dispatches cleanly in one collapsed burst with error line and no duplicate inline card", () => {
+    const store = new ToolBurstStore(true);
+    const theme = { fg: (_t: string, s: string) => s, bold: (s: string) => s } as any;
+    const subRenderers = {
+      renderShell: "self" as const,
+      renderCall: () => ({ render: () => ["╭── Subagents · starting ──╮"], invalidate() {} }),
+      renderResult: (res: any, opts: { expanded?: boolean }) => ({
+        render: () => {
+          const run = res?.details?.run;
+          return [
+            "╭──────────────────────────────────────────────╮",
+            `│ · Subagents · ${run?.state ?? "running"} · exp=${Boolean(opts?.expanded)}`,
+            "╰──────────────────────────────────────────────╯",
+          ];
+        },
+        invalidate() {},
+      }),
+    };
+
+    // Regular exploration + bash steps
+    store.registerCall("r1", "read", { path: "/repo/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("r1", { content: [{ type: "text", text: "a" }] }, { isError: false, isPartial: false });
+    store.registerCall("b1", "bash", { command: "git status" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("b1", { content: [{ type: "text", text: "clean" }] }, { isError: false, isPartial: false });
+
+    // Failed subagent dispatch (validation error)
+    store.registerCall("d-fail", "ultraterm_subagents", { goal: "bad", tasks: [] }, "/repo", {
+      argsComplete: true,
+      executionStarted: true,
+      fallbackRenderers: subRenderers,
+    });
+    store.applyResult("d-fail", {
+      content: [{ type: "text", text: "Dispatch validation failed: tasks must be non-empty" }],
+      isError: true,
+    }, { isError: true, isPartial: false });
+
+    // Successful background subagent dispatch (2 running workers shown in the pinned subagents pane)
+    store.registerCall("d-ok", "ultraterm_subagents", {
+      goal: "parallel work",
+      background: true,
+      tasks: [{ label: "ultraterm-browser-slot" }, { label: "overseer-browser-utp" }],
+    }, "/repo", {
+      argsComplete: true,
+      executionStarted: true,
+      fallbackRenderers: subRenderers,
+    });
+    store.applyResult("d-ok", {
+      content: [{ type: "text", text: "Started" }],
+      details: {
+        run: {
+          runId: "run-parallel",
+          state: "running",
+          tasks: [
+            { label: "ultraterm-browser-slot", state: "running" },
+            { label: "overseer-browser-utp", state: "running" },
+          ],
+        },
+      },
+    }, { isError: false, isPartial: false });
+
+    // Routine status poll for the same run stacks silently without inflating subagent count or adding a card.
+    store.registerCall("h-poll", "ultraterm_hub", { action: "status", runId: "run-parallel" }, "/repo", {
+      argsComplete: true,
+      executionStarted: true,
+      fallbackRenderers: subRenderers,
+    });
+    store.applyResult("h-poll", {
+      content: [{ type: "text", text: "Running" }],
+      details: {
+        action: "status",
+        run: {
+          runId: "run-parallel",
+          state: "running",
+          tasks: [
+            { label: "ultraterm-browser-slot", state: "running" },
+            { label: "overseer-browser-utp", state: "running" },
+          ],
+        },
+      },
+    }, { isError: false, isPartial: false });
+
+    const collapsed = store.renderForToolCall("h-poll", 100, theme).map(stripAnsi).join("\n");
+    expect(collapsed).toContain("4 steps");
+    expect(collapsed).toContain("1 failed");
+    expect(collapsed).toContain("2 subagents");
+    expect(collapsed).toContain("! ultraterm_subagents: Dispatch validation failed: tasks must be non-empty");
+    expect(collapsed).not.toContain("╭");
+    expect(collapsed).not.toContain("· Subagents · running");
+
+    // Ctrl+O global expand still renders full subagent details.
+    store.setGlobalExpanded(true);
+    store.registerCall("h-poll", "ultraterm_hub", { action: "status", runId: "run-parallel" }, "/repo", {
+      expanded: true,
+      fallbackRenderers: subRenderers,
+    });
+    const expanded = store.renderForToolCall("h-poll", 100, theme).map(stripAnsi).join("\n");
+    expect(expanded).toContain("· Subagents · running · exp=true");
   });
 
   it("never recurses infinitely when Pi ToolExecutionComponent.invalidate() synchronously re-runs registerCall/applyResult across bursts", () => {

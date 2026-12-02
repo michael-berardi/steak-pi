@@ -75,7 +75,8 @@ describe("compact-tools extension integration", () => {
     const resolve = resolvers[0];
     const theme = makeTheme();
 
-    // ultraterm_subagents wraps with renderShell: "self": shows live card while running and collapses once completed.
+    // ultraterm_subagents wraps with renderShell: "self": stacks as a compact single line while running
+    // (no duplicate inline live card over the pinned subagents pane) and shows settled outcome on completion.
     const subagentNative: ToolRenderers = {
       renderShell: "self",
       renderCall: () => new Text("SUBAGENT LIVE CARD", 0, 0),
@@ -97,7 +98,9 @@ describe("compact-tools extension integration", () => {
       showImages: true,
       isError: false,
     });
-    expect(subCall.render(80).join("\n")).toContain("SUBAGENT LIVE CARD");
+    const runningSub = stripAnsi(subCall.render(80).join("\n"));
+    expect(runningSub).toContain("◆ Running subagent audit-worker");
+    expect(runningSub).not.toContain("SUBAGENT LIVE CARD");
     subRenderer.renderResult!(
       { content: [{ type: "text", text: "done" }], details: { run: { runId: "r-sub-1", state: "done", tasks: [{ label: "audit-worker", state: "done" }] } } } as never,
       { expanded: false, isPartial: false },

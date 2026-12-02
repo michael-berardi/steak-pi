@@ -872,55 +872,6 @@ function renderNativeDetail(
   return lines;
 }
 
-/** Render a single live subagent box while a subagent run is actively running. */
-function renderLiveSubagentCard(
-  call: ToolCallRecord,
-  width: number,
-  theme: Theme | undefined,
-  palette: ToolPalette,
-  now: number,
-  invalidateAnchor?: () => void,
-): string[] {
-  const renderers = call.fallbackRenderers;
-  if (renderers && theme) {
-    const makeCtx = (): ToolRenderContext => ({
-      args: call.args,
-      toolCallId: call.toolCallId,
-      invalidate: invalidateAnchor ?? call.invalidate ?? (() => {}),
-      lastComponent: undefined,
-      state: call.fallbackState,
-      cwd: call.cwd,
-      executionStarted: call.executionStarted,
-      argsComplete: call.argsComplete,
-      isPartial: call.isPartial,
-      expanded: false,
-      showImages: call.showImages,
-      isError: call.isError,
-    });
-    try {
-      let comp: Component | undefined;
-      if (call.result && renderers.renderResult) {
-        const res = asRecord(call.result);
-        comp = renderers.renderResult(
-          { content: Array.isArray(res.content) ? res.content : [], details: res.details } as any,
-          { expanded: false, isPartial: call.isPartial },
-          theme,
-          makeCtx(),
-        );
-      } else if (renderers.renderCall) {
-        comp = renderers.renderCall(call.args, theme, makeCtx());
-      }
-      if (comp) {
-        const rendered = comp.render(width);
-        if (rendered.length > 0) return rendered.map((row) => clampLine(row, width));
-      }
-    } catch {
-      // Fall through to compact single-line rendering.
-    }
-  }
-  return renderSingleCollapsed(call, width, palette, now, false);
-}
-
 /** Render ctrl+o global-expanded view: rich detail for every step inside the anchor. */
 function renderGlobalExpandedBurst(
   calls: readonly ToolCallRecord[],
@@ -1692,33 +1643,12 @@ export class ToolBurstStore {
     }
   }
 
-  /** Deduplicate read-only hub polls and identify any currently-live subagent boxes owned by this burst. */
-  private partitionSubagentMembers(members: readonly ToolCallRecord[]): {
-    stepMembers: ToolCallRecord[];
-    liveCalls: ToolCallRecord[];
-    liveRunKeys: Set<string>;
-  } {
-    const liveCalls: ToolCallRecord[] = [];
-    const liveRunKeys = new Set<string>();
+  /** Deduplicate routine read-only hub polls so subagent dispatches stack cleanly without stray poll entries. */
+  private partitionSubagentMembers(members: readonly ToolCallRecord[]): ToolCallRecord[] {
     const dispatchedRunIds = new Set<string>();
     for (const m of members) {
       if (m.subagentRole === "dispatch" && m.subagentRunId) {
         dispatchedRunIds.add(m.subagentRunId);
-      }
-    }
-
-    for (const m of members) {
-      if (!isSubagentTool(m.toolName) || m.isError) continue;
-      if (m.subagentRunId) {
-        const tracker = this.subagentRuns.get(m.subagentRunId);
-        if (tracker && tracker.state === "running" && m.toolCallId === tracker.latestCallId && !liveRunKeys.has(m.subagentRunId)) {
-          liveRunKeys.add(m.subagentRunId);
-          const viewCall = (tracker.latestViewCallId ? this.calls.get(tracker.latestViewCallId) : undefined) ?? m;
-          liveCalls.push(viewCall);
-        }
-      } else if ((m.status === "preparing" || m.status === "running") && !liveRunKeys.has(m.toolCallId)) {
-        liveRunKeys.add(m.toolCallId);
-        liveCalls.push(m);
       }
     }
 
@@ -1735,12 +1665,21 @@ export class ToolBurstStore {
         stepMembers.push(m);
         continue;
       }
-      // Read-only poll (status / wait / inbox): skip if a dispatch for the same runId is already in this burst.
+      // Read-only poll (status / wait / inbox / list): skip if a dispatch for the same runId is already in this burst.
       if (m.subagentRunId && dispatchedRunIds.has(m.subagentRunId)) continue;
-      // Keep only the latest poll per runId inside this burst, and drop superseded running-only polls.
       if (m.subagentRunId) {
-        if (latestPollByRunInBurst.get(m.subagentRunId) !== m.toolCallId) continue;
         const tracker = this.subagentRuns.get(m.subagentRunId);
+        const isInFlight = m.status === "preparing" || m.status === "running";
+        // If an earlier burst already dispatched this runId, drop finished non-error routine polls so they
+        // never leave stray standalone poll entries (live progress lives in the pinned subagents pane, and
+        // settled outcomes propagate back to the original dispatch call).
+        const hasPriorDispatch = Boolean(
+          tracker?.callIds.some((cid) => cid !== m.toolCallId && this.calls.get(cid)?.subagentRole === "dispatch"),
+        );
+        if (hasPriorDispatch && !isInFlight) continue;
+
+        // Keep only the latest poll per runId inside this burst, and drop superseded running-only polls.
+        if (latestPollByRunInBurst.get(m.subagentRunId) !== m.toolCallId) continue;
         const resultState = extractSubagentRunState(m.result);
         const isSupersededRunningPoll = Boolean(
           tracker &&
@@ -1755,7 +1694,7 @@ export class ToolBurstStore {
       stepMembers.push(m);
     }
 
-    return { stepMembers, liveCalls, liveRunKeys };
+    return stepMembers;
   }
 
   /** Render lines for `toolCallId` at `width`. Non-anchors always return `[]`. */
@@ -1775,12 +1714,11 @@ export class ToolBurstStore {
     if (members.length === 0) return [];
 
     const mode = this.resolveBurstMode(burst, members, record);
-    const { stepMembers, liveCalls, liveRunKeys } = this.partitionSubagentMembers(members);
+    const stepMembers = this.partitionSubagentMembers(members);
     const hasRunning = members.some((m) => m.status === "running");
     const elapsedBucket = hasRunning ? Math.floor(now / 1000) : 0;
-    const liveSig = liveCalls.map((c) => `${c.toolCallId}:${c.status}:${c.subagentRunId ?? ""}`).join(",");
-    const stepSig = stepMembers.map((c) => `${c.toolCallId}:${c.summary.outcome ?? ""}`).join(",");
-    const cacheKey = `${burst.version}|${width}|${mode}|${elapsedBucket}|${liveSig}|${stepSig}`;
+    const stepSig = stepMembers.map((c) => `${c.toolCallId}:${c.status}:${c.summary.outcome ?? ""}`).join(",");
+    const cacheKey = `${burst.version}|${width}|${mode}|${elapsedBucket}|${stepSig}`;
     if (burst.cacheKey === cacheKey && burst.cachedTheme === theme && burst.cachedLines) {
       return burst.cachedLines;
     }
@@ -1793,24 +1731,11 @@ export class ToolBurstStore {
 
     let lines: string[];
     if (mode === "collapsed") {
-      if (liveCalls.length > 0) {
-        const nonLiveSteps = stepMembers.filter((m) => {
-          if (!isSubagentTool(m.toolName)) return true;
-          const key = m.subagentRunId ?? m.toolCallId;
-          return !liveRunKeys.has(key);
-        });
-        lines = [];
-        if (nonLiveSteps.length > 0) {
-          lines.push(...renderCollapsedBurst(nonLiveSteps, false, width, palette, now));
-        }
-        for (const liveCall of liveCalls) {
-          lines.push(...renderLiveSubagentCard(liveCall, width, theme, palette, now, invalidateAnchor));
-        }
-      } else if (stepMembers.length === 0) {
-        lines = [];
-      } else {
-        lines = renderCollapsedBurst(stepMembers, burst.thinkingAfter, width, palette, now);
-      }
+      // Live per-task subagent progress is rendered by the pinned `subagents` panel above the editor;
+      // in collapsed mode, subagent calls stack cleanly into the burst summary with no duplicate inline card.
+      lines = stepMembers.length === 0
+        ? []
+        : renderCollapsedBurst(stepMembers, burst.thinkingAfter, width, palette, now);
     } else {
       const rawExpanded = stepMembers.length > 0 ? stepMembers : members;
       const expandedMembers = mode === "global-expanded"

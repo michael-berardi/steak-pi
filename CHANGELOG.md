@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.14 (2026-12-02)
+
+- **Deduplicate active USAP subagent rendering and suppress stray poll entries (`src/tui/tool-collapse.ts`):** Remove the duplicate inline `renderLiveSubagentCard` bordered box from collapsed tool bursts so running `ultraterm_subagents` dispatches stack cleanly inside the collapsed step summary (while keeping the pinned active `Subagents` pane above the editor), and suppress finished non-error routine `ultraterm_hub` polls (`status`/`wait`/`inbox`/`list`) for runs already dispatched in an earlier burst so no stray standalone subagent calls remain in scrollback. Failed dispatches keep their concise error line, and click / `Ctrl+O` expansion preserves full subagent task details.
+
 ## 0.49.13 (2026-12-02)
 
 - **Fix 100% CPU TUI freeze during multi-turn background subagent runs (`src/tui/tool-collapse.ts`):** Make `ToolBurstStore` subagent run state monotonic once settled (so re-rendering an earlier background `ultraterm_subagents` call whose historical result says `state: "running"` never regresses a settled run back to `"running"`) and guard every `invalidate()` callback against synchronous re-entrancy (`Pi` `ToolExecutionComponent.invalidate()` synchronously invokes `updateDisplay()` -> `renderCall`/`renderResult`). Prevents the cross-burst `invalidate()` ping-pong recursion that locked active Pi panes at 100% CPU and blocked keyboard input.
