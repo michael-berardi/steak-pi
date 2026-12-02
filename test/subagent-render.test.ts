@@ -445,5 +445,21 @@ describe("subagent render readability", () => {
       details: { run: { runId: "r2", state: "failed", tasks: [{ label: "worker-a", state: "failed" }] } },
     }).render(80).join("\n");
     expect(failedRun).toContain("! Subagent · worker-a · 1 failed");
+
+    const taggedTheme = {
+      fg: (token: string, text: string) => `<${token}>${text}</${token}>`,
+      bold: (text: string) => `<bold>${text}</bold>`,
+    } as any;
+    const styledDone = renderSubagentCompactLine({
+      details: { run: { runId: "r1", state: "done", tasks: [{ label: "audit-live-ads", state: "done" }] } },
+    }, taggedTheme).render(80).join("\n");
+    expect(styledDone).toContain("<success>✓</success> <muted>Subagent · audit-live-ads · 1 done</muted>");
+    expect(styledDone).not.toContain("<text>");
+
+    const styledFailed = renderSubagentCompactLine({
+      details: { run: { runId: "r2", state: "failed", tasks: [{ label: "worker-a", state: "failed" }] } },
+    }, taggedTheme).render(80).join("\n");
+    expect(styledFailed).toContain("<error>!</error>");
+    expect(styledFailed).toContain("<muted>Subagent · worker-a · 1 failed</muted>");
   });
 });

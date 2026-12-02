@@ -757,4 +757,107 @@ describe("tool-collapse", () => {
     expect(store.renderForToolCall("h1", 90, theme)).toEqual([]);
     expect(store.renderForToolCall("d1", 90, theme).map(stripAnsi).join("\n")).toContain("Subagent audit-live-ads · done");
   });
+
+  it("never recurses infinitely when Pi ToolExecutionComponent.invalidate() synchronously re-runs registerCall/applyResult across bursts", () => {
+    const store = new ToolBurstStore(true);
+    const theme = { fg: (_t: string, s: string) => s, bold: (s: string) => s } as any;
+    const d1Args = { goal: "audit", background: true, tasks: [{ label: "worker-1" }] };
+    const d1Result = {
+      content: [{ type: "text", text: "Started" }],
+      details: { run: { runId: "run-loop", state: "running", tasks: [{ label: "worker-1", state: "running" }] } },
+    };
+    const h1Args = { action: "status", runId: "run-loop" };
+    const h1Result = {
+      content: [{ type: "text", text: "Done" }],
+      details: { action: "status", run: { runId: "run-loop", state: "done", tasks: [{ label: "worker-1", state: "done" }] } },
+    };
+
+    let d1Invalidations = 0;
+    let h1Invalidations = 0;
+    // Simulate Pi's ToolExecutionComponent.invalidate() -> updateDisplay() -> renderCall() + renderResult().
+    const d1Invalidate = () => {
+      d1Invalidations += 1;
+      if (d1Invalidations > 20) throw new Error("infinite invalidation loop on d1");
+      store.registerCall("d1", "ultraterm_subagents", d1Args, "/repo", {
+        argsComplete: true,
+        executionStarted: true,
+        invalidate: d1Invalidate,
+      });
+      store.applyResult("d1", d1Result, { isError: false, isPartial: false });
+    };
+    const h1Invalidate = () => {
+      h1Invalidations += 1;
+      if (h1Invalidations > 20) throw new Error("infinite invalidation loop on h1");
+      store.registerCall("h1", "ultraterm_hub", h1Args, "/repo", {
+        argsComplete: true,
+        executionStarted: true,
+        invalidate: h1Invalidate,
+      });
+      store.applyResult("h1", h1Result, { isError: false, isPartial: false });
+    };
+
+    // Turn 1: background dispatch returns state=running.
+    store.registerCall("d1", "ultraterm_subagents", d1Args, "/repo", {
+      argsComplete: true,
+      executionStarted: true,
+      invalidate: d1Invalidate,
+    });
+    store.applyResult("d1", d1Result, { isError: false, isPartial: false });
+    store.sealOpenBurst();
+
+    // Background completion notice settles run-loop -> triggers d1Invalidate synchronously.
+    store.applySubagentCompletionDetails({
+      runs: [{ runId: "run-loop", state: "done", tasks: [{ label: "worker-1", state: "done" }] }],
+    });
+
+    // Turn 2: hub status arrives with state=done -> triggers d1Invalidate synchronously without ping-ponging back.
+    store.registerCall("h1", "ultraterm_hub", h1Args, "/repo", {
+      argsComplete: true,
+      executionStarted: true,
+      invalidate: h1Invalidate,
+    });
+    store.applyResult("h1", h1Result, { isError: false, isPartial: false });
+
+    // Even a later standalone re-render of d1 (historical state=running) must not regress run-loop back to running.
+    d1Invalidate();
+
+    expect(d1Invalidations).toBeLessThanOrEqual(4);
+    expect(h1Invalidations).toBeLessThanOrEqual(2);
+    expect(store.renderForToolCall("d1", 90, theme).map(stripAnsi).join("\n")).not.toContain("╭");
+  });
+
+  it("renders completed bursts and steps in muted gray, coloring only ✓/!/⊘ glyphs", () => {
+    const store = new ToolBurstStore(true);
+    const taggedTheme = {
+      fg: (token: string, text: string) => `<${token}>${text}</${token}>`,
+      bold: (text: string) => `<bold>${text}</bold>`,
+    } as unknown as Theme;
+
+    // Settled mixed burst with an error + write
+    store.registerCall("c1", "write", { path: "/repo/out.py", content: "a\nb\nc\n" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("c1", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    store.registerCall("c2", "read", { path: "/repo/missing.txt" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("c2", { content: [{ type: "text", text: "ENOENT: no such file" }] }, { isError: true, isPartial: false });
+
+    const failedBurst = store.renderForToolCall("c2", 240, taggedTheme).join("\n");
+    expect(failedBurst).toContain("<error>!</error> <muted>2 steps</muted>");
+    expect(failedBurst).toContain("<muted>1 failed</muted>");
+    expect(failedBurst).toContain("<muted>1 file</muted>");
+    expect(failedBurst).toContain("<muted>out.py</muted> <muted>3 lines</muted>");
+    expect(failedBurst).toContain("<error>!</error> <muted>read: ENOENT: no such file</muted>");
+    expect(failedBurst).not.toContain("<bold>");
+    expect(failedBurst).not.toContain("<text>");
+    expect(failedBurst).not.toContain("<toolDiffAdded>");
+
+    // Settled clean burst
+    store.sealOpenBurst();
+    store.registerCall("c3", "read", { path: "/repo/a.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("c3", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+    store.registerCall("c4", "read", { path: "/repo/b.ts" }, "/repo", { argsComplete: true, executionStarted: true });
+    store.applyResult("c4", { content: [{ type: "text", text: "ok" }] }, { isError: false, isPartial: false });
+
+    const cleanExplore = store.renderForToolCall("c4", 240, taggedTheme).join("\n");
+    expect(cleanExplore).toContain("<success>✓</success> <muted>Explored a.ts, b.ts</muted>");
+    expect(cleanExplore).not.toContain("<text>");
+  });
 });

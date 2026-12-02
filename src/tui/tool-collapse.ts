@@ -382,10 +382,10 @@ export function analyzeBurst(calls: readonly ToolCallRecord[]): BurstStats {
   };
 }
 
-function formatDiffBadge(added: number, removed: number, palette: ToolPalette): string {
+function formatDiffBadge(added: number, removed: number, palette: ToolPalette, muted = false): string {
   const parts: string[] = [];
-  if (added > 0) parts.push(palette.diffAdded(`+${added}`));
-  if (removed > 0) parts.push(palette.diffRemoved(`-${removed}`));
+  if (added > 0) parts.push(muted ? palette.muted(`+${added}`) : palette.diffAdded(`+${added}`));
+  if (removed > 0) parts.push(muted ? palette.muted(`-${removed}`) : palette.diffRemoved(`-${removed}`));
   return parts.join(" ");
 }
 
@@ -415,13 +415,13 @@ function renderSingleCollapsed(
   }
 
   if (call.status === "interrupted") {
-    return [clampLine(`${pad}${palette.warning("⊘")} ${palette.warning("Interrupted")} ${palette.muted(`${s.verb} ${s.target}`)}`, width)];
+    return [clampLine(`${pad}${palette.warning("⊘")} ${palette.muted(`Interrupted ${s.verb} ${s.target}`)}`, width)];
   }
 
   if (s.isFailure) {
     const head = thinkingAfter
-      ? `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Thinking"))} ${palette.dim("·")} ${palette.error("!")} ${palette.error(s.verb)} ${palette.muted(s.target)}`
-      : `${pad}${palette.error("!")} ${palette.error(s.verb)} ${palette.text(s.target)}`;
+      ? `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Thinking"))} ${palette.dim("·")} ${palette.error("!")} ${palette.muted(`${s.verb} ${s.target}`)}`
+      : `${pad}${palette.error("!")} ${palette.muted(`${s.verb} ${s.target}`)}`;
     const lines = [withRightHint(head, "ctrl+o", width, palette)];
     if (s.errorLine) {
       lines.push(clampLine(`${pad}  ${palette.dim("└")} ${palette.muted(s.errorLine)}`, width));
@@ -430,11 +430,13 @@ function renderSingleCollapsed(
   }
 
   // Settled success
+  const settled = !thinkingAfter;
   let tail = "";
   if (s.category === "edit" && (s.diffAdded > 0 || s.diffRemoved > 0)) {
-    tail = ` ${formatDiffBadge(s.diffAdded, s.diffRemoved, palette)}`;
+    tail = ` ${formatDiffBadge(s.diffAdded, s.diffRemoved, palette, settled)}`;
   } else if (s.category === "write" && s.linesWritten > 0) {
-    tail = ` ${palette.diffAdded(plural(s.linesWritten, "line"))}`;
+    const written = plural(s.linesWritten, "line");
+    tail = ` ${settled ? palette.muted(written) : palette.diffAdded(written)}`;
   } else if (s.outcome) {
     tail = ` ${palette.dim("·")} ${palette.muted(s.outcome)}`;
   }
@@ -445,7 +447,7 @@ function renderSingleCollapsed(
     return [withRightHint(head, showHint ? "ctrl+o" : "", width, palette)];
   }
 
-  const head = `${pad}${palette.success("✓")} ${palette.text(s.verb)} ${palette.muted(s.target)}${tail}`;
+  const head = `${pad}${palette.success("✓")} ${palette.muted(`${s.verb} ${s.target}`)}${tail}`;
   const showHint = s.category === "command" || s.category === "edit" || s.category === "write" || s.category === "mcp" || s.category === "subagent";
   return [withRightHint(head, showHint ? "ctrl+o" : "", width, palette)];
 }
@@ -482,10 +484,10 @@ function buildHeaderParts(stats: BurstStats, palette: ToolPalette, width: number
     : phase === "running"
       ? `${pad}${palette.accent("◆")} ${palette.bold(palette.text("Working"))}`
       : stats.unresolvedFailures.length > 0
-        ? `${pad}${palette.error("!")} ${palette.bold(palette.text(settledLeadText))}`
+        ? `${pad}${palette.error("!")} ${palette.muted(settledLeadText)}`
         : stats.interruptedCount > 0
-          ? `${pad}${palette.warning("⊘")} ${palette.bold(palette.text(settledLeadText))}`
-          : `${pad}${palette.success("✓")} ${palette.bold(palette.text(settledLeadText))}`;
+          ? `${pad}${palette.warning("⊘")} ${palette.muted(settledLeadText)}`
+          : `${pad}${palette.success("✓")} ${palette.muted(settledLeadText)}`;
 
   // Priority order (highest stays longest on narrow panes):
   // 1. files changed, 2. git milestones, 3. failures, 4. commands, 5. steps (if active & mixed), 6. exploration/other/recovered.
@@ -494,13 +496,15 @@ function buildHeaderParts(stats: BurstStats, palette: ToolPalette, width: number
     prioritized.push({ priority: 4, text: palette.muted(plural(stats.total, "step")) });
   }
   if (stats.files.length > 0) {
-    prioritized.push({ priority: 1, text: palette.text(plural(stats.files.length, "file")) });
+    const filesText = plural(stats.files.length, "file");
+    prioritized.push({ priority: 1, text: isActive ? palette.text(filesText) : palette.muted(filesText) });
   }
   for (const milestone of stats.gitMilestones.slice(0, 2)) {
     prioritized.push({ priority: 1, text: palette.muted(milestone) });
   }
   if (stats.unresolvedFailures.length > 0) {
-    prioritized.push({ priority: 2, text: palette.error(`${stats.unresolvedFailures.length} failed`) });
+    const failedText = `${stats.unresolvedFailures.length} failed`;
+    prioritized.push({ priority: 2, text: isActive ? palette.error(failedText) : palette.muted(failedText) });
   } else if (stats.recoveredCount > 0) {
     prioritized.push({ priority: 6, text: palette.dim(`${stats.recoveredCount} recovered`) });
   }
@@ -540,7 +544,7 @@ function buildHeaderParts(stats: BurstStats, palette: ToolPalette, width: number
 }
 
 /** Format deduplicated mutated files into one concise detail row. */
-function formatMutatedFilesRow(files: readonly AggregatedFile[], budget: number, palette: ToolPalette): string {
+function formatMutatedFilesRow(files: readonly AggregatedFile[], budget: number, palette: ToolPalette, settled = false): string {
   const sep = ` ${palette.dim("·")} `;
   const rendered: string[] = [];
   let used = 0;
@@ -553,13 +557,14 @@ function formatMutatedFilesRow(files: readonly AggregatedFile[], budget: number,
     const label = formatShortPath(file.label, "", perFileBudget);
     let badge = "";
     if (file.isNewOrWrite && file.linesWritten > 0) {
-      badge = ` ${palette.diffAdded(plural(file.linesWritten, "line"))}`;
+      const written = plural(file.linesWritten, "line");
+      badge = ` ${settled ? palette.muted(written) : palette.diffAdded(written)}`;
     } else if (file.added > 0 || file.removed > 0) {
-      badge = ` ${formatDiffBadge(file.added, file.removed, palette)}`;
+      badge = ` ${formatDiffBadge(file.added, file.removed, palette, settled)}`;
     } else if (file.editCount > 1) {
       badge = ` ${palette.dim(`×${file.editCount}`)}`;
     }
-    const piece = `${palette.text(label)}${badge}`;
+    const piece = `${settled ? palette.muted(label) : palette.text(label)}${badge}`;
     const pieceW = visibleWidth(piece);
     const sepW = rendered.length > 0 ? 3 : 0;
     const moreText = (count: number) => `… ${count} more`;
@@ -581,7 +586,7 @@ function renderPureExploration(stats: BurstStats, width: number, palette: ToolPa
   const uniqueReads = [...new Set(stats.readTargets.map((t) => t.split("/").pop() || t))];
   let body: string;
   if (stats.reads === stats.total && uniqueReads.length >= 1 && uniqueReads.length <= 3 && width >= 54) {
-    body = `${palette.text("Explored")} ${palette.muted(uniqueReads.join(", "))}`;
+    body = palette.muted(`Explored ${uniqueReads.join(", ")}`);
   } else {
     const parts: string[] = [];
     if (stats.reads > 0) parts.push(plural(stats.reads, "file"));
@@ -589,7 +594,7 @@ function renderPureExploration(stats: BurstStats, width: number, palette: ToolPa
     if (stats.listings > 0) parts.push(plural(stats.listings, "listing"));
     const otherExplores = stats.explores - stats.reads - stats.searches - stats.listings;
     if (otherExplores > 0) parts.push(plural(otherExplores, "check"));
-    body = `${palette.text("Explored")} ${palette.muted(parts.join(" · ") || plural(stats.total, "step"))}`;
+    body = palette.muted(`Explored ${parts.join(" · ") || plural(stats.total, "step")}`);
   }
   const line = `${pad}${palette.success("✓")} ${body}`;
   return [withRightHint(line, "ctrl+o", width, palette)];
@@ -623,7 +628,7 @@ function renderCollapsedBurst(
 
   // Detail slot 1: deduplicated files modified.
   if (stats.files.length > 0) {
-    details.push(formatMutatedFilesRow(stats.files, detailBudget, palette));
+    details.push(formatMutatedFilesRow(stats.files, detailBudget, palette, phase === "settled"));
   }
 
   // Detail slot 2: highest-signal current or final status (at most 2 detail lines total).
@@ -642,11 +647,11 @@ function renderCollapsedBurst(
       ? truncateToWidth(latestFail.summary.target, 24, "…")
       : latestFail.toolName;
     if (latestFail.summary.errorLine) {
-      details.push(`${palette.error("!")} ${palette.text(label)}: ${palette.muted(latestFail.summary.errorLine)}`);
+      details.push(`${palette.error("!")} ${palette.muted(`${label}: ${latestFail.summary.errorLine}`)}`);
     } else if (latestFail.toolName === "bash") {
-      details.push(`${palette.error("!")} ${palette.text(label)} ${palette.muted("failed")}`);
+      details.push(`${palette.error("!")} ${palette.muted(`${label} failed`)}`);
     } else {
-      details.push(`${palette.error("!")} ${palette.text(label)}: ${palette.muted(latestFail.summary.target)}`);
+      details.push(`${palette.error("!")} ${palette.muted(`${label}: ${latestFail.summary.target}`)}`);
     }
   } else if (stats.notableCommand) {
     const outcomePart = stats.notableCommand.outcome;
@@ -657,7 +662,8 @@ function renderCollapsedBurst(
     details.push(`${palette.success("✓")} ${palette.muted(stats.notableOutcome)}`);
   } else if (stats.latestTodo && stats.latestTodo.total > 0) {
     const current = stats.latestTodo.current ? ` · ${stats.latestTodo.current}` : "";
-    details.push(`${palette.accent("[>]")} ${palette.muted(`${stats.latestTodo.done}/${stats.latestTodo.total}${current}`)}`);
+    const todoIcon = phase === "settled" ? palette.muted("[>]") : palette.accent("[>]");
+    details.push(`${todoIcon} ${palette.muted(`${stats.latestTodo.done}/${stats.latestTodo.total}${current}`)}`);
   }
 
   const lines = [header];
@@ -687,6 +693,7 @@ function renderStepRow(
   else if (s.isFailure && recovered) icon = palette.dim("·");
   else icon = palette.success("✓");
 
+  const isRunning = call.status === "preparing" || call.status === "running";
   let tail = "";
   if (call.status === "running" && call.startedAt !== undefined) {
     const elapsed = formatElapsed(now - call.startedAt);
@@ -694,17 +701,18 @@ function renderStepRow(
   } else if (s.isFailure && recovered) {
     tail = ` ${palette.dim("(recovered)")}`;
   } else if (s.isFailure && s.errorLine) {
-    tail = ` ${palette.dim("·")} ${palette.error(s.errorLine)}`;
+    tail = ` ${palette.dim("·")} ${palette.muted(s.errorLine)}`;
   } else if (s.category === "edit" && (s.diffAdded > 0 || s.diffRemoved > 0)) {
-    tail = ` ${formatDiffBadge(s.diffAdded, s.diffRemoved, palette)}`;
+    tail = ` ${formatDiffBadge(s.diffAdded, s.diffRemoved, palette, !isRunning)}`;
   } else if (s.category === "write" && s.linesWritten > 0) {
-    tail = ` ${palette.diffAdded(plural(s.linesWritten, "line"))}`;
+    const written = plural(s.linesWritten, "line");
+    tail = ` ${isRunning ? palette.diffAdded(written) : palette.muted(written)}`;
   } else if (s.outcome) {
     tail = ` ${palette.dim("·")} ${palette.muted(s.outcome)}`;
   }
 
-  const verb = call.status === "preparing" || call.status === "running" ? s.activeVerb : s.verb;
-  const verbStyled = s.isFailure && !recovered ? palette.error(verb) : palette.text(verb);
+  const verb = isRunning ? s.activeVerb : s.verb;
+  const verbStyled = isRunning ? palette.text(verb) : palette.muted(verb);
   return clampLine(`${pad}  ${palette.dim(branchGlyph)} ${icon} ${verbStyled} ${palette.muted(s.target)}${tail}`, width);
 }
 
@@ -1019,6 +1027,8 @@ export class ToolBurstStore {
     latestViewCallId?: string;
     callIds: string[];
   }>();
+  private invalidatingCallIds = new Set<string>();
+  private invalidatingDepth = 0;
 
   constructor(compactEnabled = true) {
     this.compactEnabled = compactEnabled;
@@ -1293,7 +1303,7 @@ export class ToolBurstStore {
     } else {
       const prevAnchorId = group.callIds[group.callIds.length - 1];
       group.callIds.push(toolCallId);
-      this.hubCallToGroup.get(prevAnchorId)?.invalidate?.();
+      this.invokeInvalidate(prevAnchorId, this.hubCallToGroup.get(prevAnchorId)?.invalidate);
     }
     this.hubCallToGroup.set(toolCallId, { groupId: group.id, invalidate });
     return group.callIds[group.callIds.length - 1] === toolCallId;
@@ -1415,7 +1425,7 @@ export class ToolBurstStore {
 
     // Only the previous anchor transitions to `[]`; earlier members are untouched.
     if (previousAnchorId) {
-      this.calls.get(previousAnchorId)?.invalidate?.();
+      this.invokeInvalidate(previousAnchorId, this.calls.get(previousAnchorId)?.invalidate);
     }
     return record;
   }
@@ -1562,6 +1572,9 @@ export class ToolBurstStore {
     if (runId) record.subagentRunId = runId;
     if (!record.subagentRunId) return;
 
+    const isSettledState = (state: string | undefined): boolean =>
+      Boolean(state && state !== "running" && state !== "starting" && state !== "queued");
+
     const existing = this.subagentRuns.get(record.subagentRunId);
     const prevLatestCallId = existing?.latestCallId;
     const prevState = existing?.state;
@@ -1577,11 +1590,26 @@ export class ToolBurstStore {
       tracker.callIds.push(record.toolCallId);
       tracker.latestCallId = record.toolCallId;
     }
-    if (hasSubagentRunView(record.result) && (record.toolCallId === tracker.latestCallId || !tracker.latestViewCallId)) {
+    const existingViewState = tracker.latestViewCallId
+      ? extractSubagentRunState(this.calls.get(tracker.latestViewCallId)?.result)
+      : undefined;
+    if (
+      hasSubagentRunView(record.result) &&
+      (
+        record.toolCallId === tracker.latestCallId ||
+        !tracker.latestViewCallId ||
+        (isSettledState(runState) && !isSettledState(existingViewState))
+      )
+    ) {
       tracker.latestViewCallId = record.toolCallId;
     }
+    // State transitions are monotonic once a run settles: re-rendering an earlier background
+    // dispatch (whose historical result still says "running") must never regress a settled run
+    // back to "running" or trigger a cross-burst invalidate() ping-pong loop.
     if (runState) {
-      tracker.state = runState;
+      if (isSettledState(runState) || (!isSettledState(tracker.state) && (record.toolCallId === tracker.latestCallId || !tracker.state))) {
+        tracker.state = runState;
+      }
     } else if (record.status === "preparing" || record.status === "running" || record.isPartial) {
       if (!tracker.state) tracker.state = "running";
     } else if (record.status === "error" && !tracker.state) {
@@ -1589,7 +1617,7 @@ export class ToolBurstStore {
     }
 
     // Propagate a settled outcome back to the dispatch call so collapsed single-run bursts show "done"/"failed".
-    if (runState && runState !== "running" && record.summary.outcome) {
+    if (isSettledState(runState) && record.summary.outcome) {
       for (const cid of tracker.callIds) {
         const peer = this.calls.get(cid);
         if (peer && peer.subagentRole === "dispatch" && !peer.summary.outcome) {
@@ -1598,7 +1626,10 @@ export class ToolBurstStore {
       }
     }
 
-    if ((prevLatestCallId && prevLatestCallId !== tracker.latestCallId) || (prevState !== undefined && prevState !== tracker.state)) {
+    if (
+      this.invalidatingDepth === 0 &&
+      ((prevLatestCallId && prevLatestCallId !== tracker.latestCallId) || (prevState !== undefined && prevState !== tracker.state))
+    ) {
       this.invalidateRunBursts(tracker.callIds, record.burstId);
     }
   }
@@ -1756,7 +1787,7 @@ export class ToolBurstStore {
 
     const invalidateAnchor = () => {
       burst.cacheKey = undefined;
-      record.invalidate?.();
+      this.invokeInvalidate(record.toolCallId, record.invalidate);
     };
     const palette = toolPaletteFor(theme);
 
@@ -1876,7 +1907,7 @@ export class ToolBurstStore {
     const imageBurst: ToolBurst = { id: imageBurstId, version: 1, callIds: [record.toolCallId], sealed: true, thinkingAfter: false };
     this.bursts.set(imageBurstId, imageBurst);
     record.burstId = imageBurstId;
-    record.invalidate?.();
+    this.invokeInvalidate(record.toolCallId, record.invalidate);
 
     // Any calls that followed get a fresh burst.
     if (afterIds.length > 0) {
@@ -1900,9 +1931,29 @@ export class ToolBurstStore {
     this.invalidateAnchor(burst);
   }
 
+  /**
+   * Guard every `invalidate()` callback against synchronous re-entrancy.
+   * Pi's `ToolExecutionComponent.invalidate()` synchronously invokes `updateDisplay()`,
+   * which calls `renderCall`/`renderResult` -> `registerCall`/`applyResult`. Without
+   * re-entrancy protection, two components invalidating each other recurse until stack
+   * overflow inside Pi's try/catch, locking the event loop at 100% CPU.
+   */
+  private invokeInvalidate(callId: string, fn: (() => void) | undefined): void {
+    if (!fn) return;
+    if (this.invalidatingCallIds.has(callId) || this.invalidatingDepth > 0) return;
+    this.invalidatingCallIds.add(callId);
+    this.invalidatingDepth += 1;
+    try {
+      fn();
+    } finally {
+      this.invalidatingDepth -= 1;
+      this.invalidatingCallIds.delete(callId);
+    }
+  }
+
   private invalidateAnchor(burst: ToolBurst): void {
     const anchorId = burst.callIds[burst.callIds.length - 1];
-    if (anchorId) this.calls.get(anchorId)?.invalidate?.();
+    if (anchorId) this.invokeInvalidate(anchorId, this.calls.get(anchorId)?.invalidate);
   }
 
   private invalidateAll(): void {
@@ -1910,14 +1961,14 @@ export class ToolBurstStore {
       burst.version += 1;
       burst.cacheKey = undefined;
     }
-    for (const call of this.calls.values()) {
-      call.invalidate?.();
+    for (const [id, call] of this.calls.entries()) {
+      this.invokeInvalidate(id, call.invalidate);
     }
-    for (const entry of this.hubCallToGroup.values()) {
-      entry.invalidate?.();
+    for (const [id, entry] of this.hubCallToGroup.entries()) {
+      this.invokeInvalidate(id, entry.invalidate);
     }
-    for (const entry of this.quietHubCalls.values()) {
-      entry.invalidate?.();
+    for (const [id, entry] of this.quietHubCalls.entries()) {
+      this.invokeInvalidate(id, entry.invalidate);
     }
   }
 }

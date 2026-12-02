@@ -398,7 +398,7 @@ export function renderSubagentCompactLine(result: unknown, theme?: Theme): Compo
         label = "Subagents · settled";
       }
       const icon = failed ? color("error", "!") : color("success", "✓");
-      const left = ` ${icon} ${color(failed ? "error" : "text", label)}`;
+      const left = ` ${icon} ${color("muted", label)}`;
       const hint = width >= 68 ? color("muted", "ctrl+o") : "";
       if (hint) {
         const leftW = visibleWidth(left);

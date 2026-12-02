@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.49.13 (2026-12-02)
+
+- **Fix 100% CPU TUI freeze during multi-turn background subagent runs (`src/tui/tool-collapse.ts`):** Make `ToolBurstStore` subagent run state monotonic once settled (so re-rendering an earlier background `ultraterm_subagents` call whose historical result says `state: "running"` never regresses a settled run back to `"running"`) and guard every `invalidate()` callback against synchronous re-entrancy (`Pi` `ToolExecutionComponent.invalidate()` synchronously invokes `updateDisplay()` -> `renderCall`/`renderResult`). Prevents the cross-burst `invalidate()` ping-pong recursion that locked active Pi panes at 100% CPU and blocked keyboard input.
+- **Gray out completed steps and settled bursts (`src/tui/tool-collapse.ts`, `src/subagents/render.ts`):** Render all text inside completed/settled tool bursts, pure-exploration lines, mutated-file rows (paths and diff/line badges), failure detail lines, settled single-step lines, click-expanded settled rows, and completed subagent compact lines in calm `muted` gray, keeping only the status glyph (`✓` green, `!` red, `⊘` amber) colored while active `◆ Working`/`◆ Thinking` work retains its live accent.
+
 ## 0.49.12 (2026-12-01)
 
 - Exclude lent/reserve accounts (router `reserve` block) from `onlyWhen` every-account checks in `src/model-route-policy.ts` and `src/subagents/provider-quota.ts` so a healthy last-resort reserve account no longer holds back conditional fallback routes when every own account is short (falling back to evaluating all accounts if every configured account is a reserve).
