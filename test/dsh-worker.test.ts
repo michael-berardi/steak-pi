@@ -311,7 +311,7 @@ const child = require("node:child_process").spawn(process.execPath, [${JSON.stri
 // Written whole, then renamed: the test waits for the file to exist, and a plain write exists (empty) before it has content.
 require("node:fs").writeFileSync(${JSON.stringify(pidsFile)} + ".tmp", JSON.stringify({ parent: process.pid, child: child.pid }));
 require("node:fs").renameSync(${JSON.stringify(pidsFile)} + ".tmp", ${JSON.stringify(pidsFile)});
-setInterval(() => {}, 1000);
+setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000);
 `);
     const controller = new AbortController();
     const pending = runnerFor(cli)({ run: run(), task: task(), signal: controller.signal, onProgress() {} });
@@ -360,7 +360,7 @@ setInterval(() => {}, 1000);
     expect(signals).toContain("SIGKILL");
   });
   it("reports a timeout as timed_out", async () => {
-    const { cli } = fakeCli(`setInterval(() => {}, 1000);`);
+    const { cli } = fakeCli(`setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000);`);
     const controller = new AbortController();
     const pending = runnerFor(cli)({ run: run(), task: task(), signal: controller.signal, onProgress() {} });
     await new Promise((resolve) => setTimeout(resolve, 30));

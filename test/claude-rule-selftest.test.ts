@@ -54,7 +54,7 @@ const fakeMatch = ${fakeMatch.toString()};
 if (${JSON.stringify(mode)} === "hang" || ${JSON.stringify(mode)} === "grandchild") {
   fs.writeFileSync(__filename + ".pid", String(process.pid));
   if (${JSON.stringify(mode)} === "grandchild") require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 9000)"], { detached: true, stdio: ["ignore", "inherit", "ignore"] }).unref();
-  setInterval(() => {}, 1000);
+  setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000);
 } else if (${JSON.stringify(mode)} === "silent") process.exit(0);
 else (async () => {
   if (${JSON.stringify(mode)} === "slow") await new Promise((r) => setTimeout(r, 400));

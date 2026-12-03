@@ -37,7 +37,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     text = await response.text();
   } catch { /* the relay's own cause is what the operator sees */ }
   const answer = /"text":"(answer[^"]*)"/.exec(text)?.[1] ?? "answer";
-  if (process.env.HANG_AFTER_REPLY) await new Promise(() => setInterval(() => {}, 1000));
+  if (process.env.HANG_AFTER_REPLY) await new Promise(() => { setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000); });
   console.log(JSON.stringify({ type: "assistant", message: { id: "m", role: "assistant", content: [{ type: "text", text: answer }], stop_reason: "end_turn", usage } }));
   console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, usage }));
 }

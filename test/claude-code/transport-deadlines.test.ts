@@ -12,7 +12,7 @@ const FAKE = `#!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 if (process.argv.includes("auth")) {
-  if (process.env.MODE === "auth-wait") { setInterval(() => {}, 1000); await new Promise(() => {}); }
+  if (process.env.MODE === "auth-wait") { setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000); await new Promise(() => {}); }
   console.log(JSON.stringify({ loggedIn: true })); process.exit(0);
 }
 if (process.env.MODE === "discovery-holder") {
@@ -37,7 +37,7 @@ if (["discovery-models-holder", "discovery-models-signalled-holder"].includes(pr
 if (process.env.MODE === "closed-stdout") process.stdout.end();
 if (process.env.MODE === "chatter") setInterval(() => console.log(JSON.stringify({ type: "rate_limit_event", rate_limit_info: {} })), 25);
 // Never read stdin, acknowledge a replay, or exit voluntarily.
-setInterval(() => {}, 1000);
+setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000);
 `;
 
 async function fixture(run: (executable: string, root: string, holders: string) => Promise<void>) {

@@ -13,7 +13,7 @@ import readline from "node:readline";
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 if (process.argv.includes("auth")) { console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai" })); process.exit(0); }
-if (process.env.NEVER_READ) { setInterval(() => {}, 1000); await new Promise(() => {}); }
+if (process.env.NEVER_READ) { setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000); await new Promise(() => {}); }
 const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { detached: true, stdio: ["ignore", "inherit", "inherit"] });
 appendFileSync(process.env.HOLDERS, holder.pid + "\\n");
 holder.unref();

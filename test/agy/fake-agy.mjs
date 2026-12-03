@@ -59,7 +59,7 @@ switch (scenario) {
     process.exit(1);
   case "orphan": { // a tool that ignores SIGINT/SIGTERM and holds agy's stdout open, outliving agy itself
     init();
-    const child = spawn(process.execPath, ["-e", "process.on('SIGINT',()=>{});process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], { stdio: ["ignore", "inherit", "inherit"] });
+    const child = spawn(process.execPath, ["-e", "process.on('SIGINT',()=>{});process.on('SIGTERM',()=>{});setInterval(()=>{},1000);setTimeout(()=>process.exit(0),120000)"], { stdio: ["ignore", "inherit", "inherit"] });
     if (process.env.FAKE_AGY_PIDS) appendFileSync(process.env.FAKE_AGY_PIDS, `${child.pid}\n`);
     step({ step_index: 3, state: "DONE", step_type: "agent_response", text_delta: "done\n" });
     result("SUCCESS", { response: "done\n" });
@@ -70,12 +70,12 @@ switch (scenario) {
   case "waiting": init(); result("WAITING"); break;
   case "hang": case "stubborn": {
     init();
-    const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" }); // a grandchild in the same group
+    const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000);setTimeout(()=>process.exit(0),120000)"], { stdio: "ignore" }); // a grandchild in the same group
     if (process.env.FAKE_AGY_PIDS) appendFileSync(process.env.FAKE_AGY_PIDS, `${child.pid}\n`);
     if (scenario === "stubborn") { process.on("SIGINT", () => {}); process.on("SIGTERM", () => {}); }
     else process.on("SIGINT", () => { result("INTERRUPTED"); process.exit(130); });
     process.stdout.write(JSON.stringify({ event: "step_update", step_update: { conversation_id: C, step_index: 3, state: "ACTIVE", step_type: "agent_response", text_delta: "working" } }) + "\n");
-    setInterval(() => {}, 1000);
+    setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000);
     break;
   }
   default: process.stderr.write(`unknown scenario ${scenario}\n`); process.exit(3);

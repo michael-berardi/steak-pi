@@ -139,7 +139,7 @@ describe("verify-after-edit", () => {
     const marker = path.join(cwd, "late-write");
     const command = nodeCommand(
       `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'late'), 300); ` +
-      "setInterval(() => {}, 1000)",
+      "setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000)",
     );
     const timedOut = await runVerify({ command, failLimit: 2, timeoutMs: 40 }, cwd);
     expect(timedOut).toMatchObject({
@@ -151,7 +151,7 @@ describe("verify-after-edit", () => {
 
     const controller = new AbortController();
     const pending = runVerify({
-      command: nodeCommand("setInterval(() => {}, 1000)"),
+      command: nodeCommand("setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 120000)"),
       failLimit: 2,
       timeoutMs: 5_000,
     }, cwd, controller.signal);

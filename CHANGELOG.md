@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.16 (2026-12-02)
+
+- **Test fixtures can no longer outlive a test run (`test/`).** Fixtures that loop forever (some ignore SIGTERM to test cleanup) could keep running after an interrupted run. Each one now exits on its own after 120 seconds, and `test/fixture-lifetime.test.ts` fails if a new forever-loop lacks that limit. Nothing that ships changed. Runaway agents whose tmux server died are stopped by UltraTerm 4.10.82's orphan guard.
+
 ## 0.49.15 (2026-12-02)
 
 - **`ctrl+o` hint only on the live tool burst (`src/tui/tool-collapse.ts`, `src/subagents/render.ts`):** Finished tool bursts, failed single steps and settled subagent lines no longer repeat a right-aligned `ctrl+o`; it shows only on the burst still in progress and disappears when the burst is sealed. The `ctrl+o` expanded view no longer repeats `ctrl+o to collapse` on every block.
