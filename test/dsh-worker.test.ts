@@ -447,4 +447,144 @@ describe("review regressions", () => {
     expect(classifyDshWorkerState({ signal: timeout, state, maxTurns: 10, exitCode: null, exitSignal: "SIGTERM" } as never).state).toBe("timed_out");
     expect(classifyDshWorkerState({ signal: timeout, state, maxTurns: 10, exitCode: null, exitSignal: "SIGTERM", failedBeforeAbort: true } as never).state).toBe("failed");
   });
+
+  it("allows nested not-yet-created ownedPaths inside cwd while refusing traversal, URL creds, and reserved providers", async () => {
+    const { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "dsh-nested-owned-")));
+    try {
+      const cwd = join(root, "cwd");
+      mkdirSync(join(cwd, "src"), { recursive: true });
+      // Nested new directory inside cwd needs no --add-dir and must not falsely claim it is outside cwd.
+      expect(dshWritableRoots([join(cwd, "src", "new-dir", "sub", "file.ts")], cwd)).toEqual([]);
+      const args = dshWorkerArgs(testModel, { mayEdit: true, ownedPaths: [join(cwd, "src", "new-dir", "sub", "file.ts")] }, "medium", cwd);
+      expect(args).not.toContain("--add-dir");
+      expect(args).toContain(join(cwd, "src", "new-dir", "sub", "file.ts"));
+
+      // A dangling symlink inside cwd pointing outside must NOT be treated as inside cwd.
+      const dangling = join(cwd, "dangling");
+      symlinkSync(join(root, "outside-missing", "target"), dangling);
+      expect(() => dshWritableRoots([join(dangling, "deep", "file.ts")], cwd)).toThrow(/parent directory does not exist/);
+
+      // Direct dshWorkerArgs guards: traversal segments, URL credentials, reserved CLI providers.
+      expect(() => dshWorkerArgs(testModel, { mayEdit: true, ownedPaths: [`${cwd}/src/../etc/passwd`] }, "medium", cwd)).toThrow(/traversal/);
+      expect(() => dshWorkerArgs({ ...testModel, baseUrl: "https://user:secret@alpha-p.example/v1" } as Model, {}, "medium", cwd)).toThrow(/credentials in its base URL/);
+      expect(() => dshWorkerArgs({ ...testModel, provider: "local" } as Model, {}, "medium", cwd)).toThrow(/reserved by the CLI/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("disables steak-dsh finish-guard in child env so bounded USAP leaves are not spuriously pushed", () => {
+    const env = dshWorkerEnv({ PATH: "/usr/bin", HOME: "/home/x" }, KEY);
+    expect(env.STEAK_DSH_FINISH_GUARD).toBe("0");
+  });
+
+  it("preserves exit 78 / exit 2 stderr causes even when the CLI exits before reading a large stdin prompt (EPIPE)", async () => {
+    // Immediate-exit script that never attaches a stdin reader and exits 78 before draining a large prompt.
+    const cli = join(dir, `fake-epipe-${++files}.cjs`);
+    writeFileSync(cli, `#!/usr/bin/env node\nprocess.stderr.write("steak-dsh: dsh was not found on PATH\\n");\nprocess.exit(78);\n`);
+    chmodSync(cli, 0o755);
+    const bigTask = task({ task: "Inspect ".repeat(20_000) });
+    const result = await runnerFor(cli)({ run: run(), task: bigTask, signal: new AbortController().signal, onProgress() {} });
+    expect(result.state).toBe("failed");
+    expect(result.error).toMatch(/steak-dsh harness not installed.*78.*dsh was not found on PATH/);
+    expect(result.error).not.toMatch(/EPIPE/);
+  });
+
+  it("includes crash context on incompleteFrame with nonzero exit and previews malformed NDJSON (wrong CLI version)", async () => {
+    const baseState = { outputParts: [], outputLength: 0, toolErrors: 0, toolSuccesses: 0, turns: 0, turnLimitReached: false, usage: emptyUsage(), sawFinal: false, incompleteFrame: true };
+    const classified = classifyDshWorkerState({
+      signal: new AbortController().signal, state: baseState, maxTurns: 8, exitCode: 2, exitSignal: null,
+      stderrLine: "steak-dsh: unknown option --owned-path",
+    });
+    expect(classified.state).toBe("failed");
+    expect(classified.error).toContain("incomplete NDJSON frame");
+    expect(classified.error).toContain("code 2");
+    expect(classified.error).toContain("unknown option --owned-path");
+
+    // Wrong version printing plain text to stdout reports a redacted snippet instead of a bare error.
+    const { cli } = fakeCli(`process.stdout.write("usage: legacy-dsh " + process.env.STEAK_DSH_ROUTE_KEY + "\\n"); process.exit(0);`);
+    const malformed = await runnerFor(cli)({ run: run(), task: task(), signal: new AbortController().signal, onProgress() {} });
+    expect(malformed.state).toBe("failed");
+    expect(malformed.error).toContain("malformed NDJSON output: usage: legacy-dsh [redacted]");
+    expect(malformed.error).not.toContain(KEY);
+  });
+
+  it("enforces DSH_FRAME_BYTES_LIMIT even when an oversized frame arrives with a trailing newline in one chunk", async () => {
+    const exitListeners: Array<(code: number | null, signal: string | null) => void> = [];
+    const stdoutListeners: Array<(chunk: string) => void> = [];
+    const handle: DshSpawnHandle = {
+      pid: 999_002,
+      onExit(listener) { exitListeners.push(listener); }, onError() {},
+      onStdout(listener) { stdoutListeners.push(listener); }, onStderr() {},
+      writeStdin() {},
+      endStdin() {
+        queueMicrotask(() => {
+          // 9 MiB single JSON line terminated by \n in one chunk.
+          const huge = `{"type":"text","text":"${"a".repeat(9 * 1024 * 1024)}"}\n`;
+          for (const listener of stdoutListeners) listener(huge);
+        });
+      },
+      kill() {
+        queueMicrotask(() => { for (const listener of exitListeners) listener(null, "SIGKILL"); });
+        return true;
+      },
+    };
+    const runner = createDshWorkerRunner({
+      executable: "/fake/steak-dsh", spawn: () => handle, abortGraceMs: 20,
+      resolveRuntime: () => ({ model: testModel, thinkingLevel: "medium", dsh: { resolveAuth: async () => ({ ok: true as const, apiKey: KEY }), isUsingOAuth: () => false } }),
+    });
+    const result = await runner({ run: run(), task: task(), signal: new AbortController().signal, onProgress() {} });
+    expect(result.state).toBe("failed");
+    expect(result.error).toMatch(/frame exceeded.*MiB frame bound/);
+  });
+
+  it("reaps a lingering grandchild holding stdout open after steak-dsh exits instead of hanging", async () => {
+    const { cli } = fakeCli(`
+const sleeper = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });
+out({type:"session",sessionId:"s-orphan",cwd:process.cwd()});
+out({type:"final",sessionId:"s-orphan",reason:{kind:"completed"},text:"Evidence: finished with orphan"});
+process.exit(0);
+`);
+    const started = Date.now();
+    const result = await runnerFor(cli)({ run: run(), task: task(), signal: new AbortController().signal, onProgress() {} });
+    expect(result.state, result.error).toBe("done");
+    expect(result.output).toContain("finished with orphan");
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("journals apply_patch target paths alongside edit/write paths", async () => {
+    const patchBody = `
+out({type:"session",sessionId:"s-patch",cwd:process.cwd()});
+out({type:"tool_call",callId:"p1",tool:"apply_patch",input:{input:"*** Begin Patch\\n*** Update File: src/a.ts\\n*** Add File: src/b.ts\\n*** End Patch"}});
+out({type:"tool_result",callId:"p1",status:"completed",result:"patched"});
+out({type:"final",sessionId:"s-patch",reason:{kind:"completed"},text:"Evidence: patched"});
+process.exit(0);
+`;
+    const { cli } = fakeCli(patchBody);
+    const leaf = task({ mayEdit: true, ownedPaths: [`${cwdDir}/src`], role: "worker" });
+    const result = await runnerFor(cli)({ run: run(), task: leaf, signal: new AbortController().signal, onProgress() {} });
+    expect(result.state, result.error).toBe("done");
+    expect([...workerJournal(leaf).changedPaths]).toContain(`${cwdDir}/src/a.ts`);
+    expect([...workerJournal(leaf).changedPaths]).toContain(`${cwdDir}/src/b.ts`);
+  });
+
+  it("runs concurrent steak-dsh workers in parallel with distinct session ids and isolated prompts", async () => {
+    const body = `
+const sid = "sess-" + process.pid + "-" + Math.random().toString(16).slice(2, 8);
+out({type:"session",sessionId:sid,cwd:process.cwd()});
+out({type:"status",phase:"step_start",turn:1,step:1});
+out({type:"status",phase:"step_end",turn:1,step:1,usage:{inputTokens:10,outputTokens:5,totalTokens:15}});
+out({type:"final",sessionId:sid,reason:{kind:"completed"},text:"Evidence: done " + sid});
+process.exit(0);
+`;
+    const workers = [fakeCli(body), fakeCli(body), fakeCli(body)];
+    const tasks = workers.map((_, idx) => task({ id: `run-dsh-par-${idx}`, label: `Worker ${idx}` }));
+    const results = await Promise.all(workers.map((w, idx) =>
+      runnerFor(w.cli)({ run: run({ id: `run-dsh-par-${idx}` }), task: tasks[idx], signal: new AbortController().signal, onProgress() {} }),
+    ));
+    for (const r of results) expect(r.state, r.error).toBe("done");
+    const sessionIds = new Set(tasks.map((t) => t.dshSessionId));
+    expect(sessionIds.size).toBe(3);
+  });
 });

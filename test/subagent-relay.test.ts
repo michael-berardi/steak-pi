@@ -285,4 +285,43 @@ describe("subagent relay broker", () => {
     expect(staleA.send({ to: "b", body: "spoof" })).toMatchObject({ ok: false, code: "closed" });
     expect(freshB.inbox().messages).toEqual([]);
   });
+
+  it("notifies observers when an async delivery declines or rejects into the mailbox", async () => {
+    const broker = makeBroker();
+    broker.createRun("async-obs", ["a", "b"]);
+    const a = broker.bind("async-obs", "a");
+    let settle!: (outcome: boolean) => void;
+    broker.bind("async-obs", "b", () => new Promise<boolean>((resolve) => { settle = resolve; }));
+
+    const observed: string[] = [];
+    broker.observe("async-obs", "b", () => { throw new Error("broken observer"); });
+    broker.observe("async-obs", "b", (envelope) => { observed.push(envelope.body); });
+
+    const sent = a.send({ to: "b", body: "retry me" });
+    expect(sent).toMatchObject({ ok: true, status: "queued" });
+    // Still pending: neither peekMailbox nor observer sees it yet.
+    expect(broker.peekMailbox("async-obs", "b")).toBeUndefined();
+    expect(observed).toEqual([]);
+
+    settle(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(observed).toEqual(["retry me"]);
+    expect(broker.peekMailbox("async-obs", "b")?.body).toBe("retry me");
+    expect(broker.peekMailbox("async-obs", "b", 1)).toBeUndefined();
+  });
+
+  it("names valid kinds and targets in relay rejection messages", () => {
+    const broker = makeBroker();
+    broker.createRun("hints", ["parent", "task-1", "task-2"]);
+    const parent = broker.bind("hints", "parent");
+
+    const badKind = parent.send({ to: "task-1", body: "hi", kind: "bogus" as never });
+    expect(badKind.ok).toBe(false);
+    if (!badKind.ok) expect(badKind.message).toMatch(/valid kinds: message, request, reply, status/);
+
+    const badTarget = parent.send({ to: "ghost", body: "hi" });
+    expect(badTarget.ok).toBe(false);
+    if (!badTarget.ok) expect(badTarget.message).toContain("valid targets: task-1, task-2, or #run");
+  });
 });

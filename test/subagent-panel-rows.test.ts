@@ -155,4 +155,26 @@ describe("subagent panel rows", () => {
       for (const line of renderSubagentLive([run], undefined).render(6)) expect(visibleWidth(line), line).toBeLessThanOrEqual(6);
     });
   });
+
+  it("live panel counts failed tasks separately from done and prioritizes active tasks over queued at narrow widths", () => {
+    const mixed = {
+      id: "run-mix",
+      model: "harness-a/vendor-x/model-one-2",
+      thinkingLevel: "medium",
+      state: "running",
+      tasks: [
+        { id: "q1", label: "queued-first", state: "queued" },
+        { id: "q2", label: "queued-second", state: "queued" },
+        { id: "r1", label: "working-alpha", state: "running", startedAt: now - 5_000 },
+        { id: "r2", label: "working-beta", state: "running", startedAt: now - 4_000 },
+        { id: "d1", label: "finished-ok", state: "done", startedAt: now - 10_000, endedAt: now - 2_000 },
+        { id: "f1", label: "crashed-leaf", state: "failed", startedAt: now - 10_000, endedAt: now - 3_000 },
+      ],
+    };
+    const narrow = renderSubagentLive([mixed], probe).render(60).map(strip).join("\n");
+    expect(narrow).toContain("2 working · 2 queued · 1/6 done · 1 failed");
+    expect(narrow).toContain("working-alpha");
+    expect(narrow).toContain("working-beta");
+    expect(narrow).toContain("+1 assignment");
+  });
 });

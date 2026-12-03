@@ -14,9 +14,11 @@
  * and uncommitted, and retained whenever dirty or committed (even on cancel/abort).
  */
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { ownPidStart, pidIdentityStatus } from "./machine-slots.ts";
 import type { RunRecord, TaskRecord, TaskWorktreeReceipt } from "./types.ts";
 
 export const DEFAULT_WORKTREE_ORPHAN_TTL_MS = 24 * 60 * 60 * 1000;
@@ -37,6 +39,8 @@ export interface WorktreeMetadata {
   runId: string;
   taskId: string;
   ownerSessionId?: string;
+  ownerPid?: number;
+  ownerPidStart?: number;
   repoRoot: string;
   worktreePath: string;
   branch: string;
@@ -168,6 +172,164 @@ export function isSafeWorktreeReceipt(
   return { runSlug, runDir, branchPrefix: `usap/${runSlug}/` };
 }
 
+const REPO_LOCK_TIMEOUT_MS = 10_000;
+const REPO_LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const heldRepoLocks = new Set<string>();
+
+interface RepoLockStamp {
+  pid: number;
+  pidStart?: number;
+  born: number;
+  nonce: string;
+}
+
+function repoLockDir(): string | undefined {
+  const uid = process.getuid ? String(process.getuid()) : "user";
+  const dir = join(tmpdir(), `steak-pi-wt-locks-${uid}`);
+  try {
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || (process.getuid && st.uid !== process.getuid())) return undefined;
+    return dir;
+  } catch {
+    return undefined;
+  }
+}
+
+function readRepoLockStamp(path: string): { present: boolean; stamp?: RepoLockStamp } {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<RepoLockStamp>;
+    if (
+      typeof parsed?.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0
+      && typeof parsed?.born === "number" && Number.isFinite(parsed.born) && parsed.born >= 0
+      && typeof parsed?.nonce === "string" && parsed.nonce.length > 0
+    ) {
+      const pidStart = typeof parsed.pidStart === "number" && Number.isSafeInteger(parsed.pidStart) && parsed.pidStart >= 0
+        ? parsed.pidStart
+        : undefined;
+      return {
+        present: true,
+        stamp: { pid: parsed.pid, ...(pidStart !== undefined ? { pidStart } : {}), born: parsed.born, nonce: parsed.nonce },
+      };
+    }
+    return { present: true };
+  } catch (error) {
+    return { present: (error as NodeJS.ErrnoException).code !== "ENOENT" };
+  }
+}
+
+function publishRepoLockStamp(dir: string, target: string, stamp: RepoLockStamp): boolean {
+  const tmp = join(dir, `.tmp-${process.pid}-${randomUUID()}`);
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    writeFileSync(fd, JSON.stringify(stamp), "utf8");
+    closeSync(fd);
+    fd = undefined;
+    linkSync(tmp, target);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+function sameRepoLock(a: RepoLockStamp | undefined, b: RepoLockStamp | undefined): boolean {
+  return a !== undefined && b !== undefined && a.pid === b.pid && a.pidStart === b.pidStart && a.born === b.born && a.nonce === b.nonce;
+}
+
+/**
+ * Serialize cross-process git worktree/branch mutations for one repository.
+ * Re-entrant within the same process (e.g. rollback inside `prepareRunWorktrees`).
+ * Uses atomic `link` lockfiles outside the repository tree with PID + start-time
+ * stale-lock recovery so parallel terminals never hit `.git/packed-refs.lock` or
+ * `.git/worktrees` races.
+ */
+function withRepoWorktreeLock<T>(repoRoot: string, fn: () => T): T {
+  const dir = repoLockDir();
+  if (!dir) return fn();
+  const key = createHash("sha256").update(comparablePath(realOrResolved(repoRoot))).digest("hex");
+  const lockPath = join(dir, `${key}.lock`);
+  if (heldRepoLocks.has(lockPath)) return fn();
+
+  const pidStart = ownPidStart();
+  const mine: RepoLockStamp = {
+    pid: process.pid,
+    ...(pidStart !== undefined ? { pidStart } : {}),
+    born: Date.now(),
+    nonce: randomUUID(),
+  };
+  const deadline = Date.now() + REPO_LOCK_TIMEOUT_MS;
+  let acquired = false;
+
+  while (!acquired) {
+    const claimPath = `${lockPath}.claim`;
+    // A claimant that died mid-recovery would otherwise wedge this repository for every terminal.
+    const claim = readRepoLockStamp(claimPath);
+    if (claim.present && claim.stamp && pidIdentityStatus(claim.stamp.pid, claim.stamp.pidStart) === "dead") {
+      const again = readRepoLockStamp(claimPath);
+      if (sameRepoLock(again.stamp, claim.stamp)) rmSync(claimPath, { force: true });
+      continue;
+    }
+    if (!claim.present && publishRepoLockStamp(dir, lockPath, mine)) {
+      acquired = true;
+      break;
+    }
+    const observed = readRepoLockStamp(lockPath);
+    if (observed.present && observed.stamp && pidIdentityStatus(observed.stamp.pid, observed.stamp.pidStart) === "dead") {
+      const claimStamp: RepoLockStamp = {
+        pid: process.pid,
+        ...(pidStart !== undefined ? { pidStart } : {}),
+        born: Date.now(),
+        nonce: randomUUID(),
+      };
+      if (publishRepoLockStamp(dir, claimPath, claimStamp)) {
+        try {
+          const current = readRepoLockStamp(lockPath);
+          if (current.present && sameRepoLock(current.stamp, observed.stamp)) {
+            rmSync(lockPath, { force: true });
+          }
+          if (publishRepoLockStamp(dir, lockPath, mine)) {
+            acquired = true;
+          }
+        } finally {
+          const curClaim = readRepoLockStamp(claimPath).stamp;
+          if (curClaim && curClaim.nonce === claimStamp.nonce && curClaim.pid === process.pid) {
+            rmSync(claimPath, { force: true });
+          }
+        }
+        if (acquired) break;
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for USAP git worktree lock for repository (${repoRoot})`);
+    }
+    Atomics.wait(REPO_LOCK_SLEEP_BUF, 0, 0, 15 + (randomBytes(1)[0] % 20));
+  }
+
+  heldRepoLocks.add(lockPath);
+  try {
+    return fn();
+  } finally {
+    heldRepoLocks.delete(lockPath);
+    try {
+      const current = readRepoLockStamp(lockPath).stamp;
+      if (current && current.nonce === mine.nonce && current.pid === process.pid) {
+        rmSync(lockPath, { force: true });
+      }
+    } catch { /* best effort */ }
+  }
+}
+
+function branchExists(repoRoot: string, branch: string): boolean {
+  const ref = `refs/heads/${branch}`;
+  const exists = runGit(repoRoot, ["show-ref", "--verify", "--quiet", ref]);
+  return exists.ok || exists.status !== 1;
+}
+
 /** Detect whether `cwd` sits inside a git repository with a valid `HEAD`, and whether it is dirty. */
 export function resolveGitRepo(cwd: string): GitRepoInfo | undefined {
   const top = runGit(cwd, ["rev-parse", "--show-toplevel"]);
@@ -179,7 +341,9 @@ export function resolveGitRepo(cwd: string): GitRepoInfo | undefined {
   const baseCommit = head.stdout.trim();
   if (!/^[0-9a-f]{7,64}$/i.test(baseCommit)) return undefined;
   const status = runGit(repoRoot, ["status", "--porcelain"]);
-  const dirty = status.ok && status.stdout.trim().length > 0;
+  // Fail closed: if `git status` fails or times out, treat the repo as dirty so
+  // `workspace: "auto"` never branches off HEAD over an unverified checkout.
+  const dirty = !status.ok || status.stdout.trim().length > 0;
   return { repoRoot: realOrResolved(repoRoot), baseCommit, dirty };
 }
 
@@ -228,8 +392,18 @@ function ensurePrivateDir(path: string): void {
 }
 
 function writeMeta(path: string, meta: WorktreeMetadata): void {
-  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
-  try { writeFileSync(fd, JSON.stringify(meta)); } finally { closeSync(fd); }
+  const temp = join(dirname(path), `.tmp-meta-${process.pid}-${randomUUID()}`);
+  let fd: number | undefined;
+  try {
+    fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    writeFileSync(fd, JSON.stringify(meta), "utf8");
+    closeSync(fd);
+    fd = undefined;
+    renameSync(temp, path);
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+    try { if (existsSync(temp)) unlinkSync(temp); } catch { /* ignore */ }
+  }
 }
 
 function readMeta(path: string): WorktreeMetadata | undefined {
@@ -241,7 +415,9 @@ function readMeta(path: string): WorktreeMetadata | undefined {
         || typeof parsed.repoRoot !== "string" || typeof parsed.worktreePath !== "string"
         || typeof parsed.branch !== "string" || typeof parsed.baseCommit !== "string"
         || typeof parsed.createdAt !== "number"
-        || (parsed.ownerSessionId !== undefined && typeof parsed.ownerSessionId !== "string")) return undefined;
+        || (parsed.ownerSessionId !== undefined && typeof parsed.ownerSessionId !== "string")
+        || (parsed.ownerPid !== undefined && (!Number.isSafeInteger(parsed.ownerPid) || parsed.ownerPid <= 0))
+        || (parsed.ownerPidStart !== undefined && (!Number.isSafeInteger(parsed.ownerPidStart) || parsed.ownerPidStart < 0))) return undefined;
       return parsed as WorktreeMetadata;
     } finally { closeSync(fd); }
   } catch { return undefined; }
@@ -267,26 +443,28 @@ function safeRemoveWorktreeAndBranch(
   if (!isStrictlyInside(realRunDir, realWt)) return false;
   if (comparablePath(realWt) === comparablePath(realRepo) || isWithin(realWt, realRepo)) return false;
   if (!branch.startsWith(expectedBranchPrefix) || !branch.startsWith("usap/")) return false;
-  if (branchHasCommits(realRepo, branch, baseCommit)) return false;
+  return withRepoWorktreeLock(realRepo, () => {
+    if (branchHasCommits(realRepo, branch, baseCommit)) return false;
 
-  const exists = existsSync(worktreePath);
-  if (exists) {
-    const st = lstatSync(worktreePath);
-    if (st.isSymbolicLink() || !st.isDirectory()) return false;
-    const listed = listedWorktreePaths(realRepo);
-    const wtKey = comparablePath(realWt);
-    if (!listed.all.has(wtKey) || (listed.main !== undefined && wtKey === listed.main)) return false;
-    const removed = runGit(realRepo, ["worktree", "remove", "--force", worktreePath]);
-    if (!removed.ok && existsSync(worktreePath)) {
-      if (wtKey === comparablePath(realRepo) || (listed.main !== undefined && wtKey === listed.main)) return false;
-      rmSync(worktreePath, { recursive: true, force: true });
+    const exists = existsSync(worktreePath);
+    if (exists) {
+      const st = lstatSync(worktreePath);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      const listed = listedWorktreePaths(realRepo);
+      const wtKey = comparablePath(realWt);
+      if (!listed.all.has(wtKey) || (listed.main !== undefined && wtKey === listed.main)) return false;
+      const removed = runGit(realRepo, ["worktree", "remove", "--force", worktreePath]);
+      if (!removed.ok && existsSync(worktreePath)) {
+        if (wtKey === comparablePath(realRepo) || (listed.main !== undefined && wtKey === listed.main)) return false;
+        rmSync(worktreePath, { recursive: true, force: true });
+        runGit(realRepo, ["worktree", "prune"]);
+      }
+    } else {
       runGit(realRepo, ["worktree", "prune"]);
     }
-  } else {
-    runGit(realRepo, ["worktree", "prune"]);
-  }
-  runGit(realRepo, ["branch", "-D", branch]);
-  return true;
+    runGit(realRepo, ["branch", "-D", branch]);
+    return true;
+  });
 }
 
 function metaFilePath(runDir: string, taskId: string): string {
@@ -357,58 +535,83 @@ export function prepareRunWorktrees(
 
   const created: Array<{ task: TaskRecord; originalCwd: string | undefined; originalOwned: string[]; hadOriginalOwned: boolean; worktreePath: string; branch: string; metaPath: string }> = [];
   const now = (options.now ?? Date.now)();
-  try {
-    for (const task of targetsToCreate) {
-      const taskSlug = safeSlug(task.id, 64);
-      const worktreePath = join(runDir, taskSlug);
-      const branch = `usap/${runSlug}/${taskSlug}`;
-      const added = runGit(repo.repoRoot, ["worktree", "add", "-b", branch, worktreePath, repo.baseCommit]);
-      if (!added.ok) {
-        throw new Error(`Failed to create git worktree for task ${task.label}: ${added.stderr.trim().slice(0, 300)}`);
-      }
-      const metaPath = metaFilePath(runDir, task.id);
-      writeMeta(metaPath, {
-        version: 1,
-        runId: run.id,
-        taskId: task.id,
-        ...(run.ownerSessionId ? { ownerSessionId: run.ownerSessionId } : {}),
-        repoRoot: repo.repoRoot,
-        worktreePath,
-        branch,
-        baseCommit: repo.baseCommit,
-        createdAt: now,
-      });
-      const taskCwd = relSubdir ? join(worktreePath, relSubdir) : worktreePath;
-      const originalCwd = task.cwd;
-      const originalOwned = [...task.ownedPaths];
-      const hadOriginalOwned = task.originalOwnedPaths !== undefined;
-      task.originalOwnedPaths ??= originalOwned;
-      task.cwd = taskCwd;
-      task.ownedPaths = originalOwned.map((owned) => {
-        const rel = relative(run.cwd, owned);
-        return resolve(taskCwd, rel);
-      });
-      task.worktree = {
-        worktreePath,
-        branch,
-        baseCommit: repo.baseCommit,
-        dirty: false,
-        committed: false,
-        cleaned: false,
+  const ownerPidStart = ownPidStart();
+  if (targetsToCreate.length > 0) {
+    withRepoWorktreeLock(repo.repoRoot, () => {
+      const usedTaskSlugs = new Set<string>();
+      const allocateUniqueTaskTarget = (taskId: string): { taskSlug: string; worktreePath: string; branch: string } => {
+        const base = safeSlug(taskId, 64);
+        const hashed = `${safeSlug(taskId, 55)}-${createHash("sha256").update(taskId).digest("hex").slice(0, 8)}`;
+        const candidates = [base === taskId && !usedTaskSlugs.has(base) ? base : hashed];
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          const slug = attempt === 0
+            ? candidates[0]
+            : `${safeSlug(taskId, 55)}-${randomBytes(4).toString("hex")}`;
+          if (usedTaskSlugs.has(slug)) continue;
+          const worktreePath = join(runDir, slug);
+          const branch = `usap/${runSlug}/${slug}`;
+          if (!existsSync(worktreePath) && !branchExists(repo.repoRoot, branch)) {
+            usedTaskSlugs.add(slug);
+            return { taskSlug: slug, worktreePath, branch };
+          }
+        }
+        throw new Error(`Could not allocate unique git worktree path and branch for task ${taskId} in ${repo.repoRoot}`);
       };
-      created.push({ task, originalCwd, originalOwned, hadOriginalOwned, worktreePath, branch, metaPath });
-    }
-  } catch (error) {
-    for (const item of created.reverse()) {
-      item.task.cwd = item.originalCwd;
-      item.task.ownedPaths = item.originalOwned;
-      if (!item.hadOriginalOwned) delete item.task.originalOwnedPaths;
-      delete item.task.worktree;
-      try { safeRemoveWorktreeAndBranch(repo.repoRoot, item.worktreePath, item.branch, repo.baseCommit, runDir, `usap/${runSlug}/`); } catch { /* best effort */ }
-      try { rmSync(item.metaPath, { force: true }); } catch { /* best effort */ }
-    }
-    tryRemoveEmptyDir(runDir);
-    throw error;
+
+      try {
+        for (const task of targetsToCreate) {
+          const { taskSlug, worktreePath, branch } = allocateUniqueTaskTarget(task.id);
+          const added = runGit(repo.repoRoot, ["worktree", "add", "-b", branch, worktreePath, repo.baseCommit]);
+          if (!added.ok) {
+            throw new Error(`Failed to create git worktree for task ${task.label}: ${added.stderr.trim().slice(0, 300)}`);
+          }
+          const metaPath = metaFilePath(runDir, taskSlug);
+          writeMeta(metaPath, {
+            version: 1,
+            runId: run.id,
+            taskId: task.id,
+            ...(run.ownerSessionId ? { ownerSessionId: run.ownerSessionId } : {}),
+            ownerPid: process.pid,
+            ...(ownerPidStart !== undefined ? { ownerPidStart } : {}),
+            repoRoot: repo.repoRoot,
+            worktreePath,
+            branch,
+            baseCommit: repo.baseCommit,
+            createdAt: now,
+          });
+          const taskCwd = relSubdir ? join(worktreePath, relSubdir) : worktreePath;
+          const originalCwd = task.cwd;
+          const originalOwned = [...task.ownedPaths];
+          const hadOriginalOwned = task.originalOwnedPaths !== undefined;
+          task.originalOwnedPaths ??= originalOwned;
+          task.cwd = taskCwd;
+          task.ownedPaths = originalOwned.map((owned) => {
+            const rel = relative(run.cwd, owned);
+            return resolve(taskCwd, rel);
+          });
+          task.worktree = {
+            worktreePath,
+            branch,
+            baseCommit: repo.baseCommit,
+            dirty: false,
+            committed: false,
+            cleaned: false,
+          };
+          created.push({ task, originalCwd, originalOwned, hadOriginalOwned, worktreePath, branch, metaPath });
+        }
+      } catch (error) {
+        for (const item of created.reverse()) {
+          item.task.cwd = item.originalCwd;
+          item.task.ownedPaths = item.originalOwned;
+          if (!item.hadOriginalOwned) delete item.task.originalOwnedPaths;
+          delete item.task.worktree;
+          try { safeRemoveWorktreeAndBranch(repo.repoRoot, item.worktreePath, item.branch, repo.baseCommit, runDir, `usap/${runSlug}/`); } catch { /* best effort */ }
+          try { rmSync(item.metaPath, { force: true }); } catch { /* best effort */ }
+        }
+        tryRemoveEmptyDir(runDir);
+        throw error;
+      }
+    });
   }
 
   return {
@@ -449,7 +652,8 @@ export function finalizeTaskWorktree(
   if (existsSync(worktreePath)) {
     const status = runGit(worktreePath, ["status", "--porcelain"]);
     const statusLines = status.ok ? status.stdout.split("\n").map((l) => l.trimEnd()).filter(Boolean) : [];
-    dirty = statusLines.length > 0;
+    // Fail closed: if `git status` fails or times out, treat as dirty so edits are never destroyed.
+    dirty = !status.ok || statusLines.length > 0;
     const head = runGit(worktreePath, ["rev-parse", "HEAD"]);
     committed = !head.ok || (head.stdout.trim() !== "" && head.stdout.trim() !== baseCommit);
     const stat = runGit(worktreePath, ["diff", "--stat", baseCommit]);
@@ -478,7 +682,15 @@ export function finalizeTaskWorktree(
       );
     } catch { cleaned = false; }
     if (cleaned) {
-      try { rmSync(metaFilePath(validated.runDir, task.id), { force: true }); } catch { /* best effort */ }
+      const byWorktree = metaFilePath(validated.runDir, basename(worktreePath));
+      try { rmSync(byWorktree, { force: true }); } catch { /* best effort */ }
+      const byTaskId = metaFilePath(validated.runDir, task.id);
+      if (byTaskId !== byWorktree) {
+        const legacyMeta = readMeta(byTaskId);
+        if (legacyMeta && comparablePath(realOrResolved(legacyMeta.worktreePath)) === comparablePath(realOrResolved(worktreePath))) {
+          try { rmSync(byTaskId, { force: true }); } catch { /* best effort */ }
+        }
+      }
       tryRemoveEmptyDir(validated.runDir);
     }
   }
@@ -537,8 +749,18 @@ export function sweepOrphanWorktrees(
         const metaPath = join(runDir, child);
         const meta = readMeta(metaPath);
         if (!meta) continue;
-        // Session scoping: never touch another session's worktrees.
-        if (options.ownerSessionId !== undefined && meta.ownerSessionId !== options.ownerSessionId) continue;
+        // Live foreign-process guard: never sweep a worktree created by another
+        // live (or unprovably dead) OS process, even when sharing worktreeRoot.
+        if (meta.ownerPid !== undefined && meta.ownerPid !== process.pid) {
+          if (pidIdentityStatus(meta.ownerPid, meta.ownerPidStart) !== "dead") continue;
+        }
+        // Session scoping: never touch another session's worktrees. An unscoped
+        // sweeper refuses session-owned worktrees unless their process is dead.
+        if (options.ownerSessionId !== undefined) {
+          if (meta.ownerSessionId !== options.ownerSessionId) continue;
+        } else if (meta.ownerSessionId !== undefined) {
+          if (meta.ownerPid === undefined || pidIdentityStatus(meta.ownerPid, meta.ownerPidStart) !== "dead") continue;
+        }
         if (activeRunIds.has(meta.runId)) continue;
         if (retained.has(comparablePath(realOrResolved(meta.worktreePath)))) continue;
 

@@ -23,7 +23,10 @@ export function abortError(signal?: AbortSignal, message = "Operation aborted"):
 
 function bucketCap(config: CapacityConfig, provider: string, globalCeiling: number): number {
   // A provider without its own configured ceiling may use the whole of this scheduler's width.
-  return Math.min(config.session.providers[provider] ?? globalCeiling, globalCeiling);
+  const hasOwn = Object.prototype.hasOwnProperty.call(config.session.providers, provider);
+  const configured = hasOwn ? config.session.providers[provider] : undefined;
+  const limit = typeof configured === "number" && Number.isFinite(configured) && configured >= 1 ? configured : globalCeiling;
+  return Math.min(limit, globalCeiling);
 }
 
 /**

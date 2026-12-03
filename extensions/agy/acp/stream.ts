@@ -10,7 +10,7 @@ import { PROMPT_MAX_BYTES, tailBytes } from "../prompt.ts";
 import { streamAgy } from "../stream.ts";
 import { learnedContextWindows, learnedEfforts, thinkingLevelMapFromOptions } from "./options.ts";
 import { closeAcpSession, getAcpSession, type AcpSession, type TurnUpdate } from "./session.ts";
-import { acpLog, probeAcpSupport, resolveTransport } from "./transport.ts";
+import { acpLog, probeAcpSupportDetailed, resolveTransport } from "./transport.ts";
 import { AcpToolLoop, toolError, type AcpTurn, type ParkedCall } from "./tool-loop.ts";
 import { formatCompactedToolReference, type BridgeTool, type BridgeToolResult } from "./mcp-bridge.ts";
 
@@ -109,7 +109,7 @@ async function forwardHeadless(
 export function streamAgyAcp(
   model: Model<any>,
   context: TranscriptContext,
-  options?: SimpleStreamOptions & { sessionKey?: string; cwd?: string },
+  options?: SimpleStreamOptions & { sessionKey?: string; cwd?: string; isolated?: boolean },
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
   const output: AssistantMessage = { role: "assistant", content: [], api: model.api, provider: model.provider || "agy", model: model.id, usage: emptyUsage(), stopReason: "pending", timestamp: Date.now() };
@@ -146,25 +146,41 @@ export function streamAgyAcp(
       const env = process.env;
       const transport = resolveTransport(env);
       const cwd = options?.cwd || process.cwd();
+      const isolated = options?.isolated === true;
       const sessionKey = options?.sessionKey || (typeof options?.sessionId === "string" && options.sessionId ? options.sessionId : undefined);
-      if (transport === "headless") { await forwardHeadless(stream, model, context, { ...options, cwd }); return; }
-      if (transport === "auto" && !(await probeAcpSupport({ bin: agyBin(env), env, cwd, signal: options?.signal }))) {
-        acpLog("agy acp --help failed or reported no ACP support; falling back to headless agy");
+      if (transport === "headless") {
+        if (isolated) {
+          throw new AgyError("protocol", "USAP agy workers require ACP (`agy acp --process-per-session`) so Pi's guarded tool boundary (ownedPaths, readPaths, allowBash) stays enforced; headless fallback is refused (unset STEAK_PI_AGY_TRANSPORT=headless or set it to acp/auto)");
+        }
         await forwardHeadless(stream, model, context, { ...options, cwd });
         return;
+      }
+      if (transport === "auto") {
+        const probe = await probeAcpSupportDetailed({ bin: agyBin(env), env, cwd, signal: options?.signal });
+        if (!probe.supported) {
+          if (isolated) {
+            if (probe.error && probe.error.kind === "missing") throw probe.error;
+            if (probe.error && probe.error.kind === "cancelled") throw probe.error;
+            throw new AgyError("protocol", `USAP agy workers require ACP (\`agy acp --process-per-session\`) so Pi's guarded tool boundary stays enforced, and headless fallback is refused: ${probe.reason}`, { cause: probe.error });
+          }
+          acpLog("agy acp --help failed or reported no ACP support; falling back to headless agy");
+          await forwardHeadless(stream, model, context, { ...options, cwd });
+          return;
+        }
       }
       const tools = toolsFromContext(context);
       let session: AcpSession;
       try {
-        session = await getAcpSession({ bin: agyBin(env), cwd, env, sessionKey, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
+        session = await getAcpSession({ bin: agyBin(env), cwd, env, sessionKey, isolated, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
         const existingTurn = session.toolLoop.turn;
         const canRecycle = !existingTurn || (existingTurn.settled && !existingTurn.hasUnansweredCalls());
-        if (session.poisoned || (canRecycle && tools.some((tool) => !session.advertisedTools.has(tool.name)))) {
+        const toolSetChanged = tools.length !== session.advertisedTools.size || tools.some((tool) => !session.advertisedTools.has(tool.name));
+        if (session.poisoned || (canRecycle && (session.cwd !== cwd || toolSetChanged))) {
           await closeAcpSession(sessionKey ?? "");
-          session = await getAcpSession({ bin: agyBin(env), cwd, env, sessionKey, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
+          session = await getAcpSession({ bin: agyBin(env), cwd, env, sessionKey, isolated, signal: options?.signal, tools, toolLoop: new AcpToolLoop() });
         }
       } catch (error) {
-        if (transport !== "auto") throw error;
+        if (transport !== "auto" || isolated) throw error;
         const cause = error instanceof Error ? error.message : String(error);
         acpLog(`ACP initialize failed: ${cleanAgyText(cause, 200)}; falling back to headless agy`);
         await forwardHeadless(stream, model, context, { ...options, cwd });

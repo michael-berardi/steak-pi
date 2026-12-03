@@ -205,4 +205,56 @@ describe("todo pinned panel renderer", () => {
     expect(hasTodoPlan(finalState)).toBe(false);
     expect(renderTodoPanelLines(finalState, 80)).toEqual([]);
   });
+
+  it("truncates instead of vertical-sliver wrapping at ultra-narrow widths and fits wide characters", () => {
+    const state: TodoState = {
+      phases: [{
+        name: "Build",
+        items: [
+          { content: "implement authentication middleware carefully", status: "in_progress" },
+          { content: "日本語のとても長いタスク説明文を狭い画面で表示する", status: "pending" },
+          { content: "superlongunbreakableidentifierwithoutspaces", status: "blocked", reason: "needs 2FA approval" },
+        ],
+      }],
+    };
+    const { theme } = fakeTheme();
+    for (const col of [6, 8, 10, 12, 16, 20, 23, 24, 28, 32]) {
+      const lines = renderTodoPanelLines(state, col, theme);
+      expect(lines.length, `width ${col} non-empty`).toBeGreaterThan(0);
+      expect(widths(lines).every((w) => w <= col), `width ${col} overflow: ${widths(lines)}`).toBe(true);
+    }
+    // At 12 columns (available < 8), each task stays on one truncated line so all 3 tasks stay visible.
+    const narrow12 = plain(renderTodoPanelLines(state, 12));
+    expect(narrow12).toContain("[>]");
+    expect(narrow12).toContain("[ ]");
+    expect(narrow12).toContain("[!]");
+  });
+
+  it("anchors completed plans on the last non-empty phase rather than an emptied trailing phase", () => {
+    const state: TodoState = {
+      phases: [
+        { name: "Build", items: [{ content: "ship core", status: "done" }] },
+        { name: "Optional", items: [] },
+      ],
+    };
+    const text = plain(renderTodoPanelLines(state, 60));
+    expect(text).toContain("TODO 1/1 done");
+    expect(text).toContain("1. Build · 1/1");
+    expect(text).toContain("[x] ship core");
+    expect(text).not.toContain("earlier phase");
+  });
+
+  it("guards against non-finite maxRows values", () => {
+    const large: TodoState = {
+      phases: [{
+        name: "Big",
+        items: Array.from({ length: 20 }, (_, i) => ({ content: `task ${i + 1}`, status: "pending" as const })),
+      }],
+    };
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const lines = renderTodoPanelLines(large, 60, undefined, { maxRows: bad });
+      expect(lines.length).toBeLessThanOrEqual(16);
+      expect(widths(lines).every((w) => w <= 60)).toBe(true);
+    }
+  });
 });

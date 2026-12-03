@@ -571,3 +571,270 @@ describe("USAP harness: agy and agyDefaults", () => {
     }
   });
 });
+
+describe("USAP agy worker hardening regressions", () => {
+  let dir: string;
+  const saved = { ...process.env };
+  const HEADLESS_FAKE = new URL("./fake-agy.mjs", import.meta.url).pathname;
+
+  beforeEach(async () => {
+    await resetAcpSessions();
+    dir = mkdtempSync(join(tmpdir(), "agy-usap-hardening-"));
+    const log = join(dir, "acp.log");
+    writeFileSync(log, "");
+    Object.assign(process.env, {
+      STEAK_PI_AGY_BIN: FAKE,
+      FAKE_ACP_LOG: log,
+      FAKE_ACP_HEADLESS_BIN: HEADLESS_FAKE,
+      FAKE_AGY_LOG: log,
+      FAKE_AGY_SCENARIO: "success",
+      STEAK_PI_AGY_TRANSPORT: "auto",
+    });
+    delete process.env.FAKE_ACP_SCENARIO;
+    delete process.env.STEAK_DSH_AGY_TRANSPORT;
+  });
+
+  afterEach(async () => {
+    await resetAcpSessions();
+    for (const key of Object.keys(process.env)) {
+      if (!(key in saved)) delete process.env[key];
+    }
+    Object.assign(process.env, saved);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const makeModel = () => ({
+    id: "synthetic-model-1",
+    name: "Synthetic Model 1",
+    api: "agy-stream-json" as const,
+    provider: "agy",
+    baseUrl: "process://agy",
+    input: ["text"] as ("text" | "image")[],
+    reasoning: true,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 64_000,
+  });
+
+  const drain = async (stream: AsyncIterable<any>) => {
+    const events: any[] = [];
+    for await (const ev of stream) events.push(ev);
+    return events.at(-1)?.message ?? events.at(-1)?.error;
+  };
+
+  it("refuses headless fallback for isolated USAP workers (transport=headless, old agy without ACP, or ACP init failure)", async () => {
+    const m = makeModel();
+    const provider = createAgyProvider({ sessionKey: "leaf-strict-acp", cwd: dir, initialModels: [m] });
+    const ctx = { messages: [{ role: "user", content: [{ type: "text", text: "Hello" }], timestamp: Date.now() }] } as any;
+
+    // 1. Explicit headless transport is refused for isolated USAP workers.
+    process.env.STEAK_PI_AGY_TRANSPORT = "headless";
+    const r1 = await drain((provider as any).streamSimple(m, ctx, {}));
+    expect(r1.stopReason).toBe("error");
+    expect(r1.errorMessage).toMatch(/require ACP.*headless fallback is refused/i);
+
+    // 2. Auto transport with an older agy lacking `acp` refuses headless fallback and names the cause.
+    process.env.STEAK_PI_AGY_TRANSPORT = "auto";
+    process.env.FAKE_ACP_SCENARIO = "no-acp-help";
+    const r2 = await drain((provider as any).streamSimple(m, ctx, {}));
+    expect(r2.stopReason).toBe("error");
+    expect(r2.errorMessage).toMatch(/require ACP.*headless fallback is refused.*does not support ACP/i);
+
+    // 3. Auto transport with ACP auth failure surfaces signed-out error instead of falling back to headless.
+    process.env.FAKE_ACP_SCENARIO = "auth";
+    const r3 = await drain((provider as any).streamSimple(m, ctx, {}));
+    expect(r3.stopReason).toBe("error");
+    expect(r3.errorMessage).toMatch(/not signed in/i);
+
+    // 4. Auto transport with a missing agy binary preserves the missing-binary install hint.
+    delete process.env.FAKE_ACP_SCENARIO;
+    process.env.STEAK_PI_AGY_BIN = join(dir, "missing-agy-bin");
+    const r4 = await drain((provider as any).streamSimple(m, ctx, {}));
+    expect(r4.stopReason).toBe("error");
+    expect(r4.errorMessage).toContain("install.sh");
+  });
+
+  it("isolated USAP workers never inherit parent permissionHandler or planHandler and reject native write/bash even on read-only leaves", async () => {
+    const { setAcpPermissionHandler, setAcpPlanHandler } = await import("../../extensions/agy/acp/session.ts");
+    let parentConfirmCalled = false;
+    let parentPlanCalled = false;
+    setAcpPermissionHandler(async (req) => {
+      parentConfirmCalled = true;
+      return req.options.find((o) => o.kind === "allow_once")?.optionId;
+    });
+    setAcpPlanHandler(() => { parentPlanCalled = true; });
+    try {
+      const readOnlyDeclared = new Set(["read", "grep", "find", "ls"]);
+      const options = [
+        { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+      ];
+      // Even though readOnlyDeclared omits write/edit/bash, denyUnbridged blocks native write_file & run_command.
+      for (const native of ["write_file", "edit_file", "run_command", "invoke_subagent", "search_web"]) {
+        const res = await answerPermission(
+          { toolCall: { name: native, title: native }, options },
+          async () => { parentConfirmCalled = true; return "allow-once"; },
+          false,
+          readOnlyDeclared,
+          { denyUnbridged: true },
+        );
+        expect(res, native).toEqual({ outcome: { outcome: "selected", optionId: "reject-once" } });
+      }
+      // Declared pi-tools bridge calls are still forwarded cleanly.
+      const allowed = await answerPermission(
+        { toolCall: { name: "mcp_pi-tools_pi_read", title: "MCP Tool pi_read" }, options },
+        undefined,
+        false,
+        readOnlyDeclared,
+        { denyUnbridged: true },
+      );
+      expect(allowed).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
+      expect(parentConfirmCalled).toBe(false);
+
+      // Isolated AcpSession ignores parent planHandler.
+      const iso = await getAcpSession({
+        bin: FAKE,
+        cwd: dir,
+        env: { ...process.env, STEAK_PI_AGY_TRANSPORT: "acp" },
+        sessionKey: "leaf-plan-isolated",
+        isolated: true,
+        tools: [{ name: "read", description: "Read", parameters: { type: "object" } }],
+      });
+      (iso as any).receiveUpdate({ sessionUpdate: "plan", entries: [{ content: "Worker step", status: "in_progress" }] });
+      expect(parentPlanCalled).toBe(false);
+    } finally {
+      setAcpPermissionHandler(undefined);
+      setAcpPlanHandler(undefined);
+    }
+  });
+
+  it("main-session resets (session_start/session_tree/session_compact) keep isolated USAP sessions alive while session_shutdown closes all", async () => {
+    const { default: agyExt } = await import("../../extensions/agy/index.ts");
+    const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+    agyExt({
+      registerProvider: () => {},
+      registerCommand: () => {},
+      on(name: string, fn: any) {
+        const list = handlers.get(name) ?? [];
+        list.push(fn);
+        handlers.set(name, list);
+      },
+    } as any);
+    const uiCtx = { hasUI: false, ui: { notify: () => {}, confirm: async () => false } } as any;
+
+    const mainSession = await getAcpSession({ bin: FAKE, cwd: dir, env: process.env });
+    const workerSession = await getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "usap-leaf-1", isolated: true });
+
+    for (const ev of ["session_compact", "session_tree", "session_start"]) {
+      for (const fn of handlers.get(ev) ?? []) await fn({}, uiCtx);
+    }
+    expect(mainSession.closed).toBe(true);
+    expect(workerSession.closed).toBe(false);
+
+    for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, uiCtx);
+    expect(workerSession.closed).toBe(true);
+  });
+
+  it("strips host-only UltraTerm transcript variables from agy children and honors explicit bin overrides", async () => {
+    const { sanitizeAgyEnv } = await import("../../extensions/agy/process.ts");
+    const { probeAcpSupport } = await import("../../extensions/agy/acp/transport.ts");
+    const cleaned = sanitizeAgyEnv({
+      PATH: "/usr/bin",
+      ULTRATERM_UI_TRANSCRIPT_FILE: "/tmp/host-transcript.jsonl",
+      ULTRATERM_UI_SESSION_ID: "host-session-1",
+      ULTRATERM_MAIN_SCREEN: "1",
+    });
+    expect(cleaned.PATH).toBe("/usr/bin");
+    expect(cleaned.ULTRATERM_UI_TRANSCRIPT_FILE).toBeUndefined();
+    expect(cleaned.ULTRATERM_UI_SESSION_ID).toBeUndefined();
+    expect(cleaned.ULTRATERM_MAIN_SCREEN).toBeUndefined();
+
+    // Explicit `bin` overrides env.STEAK_PI_AGY_BIN in probeAcpSupport and getAcpSession.
+    const badEnv = { ...process.env, STEAK_PI_AGY_BIN: join(dir, "nonexistent-bin") };
+    expect(await probeAcpSupport({ bin: FAKE, env: badEnv, cwd: dir })).toBe(true);
+    const session = await getAcpSession({ bin: FAKE, env: badEnv, cwd: dir, sessionKey: "leaf-explicit-bin", isolated: true });
+    expect(session.closed).toBe(false);
+    await closeAcpSession("leaf-explicit-bin");
+  });
+
+  it("names the actual JSON-RPC method in AcpRpcError and assigns distinct loopback bridge ports/tokens to concurrent workers", async () => {
+    const { PassThrough } = await import("node:stream");
+    const { AcpRpcError, createJsonRpcPeer } = await import("../../extensions/agy/acp/jsonrpc.ts");
+    const fromServer = new PassThrough();
+    const toServer = new PassThrough();
+    const peer = createJsonRpcPeer({ input: fromServer, output: toServer });
+    toServer.once("data", (chunk) => {
+      const req = JSON.parse(chunk.toString("utf8").trim());
+      fromServer.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message: "boom" } })}\n`);
+    });
+    await expect(peer.request("session/prompt", { sessionId: "s" })).rejects.toThrow(/session\/prompt: boom \(code -32603\)/);
+    try {
+      toServer.once("data", (chunk) => {
+        const req = JSON.parse(chunk.toString("utf8").trim());
+        fromServer.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "denied" } })}\n`);
+      });
+      await peer.request("initialize", {});
+    } catch (err) {
+      expect(err).toBeInstanceOf(AcpRpcError);
+      expect((err as InstanceType<typeof AcpRpcError>).method).toBe("initialize");
+    }
+    peer.close();
+
+    // Concurrent isolated sessions bind distinct ephemeral loopback bridge ports and bearer tokens.
+    const sessions = await Promise.all([
+      getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "par-1", isolated: true }),
+      getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "par-2", isolated: true }),
+      getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "par-3", isolated: true }),
+    ]);
+    const urls = new Set(sessions.map((s) => s.bridge.url));
+    const tokens = new Set(sessions.map((s) => s.bridge.token));
+    expect(urls.size).toBe(3);
+    expect(tokens.size).toBe(3);
+    for (const s of sessions) expect(s.bridge.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  });
+
+  it("closeAcpSession racing with in-flight getAcpSession does not publish a closed session into activeSessions", async () => {
+    const creating = getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "race-key", isolated: true });
+    const closing = closeAcpSession("race-key");
+    const [first] = await Promise.all([creating, closing]);
+    expect(first.closed).toBe(true);
+    const second = await getAcpSession({ bin: FAKE, cwd: dir, env: process.env, sessionKey: "race-key", isolated: true });
+    expect(second).not.toBe(first);
+    expect(second.closed).toBe(false);
+    await closeAcpSession("race-key");
+  });
+
+  it("recycles an idle ACP session when cwd changes or a previously advertised tool is removed", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const { normalizeContext } = await import("@earendil-works/pi-ai");
+    process.env.STEAK_PI_AGY_TRANSPORT = "acp";
+    const m = makeModel();
+    const cwdA = join(dir, "cwd-a");
+    const cwdB = join(dir, "cwd-b");
+    mkdirSync(cwdA, { recursive: true });
+    mkdirSync(cwdB, { recursive: true });
+    const twoTools = [
+      { name: "read", description: "Read", parameters: { type: "object" } },
+      { name: "bash", description: "Bash", parameters: { type: "object" } },
+    ];
+    const oneTool = [{ name: "read", description: "Read", parameters: { type: "object" } }];
+    const key = "recycle-cwd-tools";
+
+    await drain(streamAgyAcp(m as any, normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }], tools: twoTools as never }) as any, { sessionKey: key, cwd: cwdA, isolated: true }));
+    const s1 = await getAcpSession({ bin: FAKE, cwd: cwdA, env: process.env, sessionKey: key, isolated: true });
+    expect(s1.cwd).toBe(cwdA);
+
+    // Same cwd, tool removed (bash dropped): must recycle session.
+    await drain(streamAgyAcp(m as any, normalizeContext({ messages: [{ role: "user", content: "hi2", timestamp: 2 }], tools: oneTool as never }) as any, { sessionKey: key, cwd: cwdA, isolated: true }));
+    const s2 = await getAcpSession({ bin: FAKE, cwd: cwdA, env: process.env, sessionKey: key, isolated: true });
+    expect(s2).not.toBe(s1);
+    expect(s1.closed).toBe(true);
+
+    // Different cwd: must recycle session.
+    await drain(streamAgyAcp(m as any, normalizeContext({ messages: [{ role: "user", content: "hi3", timestamp: 3 }], tools: oneTool as never }) as any, { sessionKey: key, cwd: cwdB, isolated: true }));
+    const s3 = await getAcpSession({ bin: FAKE, cwd: cwdB, env: process.env, sessionKey: key, isolated: true });
+    expect(s3).not.toBe(s2);
+    expect(s2.closed).toBe(true);
+    expect(s3.cwd).toBe(cwdB);
+  });
+});

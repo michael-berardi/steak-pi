@@ -11,6 +11,7 @@ export class AcpRpcError extends Error {
 }
 
 interface Pending {
+  method: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   touch?: () => void;
@@ -75,7 +76,7 @@ export function createJsonRpcPeer(options: {
       const request = pending.get(message.id);
       if (!request) return;
       pending.delete(message.id);
-      if (message.error) request.reject(new AcpRpcError(String(message.method ?? "response"), message.error as RpcErrorObject));
+      if (message.error) request.reject(new AcpRpcError(request.method, message.error as RpcErrorObject));
       else request.resolve(message.result);
       return;
     }
@@ -139,6 +140,7 @@ export function createJsonRpcPeer(options: {
           timer.unref();
         };
         pending.set(id, {
+          method,
           resolve: (value) => settle(() => resolve(value as T)),
           reject: (error) => settle(() => reject(error)),
           touch: requestOptions.idle ? arm : undefined,

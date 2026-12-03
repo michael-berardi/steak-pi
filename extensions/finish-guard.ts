@@ -31,7 +31,9 @@ export default function finishGuardExtension(pi: ExtensionAPI): void {
 
   // One backward pass from the branch tip, stopping once the last operator message and the latest todo
   // state are both found. Runs when a session becomes active, never at settle.
-  const seed = (entries: readonly unknown[] | undefined) => {
+  // A forked session copies its parent's history, but the todo tool keys plans by session, so a fork
+  // starts with an empty plan. Only todo results owned by this session (or unowned legacy ones) count.
+  const seed = (entries: readonly unknown[] | undefined, sessionId?: string) => {
     reset();
     if (!entries) return;
     let needUser = true;
@@ -52,15 +54,17 @@ export default function finishGuardExtension(pi: ExtensionAPI): void {
           const text = textOf(message.content);
           if (text.trim()) finalText = text;
         }
-      } else if (message.role === "toolResult" && message.toolName === "todo" && needTodo) {
+      } else if (message.role === "toolResult" && message.toolName === "todo" && needTodo && !message.isError) {
+        const owner = message.details?.ownerSessionId;
+        if (sessionId && typeof owner === "string" && owner && owner !== sessionId) { needTodo = false; continue; }
         const found = todosOfPhases(message.details?.state?.phases);
         if (found) { todos = found; needTodo = false; }
       }
     }
   };
 
-  const reseed = (_event: unknown, ctx: { sessionManager?: { getBranch?: () => unknown[] } }) => {
-    try { seed(ctx.sessionManager?.getBranch?.()); } catch { reset(); } // an unreadable session never traps the agent
+  const reseed = (_event: unknown, ctx: { sessionManager?: { getBranch?: () => unknown[]; getSessionId?: () => string } }) => {
+    try { seed(ctx.sessionManager?.getBranch?.(), ctx.sessionManager?.getSessionId?.()); } catch { reset(); } // an unreadable session never traps the agent
   };
 
   pi.on("session_start", (event, ctx) => {

@@ -287,6 +287,28 @@ export class RelayBroker {
     return () => { listeners.delete(callback); if (!listeners.size) run.observers.delete(peerId); };
   }
 
+  /** Return the oldest unread mailbox message with seq > afterSeq without consuming it (honoring the pending delivery barrier). */
+  peekMailbox(runId: string, peerId: string, afterSeq = 0): RelayEnvelope | undefined {
+    const run = this.runs.get(runId);
+    if (!run || !run.peerSet.has(peerId)) return undefined;
+    const mailbox = run.mailboxes.get(peerId)!;
+    const pending = run.pending.get(peerId)!;
+    const barrier = pending.length > 0 ? Math.min(...pending.map((message) => message.seq)) : Infinity;
+    return mailbox.find((message) => message.seq > afterSeq && message.seq < barrier);
+  }
+
+  private notifyObservers(run: RelayRun, peerId: string, envelope: RelayEnvelope): void {
+    const listeners = run.observers.get(peerId);
+    if (!listeners || listeners.size === 0) return;
+    for (const listener of [...listeners]) {
+      try {
+        listener(envelope);
+      } catch {
+        // Observers are advisory; a throwing listener must never break relay delivery.
+      }
+    }
+  }
+
   listPeers(runId: string): string[] {
     return [...(this.runs.get(runId)?.peers ?? [])];
   }
@@ -315,7 +337,9 @@ export class RelayBroker {
       return reject("body_too_large", `relay body exceeds ${this.bodyLimit} characters`);
     }
     const kind = input.kind ?? "message";
-    if (!KINDS.has(kind)) return reject("invalid_kind", `invalid relay kind: ${String(kind)}`);
+    if (!KINDS.has(kind)) {
+      return reject("invalid_kind", `invalid relay kind: ${String(kind)}; valid kinds: message, request, reply, status`);
+    }
     if (typeof input.to !== "string" || input.to.length === 0) {
       return reject("invalid_target", "relay target must be a non-empty string");
     }
@@ -327,14 +351,18 @@ export class RelayBroker {
       if (recipients.length === 0) return reject("no_recipients", "broadcast has no other peers");
     } else {
       if (!run.peerSet.has(input.to)) {
-        return reject("invalid_target", `unknown relay target: ${input.to}`);
+        const others = run.peers.filter((peerId) => peerId !== senderId);
+        const hint = others.length > 0
+          ? `; valid targets: ${others.slice(0, 12).join(", ")}${others.length > 12 ? ", …" : ""}, or ${RUN_BROADCAST_TARGET}`
+          : "; no other peers exist in this run";
+        return reject("invalid_target", `unknown relay target: ${input.to}${hint}`);
       }
       recipients = [input.to];
     }
 
     if (kind === "reply") {
       if (typeof input.replyTo !== "string" || input.replyTo.length === 0) {
-        return reject("invalid_reply", "relay replies require a request ID");
+        return reject("invalid_reply", "relay replies require replyTo with the exact request envelope ID");
       }
       const request = run.requests.get(input.replyTo);
       if (!request || recipients.length !== 1 || request.from !== recipients[0] || request.to !== senderId) {
@@ -351,7 +379,7 @@ export class RelayBroker {
       const reserved = (run.mailboxes.get(recipient)?.length ?? this.mailboxLimit)
         + (run.pending.get(recipient)?.length ?? this.mailboxLimit);
       if (reserved >= this.mailboxLimit) {
-        return reject("mailbox_full", `relay mailbox is full: ${recipient}`);
+        return reject("mailbox_full", `relay mailbox is full (${this.mailboxLimit} unread messages): ${recipient}`);
       }
     }
 
@@ -420,13 +448,14 @@ export class RelayBroker {
           if (outcome === false) {
             mailbox.push(envelope);
             mailbox.sort((a, b) => a.seq - b.seq);
+            this.notifyObservers(run, recipient, envelope);
           }
         };
         void Promise.resolve(pending).then(settle, () => settle(false));
       } else {
         run.mailboxes.get(recipient)!.push(envelope);
         queued += 1;
-        for (const listener of run.observers.get(recipient) ?? []) listener(envelope);
+        this.notifyObservers(run, recipient, envelope);
       }
     }
 

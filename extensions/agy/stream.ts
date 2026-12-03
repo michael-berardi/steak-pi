@@ -124,7 +124,8 @@ export function streamAgy(
         const err = cleanAgyText(run.stderr.split("\n").filter((l) => l.trim()).slice(-2).join(" "), 300);
         if (run.code === 0) throw new AgyError("protocol", "agy exited without a result event; its stream-json output was not as documented");
         const named = errorFromResult(run.stderr, model.id);
-        throw named.kind === "failed" ? new AgyError("failed", `agy exited with code ${run.code} and no result${err ? `: ${err}` : ""}`) : named;
+        const exitDesc = run.signal ? `signal ${run.signal}` : `code ${run.code}`;
+        throw named.kind === "failed" ? new AgyError("failed", `agy exited with ${exitDesc} and no result${err ? `: ${err}` : ""}`) : named;
       }
       const id = (result.conversation_id as string) || conversationId;
       if (id) output.responseId = id;

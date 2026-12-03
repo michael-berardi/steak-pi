@@ -37,15 +37,23 @@ export interface TodoState {
 export class TodoError extends Error {}
 
 function findItem(state: TodoState, task: string): { phase: TodoPhase; index: number } | null {
+  const exact: { phase: TodoPhase; index: number }[] = [];
   for (const phase of state.phases) {
-    const index = phase.items.findIndex((item) => item.content === task);
-    if (index >= 0) return { phase, index };
+    phase.items.forEach((item, index) => {
+      if (item.content === task || item.content.trim() === task) exact.push({ phase, index });
+    });
+  }
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) {
+    throw new TodoError(`ambiguous task: ${task} (duplicate task names exist; target by phase)`);
   }
   // Unique prefix match.
   const matches: { phase: TodoPhase; index: number }[] = [];
   for (const phase of state.phases) {
     phase.items.forEach((item, index) => {
-      if (item.content.startsWith(task)) matches.push({ phase, index });
+      if (item.content.startsWith(task) || item.content.trim().startsWith(task)) {
+        matches.push({ phase, index });
+      }
     });
   }
   if (matches.length === 1) return matches[0];
@@ -54,7 +62,9 @@ function findItem(state: TodoState, task: string): { phase: TodoPhase; index: nu
 }
 
 function findPhase(state: TodoState, name: string): TodoPhase | null {
-  return state.phases.find((phase) => phase.name === name) ?? null;
+  return state.phases.find((phase) => phase.name === name)
+    ?? state.phases.find((phase) => phase.name.trim() === name)
+    ?? null;
 }
 
 /** Resolve a task, or fail closed; never falls back to a phase name. */
@@ -64,11 +74,20 @@ function resolveTask(state: TodoState, task: string): { phase: TodoPhase; index:
   return hit;
 }
 
-/** A non-empty string selector; blank/non-string is absent/ambiguous-to-caller. */
+/** A non-empty trimmed string selector; blank/nullish is absent. */
 function selector(value: unknown, label: "task" | "phase"): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string") throw new TodoError(`${label} must be a string`);
-  return value.trim() ? value : undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+/** Validate and normalize a block reason into a single line, or undefined when absent/blank. */
+function normalizeReason(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new TodoError("block reason must be a string");
+  const normalized = value.replace(/\s+/g, " ").trim();
+  return normalized ? normalized : undefined;
 }
 
 /** Auto-promote the earliest pending item when nothing is active. */
@@ -81,6 +100,7 @@ function promoteNext(state: TodoState): TodoState {
     const next = phase.items.find((item) => item.status === "pending");
     if (next) {
       next.status = "in_progress";
+      delete next.reason;
       return state;
     }
   }
@@ -90,6 +110,7 @@ function promoteNext(state: TodoState): TodoState {
 function completePhase(phase: TodoPhase): void {
   phase.items.forEach((item) => {
     if (item.status !== "done") item.status = "done";
+    delete item.reason;
   });
 }
 
@@ -110,6 +131,7 @@ const STATUS_MARK: Record<TodoStatus, string> = {
 export function render(state: TodoState): string {
   const all = state.phases.flatMap((phase) => phase.items);
   const done = all.filter((item) => item.status === "done").length;
+  const blocked = all.filter((item) => item.status === "blocked").length;
   const lines: string[] = [];
   if (all.length === 0) {
     lines.push("Todo list is empty. Use init with a phased list.");
@@ -124,7 +146,7 @@ export function render(state: TodoState): string {
       lines.push(`   ${STATUS_MARK[item.status]} ${item.content}${suffix}`);
     }
   });
-  lines.push(`Overall: ${done}/${all.length} done.`);
+  lines.push(`Overall: ${done}/${all.length} done${blocked > 0 ? ` (${blocked} blocked)` : ""}.`);
   return lines.join("\n");
 }
 
@@ -161,25 +183,26 @@ interface LooseOp {
 }
 
 export function applyOp(state: TodoState, op: TodoOp): { state: TodoState; output: string } {
+  if (!op || typeof op !== "object") {
+    throw new TodoError("todo op must be an object");
+  }
   const loose = op as LooseOp;
   if (BULK_OPS.has(loose.op) && loose.items !== undefined) {
     if (!Array.isArray(loose.items) || loose.items.some((item) => typeof item !== "string")) {
       throw new TodoError(`${loose.op} items must be an array of task names`);
     }
-    if (loose.reason !== undefined && typeof loose.reason !== "string") {
-      throw new TodoError("block reason must be a string");
-    }
+    const reason = normalizeReason(loose.reason);
     const task = selector(loose.task, "task");
     const phase = selector(loose.phase, "phase");
-    const items = loose.items as string[];
+    const items = (loose.items as string[]).map((item) => item.trim());
     if (items.length > 0) {
       if (task !== undefined || phase !== undefined) {
         throw new TodoError(`${loose.op} cannot combine items with task or phase`);
       }
-      if (items.some((item) => !item.trim())) {
+      if (items.some((item) => !item)) {
         throw new TodoError(`${loose.op} items must be non-empty task names`);
       }
-      return applyBulkOp(state, { op: loose.op as TodoBulkOp["op"], items, reason: loose.reason });
+      return applyBulkOp(state, { op: loose.op as TodoBulkOp["op"], items, reason });
     }
     if (task === undefined && phase === undefined) {
       throw new TodoError(`${loose.op} requires a non-empty items list or a task/phase`);
@@ -215,7 +238,10 @@ function applyBulkStart(state: TodoState, tasks: string[]): void {
       if (item.status === "in_progress" && !active.has(item)) item.status = "pending";
     }
   }
-  for (const item of active) item.status = "in_progress";
+  for (const item of active) {
+    item.status = "in_progress";
+    delete item.reason;
+  }
 }
 
 function applyBulkStep(
@@ -229,6 +255,7 @@ function applyBulkStep(
   switch (op) {
     case "done":
       item.status = "done";
+      delete item.reason;
       return;
     case "drop":
     case "rm":
@@ -237,13 +264,17 @@ function applyBulkStep(
     case "block":
       item.status = "blocked";
       if (reason) item.reason = reason;
+      else delete item.reason;
       return;
     case "unblock":
+      if (item.status !== "blocked") {
+        throw new TodoError(`task is not blocked: ${item.content} (status: ${item.status})`);
+      }
       item.status = "pending";
       delete item.reason;
       return;
     default:
-      throw new TodoError("unsupported bulk op");
+      throw new TodoError(`unsupported bulk op: ${String(op)}`);
   }
 }
 
@@ -251,6 +282,8 @@ function validateInitList(list: unknown): { phase: string; items: string[] }[] {
   if (!Array.isArray(list) || list.length === 0) {
     throw new TodoError("init requires a non-empty list of phases");
   }
+  const seenPhases = new Set<string>();
+  const seenTasks = new Set<string>();
   return list.map((entry, index) => {
     const candidate = entry as { phase?: unknown; items?: unknown } | null;
     const phase = candidate?.phase;
@@ -258,7 +291,25 @@ function validateInitList(list: unknown): { phase: string; items: string[] }[] {
     if (typeof phase !== "string" || !Array.isArray(items) || items.some((item) => typeof item !== "string")) {
       throw new TodoError(`init phase ${index + 1} must have a string name and string items`);
     }
-    return { phase, items: items as string[] };
+    const trimmedPhase = phase.trim();
+    if (!trimmedPhase) {
+      throw new TodoError(`init phase ${index + 1} must have a non-empty phase name`);
+    }
+    if (seenPhases.has(trimmedPhase)) {
+      throw new TodoError(`init contains duplicate phase name: ${trimmedPhase}`);
+    }
+    seenPhases.add(trimmedPhase);
+    const trimmedItems = (items as string[]).map((item) => item.trim());
+    if (trimmedItems.some((item) => !item)) {
+      throw new TodoError(`init phase ${index + 1} items must be non-empty strings`);
+    }
+    for (const content of trimmedItems) {
+      if (seenTasks.has(content)) {
+        throw new TodoError(`duplicate task name: ${content} — task names must be unique across the plan`);
+      }
+      seenTasks.add(content);
+    }
+    return { phase: trimmedPhase, items: trimmedItems };
   });
 }
 
@@ -267,19 +318,21 @@ function samePlan(state: TodoState, list: { phase: string; items: string[] }[]):
   if (state.phases.length !== list.length) return false;
   return state.phases.every((phase, index) => {
     const entry = list[index];
-    return entry.phase === phase.name
+    return entry.phase === phase.name.trim()
       && entry.items.length === phase.items.length
-      && entry.items.every((content, itemIndex) => content === phase.items[itemIndex].content);
+      && entry.items.every((content, itemIndex) => content === phase.items[itemIndex].content.trim());
   });
 }
 
 function applySingleOp(state: TodoState, op: TodoSingleOp): { state: TodoState; output: string } {
+  const loose = op as LooseOp;
   switch (op.op) {
     case "init": {
       const list = validateInitList(op.list);
       if (samePlan(state, list)) {
         // Repeated identical init is idempotent: finished work stays finished.
-        return { state, output: render(state) };
+        const copy = structuredClone(state);
+        return { state: copy, output: render(copy) };
       }
       const phases = list.map((entry) => ({
         name: entry.phase,
@@ -290,19 +343,29 @@ function applySingleOp(state: TodoState, op: TodoSingleOp): { state: TodoState; 
     }
     case "start": {
       const task = selector(op.task, "task");
+      const phaseName = selector(loose.phase, "phase");
+      if (task !== undefined && phaseName !== undefined) {
+        throw new TodoError("start cannot combine task and phase");
+      }
+      if (phaseName !== undefined) {
+        throw new TodoError("start targets tasks only, not a phase");
+      }
       if (!task) throw new TodoError("start requires a task");
-      const hit = resolveTask(state, task);
+      const next = structuredClone(state);
+      const hit = resolveTask(next, task);
       // An explicit start is the operator's choice: it becomes the single
       // in_progress item regardless of phase order.
-      state.phases.forEach((phase) => {
+      next.phases.forEach((phase) => {
         phase.items.forEach((item, index) => {
           if (item.status === "in_progress" && !(phase === hit.phase && index === hit.index)) {
             item.status = "pending";
           }
         });
       });
-      hit.phase.items[hit.index].status = "in_progress";
-      return { state, output: render(state) };
+      const item = hit.phase.items[hit.index];
+      item.status = "in_progress";
+      delete item.reason;
+      return { state: next, output: render(next) };
     }
     case "done": {
       const task = selector(op.task, "task");
@@ -310,24 +373,26 @@ function applySingleOp(state: TodoState, op: TodoSingleOp): { state: TodoState; 
       if (task !== undefined && phaseName !== undefined) {
         throw new TodoError("done cannot combine task and phase");
       }
+      const next = structuredClone(state);
       if (phaseName) {
-        const phase = findPhase(state, phaseName);
+        const phase = findPhase(next, phaseName);
         if (!phase) throw new TodoError(`unknown phase: ${phaseName}`);
         completePhase(phase);
       } else if (task) {
-        const hit = findItem(state, task);
+        const hit = findItem(next, task);
         if (hit) {
           hit.phase.items[hit.index].status = "done";
+          delete hit.phase.items[hit.index].reason;
         } else {
           // Compact interface: a task naming a whole phase completes it.
-          const phase = findPhase(state, task);
+          const phase = findPhase(next, task);
           if (!phase) throw new TodoError(`unknown task: ${task}`);
           completePhase(phase);
         }
       } else {
         throw new TodoError("done requires task or phase");
       }
-      const next = promoteNext(state);
+      promoteNext(next);
       return { state: next, output: render(next) };
     }
     case "drop":
@@ -337,55 +402,101 @@ function applySingleOp(state: TodoState, op: TodoSingleOp): { state: TodoState; 
       if (task !== undefined && phaseName !== undefined) {
         throw new TodoError(`${op.op} cannot combine task and phase`);
       }
+      const next = structuredClone(state);
       if (phaseName) {
-        const index = state.phases.findIndex((phase) => phase.name === phaseName);
+        const index = next.phases.findIndex((phase) => phase.name === phaseName || phase.name.trim() === phaseName);
         if (index < 0) throw new TodoError(`unknown phase: ${phaseName}`);
-        state.phases.splice(index, 1);
+        next.phases.splice(index, 1);
       } else if (task) {
-        const hit = findItem(state, task);
+        const hit = findItem(next, task);
         if (hit) {
           hit.phase.items.splice(hit.index, 1);
         } else {
-          const phase = findPhase(state, task);
+          const phase = findPhase(next, task);
           if (!phase) throw new TodoError(`unknown task: ${task}`);
-          state.phases.splice(state.phases.indexOf(phase), 1);
+          next.phases.splice(next.phases.indexOf(phase), 1);
         }
       } else {
         throw new TodoError(`${op.op} requires task or phase`);
       }
-      const next = promoteNext(state);
+      promoteNext(next);
       return { state: next, output: render(next) };
     }
     case "block": {
       const task = selector(op.task, "task");
+      const phaseName = selector(loose.phase, "phase");
+      if (task !== undefined && phaseName !== undefined) {
+        throw new TodoError("block cannot combine task and phase");
+      }
+      if (phaseName !== undefined) {
+        throw new TodoError("block targets tasks only, not a phase");
+      }
       if (!task) throw new TodoError("block requires a task");
-      const hit = resolveTask(state, task);
-      hit.phase.items[hit.index].status = "blocked";
-      if (op.reason) hit.phase.items[hit.index].reason = op.reason;
-      const next = promoteNext(state);
+      const reason = normalizeReason(op.reason);
+      const next = structuredClone(state);
+      const hit = resolveTask(next, task);
+      const item = hit.phase.items[hit.index];
+      item.status = "blocked";
+      if (reason) item.reason = reason;
+      else delete item.reason;
+      promoteNext(next);
       return { state: next, output: render(next) };
     }
     case "unblock": {
       const task = selector(op.task, "task");
+      const phaseName = selector(loose.phase, "phase");
+      if (task !== undefined && phaseName !== undefined) {
+        throw new TodoError("unblock cannot combine task and phase");
+      }
+      if (phaseName !== undefined) {
+        throw new TodoError("unblock targets tasks only, not a phase");
+      }
       if (!task) throw new TodoError("unblock requires a task");
-      const hit = resolveTask(state, task);
-      hit.phase.items[hit.index].status = "pending";
-      delete hit.phase.items[hit.index].reason;
-      const next = promoteNext(state);
+      const next = structuredClone(state);
+      const hit = resolveTask(next, task);
+      const item = hit.phase.items[hit.index];
+      if (item.status !== "blocked") {
+        throw new TodoError(`task is not blocked: ${item.content} (status: ${item.status})`);
+      }
+      item.status = "pending";
+      delete item.reason;
+      promoteNext(next);
       return { state: next, output: render(next) };
     }
     case "append": {
-      const phase = findPhase(state, op.phase);
-      if (!phase) throw new TodoError(`unknown phase: ${op.phase}`);
-      for (const content of op.items) {
+      const phaseName = selector(op.phase, "phase");
+      if (!phaseName) throw new TodoError("append requires a phase");
+      if (!Array.isArray(op.items) || op.items.length === 0) {
+        const hint = loose.task !== undefined ? " (pass items: [...], not task)" : "";
+        throw new TodoError(`append requires a non-empty items array${hint}`);
+      }
+      if (op.items.some((item) => typeof item !== "string" || !item.trim())) {
+        throw new TodoError("append items must be non-empty strings");
+      }
+      const next = structuredClone(state);
+      const phase = findPhase(next, phaseName);
+      if (!phase) throw new TodoError(`unknown phase: ${phaseName}`);
+      const seenTasks = new Set(
+        next.phases.flatMap((entry) => entry.items.map((item) => item.content.trim())),
+      );
+      for (const rawContent of op.items) {
+        const content = rawContent.trim();
+        if (seenTasks.has(content)) {
+          throw new TodoError(`duplicate task name: ${content} — task names must be unique across the plan`);
+        }
+        seenTasks.add(content);
         phase.items.push({ content, status: "pending" });
       }
-      const next = promoteNext(state);
+      promoteNext(next);
       return { state: next, output: render(next) };
     }
-    case "view":
-      return { state, output: render(state) };
+    case "view": {
+      const copy = structuredClone(state);
+      return { state: copy, output: render(copy) };
+    }
     default:
-      throw new TodoError("unsupported op");
+      throw new TodoError(
+        `unsupported op: ${String(loose.op)} (expected one of: init, start, done, drop, block, unblock, append, rm, view)`,
+      );
   }
 }

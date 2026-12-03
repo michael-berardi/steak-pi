@@ -392,6 +392,42 @@ describe("MachineSlots", () => {
     expect(slots.inspect("zai").providerBucket.held).toBe(0);
   });
 
+  it("does not double-book global when provider is 'global' and normalizes empty provider names", async () => {
+    const { dir, slots } = fixture(1, 1);
+    const releaseGlobal = await slots.acquire("global", undefined, 0);
+    expect(slots.heldCount("global", 1)).toBe(1);
+    await expect(slots.acquire("other", undefined, 0)).rejects.toThrow(/exhausted/);
+    releaseGlobal();
+    expect(slots.heldCount("global", 1)).toBe(0);
+
+    const releaseEmpty = await slots.acquire("", undefined, 0);
+    expect(existsSync(lockPath(dir, "default", 0))).toBe(true);
+    expect(existsSync(lockPath(dir, "global", 0))).toBe(true);
+    releaseEmpty();
+    expect(existsSync(lockPath(dir, "default", 0))).toBe(false);
+    expect(existsSync(lockPath(dir, "global", 0))).toBe(false);
+  });
+
+  it("sweeps provably dead queue tickets and choosing doorways automatically", async () => {
+    const { dir, slots } = fixture(1, 1);
+    mkdirSync(join(dir, ".waiters"), { recursive: true });
+    mkdirSync(join(dir, ".admission"), { recursive: true });
+    const waiterNonce = "11111111-1111-4111-8111-111111111111";
+    const doorwayNonce = "22222222-2222-4222-8222-222222222222";
+    writeFileSync(
+      join(dir, ".waiters", `1-${waiterNonce}.ticket`),
+      JSON.stringify({ pid: DEAD_PID, born: 1, nonce: waiterNonce, request: { bucket: "zai", providerCap: 1, globalCap: 1 } }),
+    );
+    writeFileSync(
+      join(dir, ".admission", `${doorwayNonce}.choosing`),
+      JSON.stringify({ pid: DEAD_PID, born: 1, nonce: doorwayNonce }),
+    );
+    const release = await slots.acquire("zai", undefined, 0);
+    expect(readdirSync(join(dir, ".waiters"))).toEqual([]);
+    expect(readdirSync(join(dir, ".admission"))).toEqual([]);
+    release();
+  });
+
   it("uses the env-overridable default slot directory", () => {
     const previous = process.env.STEAK_PI_USAP_SLOT_DIR;
     process.env.STEAK_PI_USAP_SLOT_DIR = "/tmp/steak-pi-slots-test";

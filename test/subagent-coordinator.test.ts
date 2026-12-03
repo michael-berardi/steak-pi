@@ -861,5 +861,41 @@ describe("content-filter refusal at the classed-run boundary", () => {
     expect(settled.tasks[0].routeFallbacks?.[0]).not.toMatch(/content-filter/);
     await coordinator.shutdown();
   });
+  it("rejects duplicate task IDs before creating git worktrees", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const root = mkdtempSync(join(tmpdir(), "usap-coord-dup-"));
+    const repo = join(root, "repo");
+    const wtRoot = join(root, "worktrees");
+    mkdirSync(repo, { recursive: true });
+    try {
+      execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "ignore" });
+      writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+      execFileSync("git", ["add", "a.ts"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "ignore" });
+
+      const coordinator = new Coordinator(async () => ({ state: "done", output: "ok", turns: 1, usage: usage(1) }), {
+        scheduler: new Scheduler(2),
+        worktreeRoot: wtRoot,
+      });
+      const dupRun = run("dup-wt", 2, 2);
+      dupRun.cwd = repo;
+      dupRun.workspace = "worktree";
+      dupRun.tasks[0].mayEdit = true;
+      dupRun.tasks[0].ownedPaths = [join(repo, "a.ts")];
+      dupRun.tasks[1].id = dupRun.tasks[0].id;
+      dupRun.tasks[1].mayEdit = true;
+      dupRun.tasks[1].ownedPaths = [join(repo, "a.ts")];
+      expect(() => coordinator.start(dupRun)).toThrow(/duplicate task IDs/);
+      expect(existsSync(wtRoot) ? readdirSync(wtRoot) : []).toEqual([]);
+      await coordinator.shutdown();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 type WorkerRunContextReply = import("../src/subagents/types.ts").WorkerRunContext["reply"];

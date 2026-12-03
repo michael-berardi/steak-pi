@@ -63,6 +63,7 @@ const STATUS_TONE: Record<TodoStatus, TodoTone> = {
 };
 
 const MIN_WIDTH = 6;
+const MIN_WRAP_WIDTH = 8;
 const MIN_FRAME_WIDTH = 24;
 const NARROW_WIDTH = 40;
 const DEFAULT_MAX_ROWS = 14;
@@ -117,7 +118,7 @@ function phaseProgress(phase: TodoPhase): { done: number; total: number } {
   };
 }
 
-/** Phase holding the active task, else the first phase with open work. */
+/** Phase holding the active task, else the first open phase, else the last non-empty phase. */
 function activePhaseIndex(phases: TodoPhase[]): number {
   const active = phases.findIndex((phase) =>
     phase.items.some((item) => item.status === "in_progress"));
@@ -125,6 +126,9 @@ function activePhaseIndex(phases: TodoPhase[]): number {
   const open = phases.findIndex((phase) =>
     phase.items.some((item) => item.status !== "done"));
   if (open >= 0) return open;
+  for (let index = phases.length - 1; index >= 0; index--) {
+    if (phases[index].items.length > 0) return index;
+  }
   return Math.max(0, phases.length - 1);
 }
 
@@ -179,12 +183,14 @@ function paintRow(row: Row, inner: number, theme?: TodoPanelTheme): string[] {
   }
   const leadWidth = visibleWidth(lead);
   const available = inner - row.indent - leadWidth;
-  if (available < 2 || !body) {
+  if (available < MIN_WRAP_WIDTH || !body) {
     return [visibleWidth(flat) > inner ? truncateToWidth(flat, Math.max(1, inner), "…") : flat];
   }
   const hanging = " ".repeat(Math.max(0, row.indent + leadWidth));
-  return wrapTextWithAnsi(body, available).map((line, index) =>
-    (index === 0 ? indent + lead : hanging) + line);
+  return wrapTextWithAnsi(body, available).map((line, index) => {
+    const combined = (index === 0 ? indent + lead : hanging) + line;
+    return visibleWidth(combined) > inner ? truncateToWidth(combined, Math.max(1, inner), "…") : combined;
+  });
 }
 
 function taskRow(item: TodoItem): Row {
@@ -227,7 +233,11 @@ export function renderTodoPanelLines(
   if (inner < 4) return [];
 
   const narrow = width < NARROW_WIDTH;
-  const maxRows = Math.max(3, Math.floor(options?.maxRows ?? (narrow ? DEFAULT_MAX_ROWS_NARROW : DEFAULT_MAX_ROWS)));
+  const defaultMaxRows = narrow ? DEFAULT_MAX_ROWS_NARROW : DEFAULT_MAX_ROWS;
+  const maxRows = Math.max(
+    3,
+    Math.floor(Number.isFinite(options?.maxRows) ? options!.maxRows! : defaultMaxRows),
+  );
   const stats = todoPanelStats(state);
   // Keep every phase, including ones whose items were all removed or completed:
   // dropping them would renumber the phases below and hide recorded counts, and

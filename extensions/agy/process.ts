@@ -5,6 +5,24 @@ import { AgyError, cleanAgyText, missingMessage } from "./errors.ts";
 export const BIN_ENV = "STEAK_PI_AGY_BIN";
 export const agyBin = (env: Record<string, string | undefined> = process.env) => env[BIN_ENV]?.trim() || "agy";
 
+/** Host-app variables that belong to the host terminal process only; no agy child may inherit them. */
+export const AGY_HOST_ONLY_ENV = [
+  "ULTRATERM_UI_TRANSCRIPT_FILE",
+  "ULTRATERM_UI_SESSION_ID",
+  "ULTRATERM_MAIN_SCREEN",
+] as const;
+
+/** Return a copy of `env` without host-only terminal transcript variables. */
+export function sanitizeAgyEnv(env: Record<string, string | undefined> = process.env): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if ((AGY_HOST_ONLY_ENV as readonly string[]).includes(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 const live = new Set<ChildProcess>();
 const posix = process.platform !== "win32";
 
@@ -31,8 +49,14 @@ if (posix) {
 }
 
 /** A long-lived agy child (ACP) gets the same group tracking and exit cleanup as a headless turn. */
-export function spawnAgyChild(args: string[], cwd: string, env: Record<string, string | undefined> = process.env): ChildProcess {
-  const child = spawn(agyBin(env), args, { cwd, env: env as NodeJS.ProcessEnv, stdio: ["pipe", "pipe", "pipe"], detached: posix });
+export function spawnAgyChild(
+  args: string[],
+  cwd: string,
+  env: Record<string, string | undefined> = process.env,
+  binOverride?: string,
+): ChildProcess {
+  const bin = binOverride?.trim() || agyBin(env);
+  const child = spawn(bin, args, { cwd, env: sanitizeAgyEnv(env), stdio: ["pipe", "pipe", "pipe"], detached: posix });
   live.add(child);
   child.once("exit", () => live.delete(child));
   child.once("error", () => live.delete(child));
@@ -40,7 +64,18 @@ export function spawnAgyChild(args: string[], cwd: string, env: Record<string, s
 }
 
 const exited = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const waitWithCleanup = (done: Promise<void>, ms: number): Promise<boolean> => new Promise((resolve) => {
+  let settled = false;
+  const finish = (value: boolean) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve(value);
+  };
+  const timer = setTimeout(() => finish(false), ms);
+  timer.unref?.();
+  void done.then(() => finish(true));
+});
 
 /** Stop a child: SIGINT first so agy records INTERRUPTED, then SIGTERM, then SIGKILL, each bounded. Resolves once it has exited. */
 export async function stopChild(child: ChildProcess, graceMs = 3_000): Promise<void> {
@@ -48,14 +83,15 @@ export async function stopChild(child: ChildProcess, graceMs = 3_000): Promise<v
   const done = new Promise<void>((resolve) => child.once("exit", () => resolve()));
   signalGroup(child, "SIGINT");
   for (const [signal, wait] of [["SIGTERM", graceMs], ["SIGKILL", 2_000]] as const) {
-    const finished = await Promise.race([done.then(() => true), sleep(wait).then(() => false)]);
+    const finished = await waitWithCleanup(done, wait);
     if (finished || exited(child)) return;
     signalGroup(child, signal);
   }
-  await Promise.race([done, sleep(2_000)]);
+  await waitWithCleanup(done, 2_000);
 }
 
 export interface RunOptions {
+  bin?: string;
   args: string[];
   cwd: string;
   env?: Record<string, string | undefined>;
@@ -66,7 +102,15 @@ export interface RunOptions {
   input?: string;
 }
 
-export interface RunResult { code: number | null; stdout: string; stderr: string; timedOut: boolean; aborted: boolean; signedOut: boolean }
+export interface RunResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+  signedOut: boolean;
+}
 
 /** Signed out, agy prints this and then waits a minute for a browser sign-in nobody can do from here. */
 const SIGNED_OUT_STDERR = /Authentication required/i;
@@ -76,9 +120,9 @@ export const SIGNED_OUT_GRACE_MS = 1_500;
 /** Run agy to completion, delivering stdout line by line. Rejects with a named error only when agy cannot start. */
 export function runAgy(options: RunOptions): Promise<RunResult> {
   const env = options.env ?? process.env;
-  const bin = agyBin(env);
+  const bin = options.bin?.trim() || agyBin(env);
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, options.args, { cwd: options.cwd, env: env as NodeJS.ProcessEnv, stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"], detached: posix });
+    const child = spawn(bin, options.args, { cwd: options.cwd, env: sanitizeAgyEnv(env), stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"], detached: posix });
     live.add(child);
     let stdout = "", stderr = "", pending = "", timedOut = false, aborted = false, signedOut = false, stopping: Promise<void> | undefined;
     let authTimer: NodeJS.Timeout | undefined;
@@ -115,7 +159,7 @@ export function runAgy(options: RunOptions): Promise<RunResult> {
     }
     // Resolve on exit, not close: a tool agy started may hold the pipes open. Kill whatever is left of agy's group, give the
     // pipes a moment to drain, then destroy them so nothing can hang the turn.
-    child.once("exit", (code) => {
+    child.once("exit", (code, sig) => {
       signalGroup(child, "SIGKILL");
       let settled = false;
       const finish = () => {
@@ -125,9 +169,10 @@ export function runAgy(options: RunOptions): Promise<RunResult> {
         child.stdout!.destroy(); child.stderr!.destroy();
         flush(true);
         cleanup();
-        resolve({ code, stdout, stderr, timedOut, aborted, signedOut });
+        resolve({ code, signal: sig, stdout, stderr, timedOut, aborted, signedOut });
       };
       const drain = setTimeout(finish, 500);
+      drain.unref?.();
       child.once("close", finish);
     });
   });

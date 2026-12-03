@@ -7,7 +7,7 @@ export interface CheckpointFailureCause {
   message: string;
 }
 
-const CODES = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EIO", "EROFS", "ENOENT", "EMFILE", "ENFILE", "EEXIST", "USAP_CHECKPOINT_OWNERSHIP"]);
+const CODES = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EIO", "EROFS", "ENOENT", "EMFILE", "ENFILE", "EEXIST", "ELOOP", "EISDIR", "ENOTDIR", "USAP_CHECKPOINT_OWNERSHIP"]);
 const SYSCALLS = new Set(["open", "write", "fsync", "close", "rename", "unlink", "mkdir", "rmdir", "chmod", "fchmod", "stat", "lstat", "read", "scandir"]);
 const NAMES = new Set(["Error", "TypeError", "RangeError", "CheckpointOwnershipError"]);
 export function checkpointFailureCause(error: unknown, stage: string): CheckpointFailureCause {
@@ -19,6 +19,7 @@ export function checkpointFailureCause(error: unknown, stage: string): Checkpoin
     : code === "ENOSPC" ? "No space left on device"
     : code === "EDQUOT" ? "Disk quota exceeded"
     : code === "EACCES" || code === "EPERM" ? "Checkpoint permission denied"
+    : code === "USAP_CHECKPOINT_OWNERSHIP" ? "Checkpoint store is owned by another live host"
     : code === "UNKNOWN" ? "Checkpoint operation failed (private message withheld)" : "Checkpoint filesystem operation failed";
   return { code, syscall: typeof e.syscall === "string" && SYSCALLS.has(e.syscall) ? e.syscall : null,
     stage: stage.replace(/[^a-z-]/g, "").slice(0, 40), name: typeof e.name === "string" && NAMES.has(e.name) ? e.name : "Error", message };

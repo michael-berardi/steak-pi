@@ -738,6 +738,28 @@ describe("B3: intra-wave bounded DAG dependsOn", () => {
     await dshCoord.wait(dshRun.id, "all");
     expect(dshVerifierPrompt).not.toContain("relay=#");
     expect(dshVerifierPrompt).toContain("Author done");
+
+    // agy runs through the native Pi runner with ultraterm_relay read, so it gets `#seq` citations.
+    let agyVerifierPrompt = "";
+    const agyRun = normalizeDispatch({
+      goal: "AGY DAG",
+      harness: "agy",
+      tasks: [
+        { label: "author", task: "Write" },
+        { label: "verifier", task: "Verify", role: "reviewer", dependsOn: ["author"] },
+      ],
+    }, rootTmp, "agy/model-1", "medium");
+    const agyCoord = new SubagentCoordinator(
+      async ({ task }) => {
+        if (task.label === "author") return { state: "done", output: "Author done", turns: 1, usage: emptyUsage() };
+        agyVerifierPrompt = task.task;
+        return { state: "done", output: "Verified", turns: 1, usage: emptyUsage() };
+      },
+      { predecessorRelaySeqs: () => [3] },
+    );
+    agyCoord.start(agyRun);
+    await agyCoord.wait(agyRun.id, "all");
+    expect(agyVerifierPrompt).toContain("relay=#3");
   });
 
   it("cascades clean abort on failed, aborted, and timed-out predecessors, and preserves unfinished dependsOn on hub resume", async () => {

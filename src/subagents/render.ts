@@ -140,18 +140,20 @@ function summary(tasks: RecordLike[]): string {
 }
 function runRows(raw: unknown, expanded: boolean, observedAt: number): Row[] {
   const run = record(raw);
-  const tasks = array(run.tasks).map(record);
+  const tasks = array(run.tasks, 64).map(record);
   const style = stateStyle(sanitize(run.state));
   const rows: Row[] = [{ text: `${style.icon} Subagents · ${summary(tasks)}`, tone: style.tone }];
   if (expanded) {
     if (run.goal) rows.push({ text: sanitize(run.goal), tone: "muted" });
-    rows.push({ text: `${sanitize(run.runId ?? run.id)} · ${sanitize(run.model)}`, tone: "muted" });
+    const runMeta = [sanitize(run.runId ?? run.id), sanitize(run.model)].filter(Boolean).join(" · ");
+    if (runMeta) rows.push({ text: runMeta, tone: "muted" });
   }
   tasks.forEach((task, index) => {
     // Expanded child blocks get a blank separator so consecutive workers do not run together.
     if (expanded && index > 0) rows.push({ text: "" });
     rows.push(taskRow(task, run, observedAt));
     const hints: string[] = [];
+    if (sanitize(task.outcome) === "partial") hints.push(`partial (${stateLabel(task.partialReason || "budget")})`);
     const hops = (Array.isArray(task.routeFallbacks) ? task.routeFallbacks.slice(-4) : []).filter((hop): hop is string => typeof hop === "string" && hop.includes("->"));
     if (hops.length > 0) hints.push(`hop ${sanitize(hops.at(-1))}`);
     const wt = record(task.worktree);
@@ -170,6 +172,9 @@ function runRows(raw: unknown, expanded: boolean, observedAt: number): Row[] {
     if (hints.length > 0) rows.push({ text: `  ${hints.join(" · ")}`, tone: "muted" });
     if (task.error) rows.push({ text: `  ${sanitize(task.error)}`, tone: "error" });
     if (!expanded) return;
+    if (typeof task.partialSummary === "string" && task.partialSummary.trim()) {
+      rows.push({ text: `  retained: ${sanitize(task.partialSummary)}`, tone: "warning" });
+    }
     const successes = count(task.toolSuccesses), failures = count(task.toolErrors);
     const stats = `turns ${count(task.turns)} · ${counted(successes, "tool")} succeeded · ${counted(failures, "error")}`;
     // "  · " marks the stats line; report body is indented one level deeper so headings and
@@ -199,7 +204,7 @@ export function renderSubagentCall(args: unknown, theme?: Theme, context?: Rende
     if (context?.state.usapHasResult) return [];
     const params = record(args);
     if (params.action) return [{ text: `Subagents · ${sanitize(params.action)}${params.runId ? ` · ${sanitize(params.runId)}` : ""}`, tone: "accent" }];
-    const tasks = array(params.tasks);
+    const tasks = array(params.tasks, 64);
     if (tasks.length === 0) {
       // Nothing was dispatched, so never draw an empty-looking "0 assignments" dispatch card. A refused call is
       // spoken for by its result card; arguments still streaming are not wrong yet.
@@ -209,7 +214,8 @@ export function renderSubagentCall(args: unknown, theme?: Theme, context?: Rende
     }
     return [{ text: `Subagents · ${counted(tasks.length, "assignment")}${params.background ? " · background" : ""}`, tone: "accent" },
       ...(params.goal ? [{ text: sanitize(params.goal), tone: "muted" as const }] : []),
-      ...tasks.map((task) => ({ text: `○ ${sanitize(record(task).label) || "Unnamed task"}`, tone: "muted" as const }))];
+      ...tasks.slice(0, 8).map((task) => ({ text: `○ ${sanitize(record(task).label) || "Unnamed task"}`, tone: "muted" as const })),
+      ...(tasks.length > 8 ? [{ text: `+${counted(tasks.length - 8, "more assignment")}`, tone: "muted" as const }] : [])];
   }, theme);
 }
 
@@ -224,12 +230,18 @@ export function renderSubagentLive(runs: unknown[], theme?: Theme, requestRender
     if (!tasks.length) return [];
     const active = tasks.filter(({ task }) => !terminal.has(sanitize(task.state)));
     if (!active.length) return [];
-    const settled = tasks.length - active.length;
-    const queued = active.filter(({ task }) => task.state === "queued").length;
+    const doneCount = tasks.filter(({ task }) => sanitize(task.state) === "done").length;
+    const problemCount = tasks.filter(({ task }) => problem.has(sanitize(task.state))).length;
+    const working = active.filter(({ task }) => sanitize(task.state) !== "queued");
+    const queued = active.filter(({ task }) => sanitize(task.state) === "queued");
+    const ordered = [...working, ...queued];
     const limit = columns < 70 ? 3 : 6;
-    const rows: Row[] = [{ text: `Subagents · ${active.length - queued} working${queued ? ` · ${queued} queued` : ""} · ${settled}/${tasks.length} done`, tone: "accent" }];
-    for (const { task, run } of active.slice(0, limit)) rows.push(taskRow(task, run, Date.now()));
-    if (active.length > limit) rows.push({ text: `+${counted(active.length - limit, "assignment")} · hub status for details`, tone: "muted" });
+    const rows: Row[] = [{
+      text: `Subagents · ${working.length} working${queued.length ? ` · ${queued.length} queued` : ""} · ${doneCount}/${tasks.length} done${problemCount ? ` · ${problemCount} failed` : ""}`,
+      tone: problemCount > 0 ? "warning" : "accent",
+    }];
+    for (const { task, run } of ordered.slice(0, limit)) rows.push(taskRow(task, run, Date.now()));
+    if (ordered.length > limit) rows.push({ text: `+${counted(ordered.length - limit, "assignment")} · hub status for details`, tone: "muted" });
     return rows;
   }, theme);
   return { ...live, dispose() { if (timer !== undefined) clearInterval(timer); } };
@@ -257,9 +269,34 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
   return component(() => {
     const envelope = record(result), details = record(envelope.details), run = record(details.run);
     const failed = envelope.isError === true || context?.isError === true;
+    const relayDetails = record(details.relay);
     let rows: Row[] = [];
-    if (Array.isArray(run.tasks) && (run.runId || run.id)) rows = runRows(run, Boolean(options?.expanded), observedAt);
-    else if (failed) {
+    if ((details.action === "send" || details.action === "redirect") && (relayDetails.ok === false || failed)) {
+      rows.push({ text: `Subagents · ${sanitize(details.action)} rejected`, tone: "error" });
+      const msg = sanitize(relayDetails.message);
+      if (msg) rows.push({ text: msg, tone: "muted" });
+      else {
+        for (const entry of array(envelope.content, 8)) {
+          const text = record(entry).text;
+          if (typeof text === "string") for (const line of text.split(/\r?\n/).slice(0, 8)) rows.push({ text: line, tone: "muted" });
+        }
+      }
+    } else if (details.action === "inbox" && details.relay && typeof details.relay === "object") {
+      const messages = array(relayDetails.messages, options?.expanded ? 40 : 8).map(record);
+      const total = Array.isArray(relayDetails.messages) ? relayDetails.messages.length : 0;
+      rows.push({ text: `Subagents · inbox · ${counted(total, "message")}`, tone: total > 0 ? "accent" : "muted" });
+      for (const msg of messages) {
+        const seqPrefix = typeof msg.seq === "number" ? `#${msg.seq} ` : "";
+        rows.push({ text: `${seqPrefix}${sanitize(msg.from)} → ${sanitize(msg.to)}: ${sanitize(msg.body)}`, tone: "text" });
+      }
+      if (!options?.expanded && total > 8) rows.push({ text: `… +${counted(total - 8, "more message")}`, tone: "muted" });
+      if (total > 0) rows.push({ text: options?.expanded ? "Ctrl+O · collapse inbox" : "Ctrl+O · expand inbox", tone: "muted" });
+    } else if (Array.isArray(run.tasks) && (run.runId || run.id)) {
+      rows = runRows(run, Boolean(options?.expanded), observedAt);
+      if (details.action === "wait" && details.timedOut === true && rows.length > 0) {
+        rows.splice(rows.length - 1, 0, { text: "Wait timed out · workers continue running", tone: "warning" });
+      }
+    } else if (failed) {
       // A refused or thrown call: lead with the verdict (an error first row also tints the border), then the text.
       rows.push({ text: "Subagents · call refused", tone: "error" });
       for (const entry of array(envelope.content, 8)) {
@@ -274,7 +311,7 @@ export function renderSubagentResult(result: unknown, options?: { expanded?: boo
         const item = record(entry);
         const mark = stateStyle(sanitize(item.state)), label = modelLabel(sanitize(record(item.selection).modelId) || item.model);
         const level = sanitize(item.thinkingLevel).toLowerCase();
-        rows.push({ text: "", tone: mark.tone, cells: { icon: mark.icon, name: `${sanitize(item.runId ?? item.id)} · ${summary(array(item.tasks).map(record))}`,
+        rows.push({ text: "", tone: mark.tone, cells: { icon: mark.icon, name: `${sanitize(item.runId ?? item.id)} · ${summary(array(item.tasks, 64).map(record))}`,
           ...(label ? { metaShort: truncate(label, MAX_META), meta: truncate(level && level !== "medium" ? `${label} ${level}` : label, MAX_META + 8) } : {}),
           iconTone: mark.tone, nameTone: "text" } });
       }
@@ -374,11 +411,16 @@ export function renderSubagentCompactLine(result: unknown, theme?: Theme): Compo
   const runs = Array.isArray(details.runs) ? array(details.runs, 66).map(record) : (Array.isArray(run.tasks) ? [run] : []);
   const failed = envelope.isError === true || runs.some((r) => {
     const s = sanitize(r.state).toLowerCase();
-    return s === "failed" || s === "timed_out" || s === "aborted";
+    if (problem.has(s)) return true;
+    return array(r.tasks, 64).some((entry) => {
+      const task = record(entry);
+      return problem.has(sanitize(task.state).toLowerCase()) || sanitize(task.outcome).toLowerCase() === "partial";
+    });
   });
   return {
     render(width: number): string[] {
-      if (width <= 0) return [];
+      const size = Number.isFinite(width) ? Math.floor(width) : 80;
+      if (size <= 0) return [];
       const color = (tone: Tone, text: string) => {
         if (!theme) return text;
         const colored = theme.fg(tone, text);
@@ -404,12 +446,12 @@ export function renderSubagentCompactLine(result: unknown, theme?: Theme): Compo
       if (hint) {
         const leftW = visibleWidth(left);
         const hintW = visibleWidth(hint);
-        const targetW = Math.max(1, width - 1);
+        const targetW = Math.max(1, size - 1);
         if (leftW + 2 + hintW <= targetW) {
           return [`${left}${" ".repeat(targetW - leftW - hintW)}${hint}`];
         }
       }
-      return [truncateToWidth(left, width, "…")];
+      return [truncateToWidth(left, size, "…")];
     },
     invalidate() {},
   };

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadSkillsFromDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import todoExtension from "../extensions/todo.ts";
+import { finishVerdict, todosOfPhases } from "../src/finish-guard.ts";
 import { setPinnedPanel } from "../src/tui/pinned-panels.ts";
 import { TodoError, type TodoState } from "../src/todo-core.ts";
 
@@ -579,6 +580,22 @@ describe("todo actionable failures", () => {
     await expect(harness.call({ op: "done", task: "missing" }))
       .rejects.toThrowError(new TodoError("unknown task: missing"));
   });
+
+  it("prioritizes colliding prefix matches in large plans and hints when a bulk item names a phase", async () => {
+    const cwd = await tempDir();
+    const harness = registerHarness(cwd);
+    const items = [
+      ...Array.from({ length: 14 }, (_, i) => `step-${i + 1}`),
+      "verify-lint",
+      "verify-tests",
+    ];
+    await harness.call({ op: "init", list: [{ phase: "Build", items }] });
+
+    await expect(harness.call({ op: "done", task: "verify" }))
+      .rejects.toThrow(/^ambiguous task prefix: verify — known tasks: verify-lint, verify-tests,/);
+    await expect(harness.call({ op: "done", items: ["Build"] }))
+      .rejects.toThrow(/"Build" is a phase name \(bulk ops target tasks only; use phase: "Build" for a single op\)/);
+  });
 });
 
 /** Branch, tree, resume, and fork transitions keep one session's plan private. */
@@ -628,6 +645,143 @@ describe("todo session transition lifecycle", () => {
     await harness.handlers.get("session_tree")!({}, { ...harness.ctx, sessionManager: foreign.sessionManager });
     expect(harness.renderPinned()).toBeUndefined();
     await expect(fs.access(planDir(cwd, forkId))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("re-publishes the current plan after compaction and ignores foreign compaction contexts", async () => {
+    const cwd = await tempDir();
+    const harness = registerHarness(cwd);
+    await harness.call(PLAN);
+    const statePath = path.join(planDir(cwd), "todo.json");
+    const before = await fs.readFile(statePath, "utf8");
+
+    setPinnedPanel(harness.ctx as unknown as ExtensionContext, "todo", undefined);
+    expect(harness.renderPinned()).toBeUndefined();
+
+    await harness.handlers.get("session_compact")!({}, harness.ctx);
+    expect(harness.renderPinned(60)!.join("\n")).toContain("draft-changelog");
+    expect(await fs.readFile(statePath, "utf8")).toBe(before);
+
+    setPinnedPanel(harness.ctx as unknown as ExtensionContext, "todo", undefined);
+    const foreign = nativeContext(cwd, forkId);
+    await harness.handlers.get("session_compact")!({}, { ...harness.ctx, sessionManager: foreign.sessionManager });
+    expect(harness.renderPinned()).toBeUndefined();
+  });
+
+  it("keeps two concurrent sessions in the same cwd isolated even across symlinked cwd paths", async () => {
+    const realCwd = await tempDir();
+    const linkParent = await tempDir();
+    const symlinkCwd = path.join(linkParent, "workspace-link");
+    await fs.symlink(realCwd, symlinkCwd);
+
+    const terminalA = registerHarness(symlinkCwd, SESSION_ID);
+    const terminalB = registerHarness(realCwd, forkId);
+    await terminalA.handlers.get("session_start")!({}, terminalA.ctx);
+    await terminalB.handlers.get("session_start")!({}, terminalB.ctx);
+
+    await Promise.all([
+      terminalA.call({ op: "init", list: [{ phase: "A", items: ["alpha task"] }] }),
+      terminalB.call({ op: "init", list: [{ phase: "B", items: ["beta task"] }] }),
+    ]);
+
+    // Terminal A accessing the same session via realpath instead of symlink still owns its plan.
+    const fromRealPath = await terminalA.execute(
+      "call",
+      { op: "done", task: "alpha task" },
+      undefined,
+      undefined,
+      { ...terminalA.ctx, cwd: realCwd },
+    );
+    expect(fromRealPath.content[0].text).toContain("[x] alpha task");
+    expect(fromRealPath.content[0].text).not.toContain("beta task");
+
+    // Terminal B's state is completely untouched.
+    const viewB = await terminalB.call({ op: "view" });
+    expect(viewB.content[0].text).toContain("[>] beta task");
+    expect(viewB.content[0].text).not.toContain("alpha task");
+  });
+
+  it("does not inject guidance for a foreign context or after a mid-flight shutdown", async () => {
+    const cwd = await tempDir();
+    const harness = registerHarness(cwd);
+    await harness.call(PLAN);
+
+    const foreign = nativeContext(cwd, forkId);
+    expect(await harness.handlers.get("before_agent_start")!({ systemPrompt: "BASE" }, { ...harness.ctx, sessionManager: foreign.sessionManager }))
+      .toBeUndefined();
+
+    const read = fs.readFile.bind(fs);
+    let release!: () => void;
+    let entered!: () => void;
+    const waiting = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(fs, "readFile").mockImplementationOnce((async (...args: any[]) => {
+      entered();
+      await gate;
+      return (read as any)(...args);
+    }) as any);
+
+    const pending = guidance(harness);
+    await waiting;
+    await harness.handlers.get("session_shutdown")!({}, harness.ctx);
+    release();
+    expect(await pending).toBeUndefined();
+  });
+
+  it("names missing session ID, session file, or cwd specifically", async () => {
+    const cwd = await tempDir();
+    const harness = registerHarness(cwd);
+    await expect(harness.execute("call", { op: "view" }, undefined, undefined, {
+      cwd,
+      sessionManager: { getSessionId: () => "", getSessionFile: () => "/tmp/s.jsonl" },
+    })).rejects.toThrow("native session ID");
+    await expect(harness.execute("call", { op: "view" }, undefined, undefined, {
+      cwd,
+      sessionManager: { getSessionId: () => SESSION_ID, getSessionFile: () => "" },
+    })).rejects.toThrow("native session file");
+    await expect(harness.execute("call", { op: "view" }, undefined, undefined, {
+      cwd: "",
+      sessionManager: nativeContext(cwd).sessionManager,
+    })).rejects.toThrow("working directory");
+  });
+
+  it("produces tool results that stay accurate for finish-guard across block/start/re-block", async () => {
+    const cwd = await tempDir();
+    const harness = registerHarness(cwd);
+    await harness.call({ op: "init", list: [{ phase: "Ship", items: ["auth", "deploy"] }] });
+    await harness.call({ op: "done", task: "deploy" });
+
+    // External blocker reason lets finish-guard settle.
+    const externalBlock = await harness.call({ op: "block", task: "auth", reason: "needs 2FA code" });
+    const extVerdict = finishVerdict({
+      todos: todosOfPhases(externalBlock.details.state.phases)!,
+      finalText: "Waiting on 2FA code.",
+      lastUserText: "ship it",
+      continuations: 0,
+    });
+    expect(extVerdict.block).toBe(false);
+
+    // Starting the blocked item clears the stale external reason so finish-guard sees it as open without "(blocked: ...)".
+    const started = await harness.call({ op: "start", task: "auth" });
+    const startVerdict = finishVerdict({
+      todos: todosOfPhases(started.details.state.phases)!,
+      finalText: "Done.",
+      lastUserText: "ship it",
+      continuations: 0,
+    });
+    expect(startVerdict.block).toBe(true);
+    expect(startVerdict.reason).toContain("- [in_progress] auth\n");
+    expect(startVerdict.reason).not.toContain("needs 2FA code");
+    expect(startVerdict.reason).not.toContain("(blocked:");
+
+    // Re-blocking without a reason does NOT inherit the stale external reason.
+    const blankBlock = await harness.call({ op: "block", task: "auth" });
+    const blankVerdict = finishVerdict({
+      todos: todosOfPhases(blankBlock.details.state.phases)!,
+      finalText: "Paused.",
+      lastUserText: "ship it",
+      continuations: 0,
+    });
+    expect(blankVerdict.block).toBe(true);
   });
 
   it("leaves cancellable branch and fork transitions untouched", async () => {

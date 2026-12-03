@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { machineCap, loadCapacityConfig, type CapacityConfig } from "./capacity.ts";
@@ -121,10 +122,19 @@ const SLOT_SUFFIX = ".lock";
 const CLAIM_SUFFIX = ".claim";
 /** Private publish scratch files; never read as leases. */
 const TEMP_PREFIX = ".tmp-";
+/** Tolerance (seconds) for 1-second `ps -o lstart=` rounding. */
+const PID_START_TOLERANCE_SEC = 2;
+/** Short cache TTL for matching live foreign PID start timestamps. */
+const PID_START_CACHE_TTL_MS = 1_000;
 
 export function defaultSlotDir(): string {
   if (process.env.STEAK_PI_USAP_SLOT_DIR) return process.env.STEAK_PI_USAP_SLOT_DIR;
   return join(homedir(), ".local", "state", "steak-pi", "usap-slots");
+}
+
+function normalizeBucket(bucket: string): string {
+  const clean = bucket.replace(/[^a-z0-9_-]+/gi, "_");
+  return clean || "default";
 }
 
 function pidStatus(pid: number): SlotOwner["status"] {
@@ -138,12 +148,93 @@ function pidStatus(pid: number): SlotOwner["status"] {
   }
 }
 
-function pidAlive(pid: number): boolean {
-  return pidStatus(pid) !== "dead"; // Only ESRCH proves a holder is gone.
+function validPidStart(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** Query kernel process start time (UTC epoch seconds) without exposing command lines or env. */
+function readPidStartUncached(pid: number): number | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  try {
+    const raw = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", LC_ALL: "C", TZ: "UTC" },
+      timeout: 1_500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!raw) return undefined;
+    const ms = Date.parse(`${raw} UTC`);
+    if (!Number.isFinite(ms) || ms < 0) return undefined;
+    return Math.floor(ms / 1000);
+  } catch {
+    return undefined;
+  }
+}
+
+let cachedOwnPidStart: number | undefined | null = null;
+const pidStartCache = new Map<number, { startSec: number; checkedAt: number }>();
+
+/** Cached kernel start time (UTC epoch seconds) of the current process. */
+export function ownPidStart(): number | undefined {
+  if (cachedOwnPidStart === null) {
+    cachedOwnPidStart = readPidStartUncached(process.pid);
+  }
+  return cachedOwnPidStart;
+}
+
+/** Best-effort kernel start time (UTC epoch seconds) for a live PID. */
+export function readPidStart(pid: number, expectedStart?: number): number | undefined {
+  if (pid === process.pid) return ownPidStart();
+  const now = Date.now();
+  const cached = pidStartCache.get(pid);
+  if (
+    cached !== undefined
+    && expectedStart !== undefined
+    && Math.abs(cached.startSec - expectedStart) <= PID_START_TOLERANCE_SEC
+    && now >= cached.checkedAt
+    && now - cached.checkedAt < PID_START_CACHE_TTL_MS
+  ) {
+    return cached.startSec;
+  }
+  const actual = readPidStartUncached(pid);
+  if (actual !== undefined) {
+    if (pidStartCache.size >= 256) pidStartCache.clear();
+    pidStartCache.set(pid, { startSec: actual, checkedAt: now });
+  } else {
+    pidStartCache.delete(pid);
+  }
+  return actual;
+}
+
+/**
+ * Determine whether `(pid, pidStart)` still refers to the same live process.
+ * - `ESRCH` -> `"dead"`
+ * - Non-`EPERM` probe error -> `"unknown"` (fail closed)
+ * - Missing `pidStart` (legacy stamp) -> `"live"` (fail closed)
+ * - Provable kernel start-time mismatch -> `"dead"` (PID reuse proven)
+ * - Unreadable start time -> `"live"` unless `kill(pid, 0)` now returns `ESRCH`
+ */
+export function pidIdentityStatus(pid: number, pidStart?: number): SlotOwner["status"] {
+  const status = pidStatus(pid);
+  if (status === "dead") {
+    pidStartCache.delete(pid);
+    return "dead";
+  }
+  if (status !== "live" || pidStart === undefined) return status;
+  const actualStart = readPidStart(pid, pidStart);
+  if (actualStart === undefined) {
+    return pidStatus(pid) === "dead" ? "dead" : "live";
+  }
+  if (Math.abs(actualStart - pidStart) > PID_START_TOLERANCE_SEC) {
+    return "dead";
+  }
+  return "live";
 }
 
 interface HolderStamp {
   pid: number;
+  /** Kernel process start time (UTC epoch seconds), when available, to detect PID reuse. */
+  pidStart?: number;
   /** Lease acquisition time (ms epoch), not process start. */
   born: number;
   /** Identity of this exact lease; release never deletes a foreign nonce. */
@@ -170,7 +261,14 @@ function isHolderStamp(value: unknown): value is HolderStamp {
 }
 
 function freshStamp(owner?: OwnerMetadata): HolderStamp {
-  return { pid: process.pid, born: Date.now(), nonce: randomUUID(), ...(owner ? { owner } : {}) };
+  const pidStart = ownPidStart();
+  return {
+    pid: process.pid,
+    ...(pidStart !== undefined ? { pidStart } : {}),
+    born: Date.now(),
+    nonce: randomUUID(),
+    ...(owner ? { owner } : {}),
+  };
 }
 
 /**
@@ -184,8 +282,12 @@ function readStamp(path: string): { present: boolean; holder?: HolderStamp } {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
     if (isHolderStamp(parsed)) {
       const owner = validatedOwner(parsed.owner);
+      const pidStart = validPidStart(parsed.pidStart);
       return { present: true, holder: {
-        pid: parsed.pid, born: parsed.born, nonce: parsed.nonce,
+        pid: parsed.pid,
+        ...(pidStart !== undefined ? { pidStart } : {}),
+        born: parsed.born,
+        nonce: parsed.nonce,
         ...(owner ? { owner } : {}),
         ...(validRequest(parsed.request) ? { request: parsed.request } : {}),
       } };
@@ -198,13 +300,17 @@ function readStamp(path: string): { present: boolean; holder?: HolderStamp } {
   }
 }
 
-/** True only when the stamp names a pid that is provably gone on this host. */
+function holderStatus(holder: HolderStamp | undefined): SlotOwner["status"] {
+  return holder ? pidIdentityStatus(holder.pid, holder.pidStart) : "unknown";
+}
+
+/** True only when the stamp names a process that is provably gone on this host. */
 function holderIsReclaimable(holder: HolderStamp | undefined): boolean {
-  return holder !== undefined && !pidAlive(holder.pid);
+  return holder !== undefined && holderStatus(holder) === "dead";
 }
 
 function sameHolder(a: HolderStamp | undefined, b: HolderStamp | undefined): boolean {
-  return a !== undefined && b !== undefined && a.pid === b.pid && a.born === b.born && a.nonce === b.nonce;
+  return a !== undefined && b !== undefined && a.pid === b.pid && a.pidStart === b.pidStart && a.born === b.born && a.nonce === b.nonce;
 }
 
 /**
@@ -220,7 +326,7 @@ function publishStamp(dir: string, path: string, stamp: HolderStamp): boolean {
   let fd: number | undefined;
   try {
     fd = openSync(tmp, "wx", 0o600);
-    writeSync(fd, JSON.stringify(stamp));
+    writeFileSync(fd, JSON.stringify(stamp), "utf8");
     closeSync(fd);
     fd = undefined;
     linkSync(tmp, path); // atomic: EEXIST when `path` is already taken
@@ -307,9 +413,15 @@ function publishTicket(dir: string, stamp: HolderStamp): Ticket {
 }
 
 function readTickets(dir: string): { blocked: boolean; tickets: Omit<Ticket, "release">[] } {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return { blocked: true, tickets: [] };
+  }
   let blocked = false;
   const tickets: Omit<Ticket, "release">[] = [];
-  for (const name of readdirSync(dir)) {
+  for (const name of names) {
     if (!name.endsWith(".ticket") && !name.endsWith(".choosing")) continue;
     const path = join(dir, name);
     const { present, holder } = readStamp(path);
@@ -319,13 +431,24 @@ function readTickets(dir: string): { blocked: boolean; tickets: Omit<Ticket, "re
       if (name.endsWith(".choosing")) blocked = true;
       continue;
     }
-    if (holder && holderIsReclaimable(holder)) continue;
     const number = ticketNumber(name);
+    const status = holderStatus(holder);
+    if (holder && status === "dead") {
+      // Ticket and choosing filenames embed their unique 128-bit nonce and are
+      // never reused, so removing a provably dead participant's own record is
+      // race-free and prevents unbounded growth or future PID-reuse deadlocks.
+      const matchesOwnRecord = name === `${holder.nonce}.choosing`
+        || (number !== undefined && name === `${number}-${holder.nonce}.ticket`);
+      if (matchesOwnRecord) {
+        try { rmSync(path, { force: true }); } catch { /* best effort */ }
+      }
+      continue;
+    }
     if (!holder || number === undefined || name !== `${number}-${holder.nonce}.ticket`) {
       blocked = true; // live choosing doorway, unknown pid/stamp, or malformed ticket
       continue;
     }
-    if (pidStatus(holder.pid) !== "live") blocked = true;
+    if (status !== "live") blocked = true;
     tickets.push({ path, number, stamp: holder });
   }
   tickets.sort((a, b) => a.number - b.number ||
@@ -347,7 +470,7 @@ export class MachineSlots {
   }
 
   private bucketDir(bucket: string): string {
-    return join(this.dir, bucket.replace(/[^a-z0-9_-]+/gi, "_"));
+    return join(this.dir, normalizeBucket(bucket));
   }
 
   /**
@@ -452,7 +575,7 @@ export class MachineSlots {
         const path = join(dir, `${index}${SLOT_SUFFIX}${kind === "claim" ? CLAIM_SUFFIX : ""}`);
         const { present, holder } = readStamp(path);
         if (!present) continue;
-        const status = holder ? pidStatus(holder.pid) : "unknown";
+        const status = holderStatus(holder);
         snapshot.owners.push({
           index, kind, status,
           ...(holder ? { pid: holder.pid, born: holder.born, ...holder.owner } : {}),
@@ -501,6 +624,7 @@ export class MachineSlots {
     };
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const { provider: providerCap, global: globalCap } = this.caps(provider);
+    const bucket = normalizeBucket(provider);
     let providerRelease: (() => void) | undefined;
     let waiter: Ticket | undefined;
     let admission: Ticket | undefined;
@@ -514,6 +638,7 @@ export class MachineSlots {
         }, ms);
         const listener = () => {
           clearTimeout(timer);
+          cleanup();
           resolve();
         };
         const cleanup = () => {
@@ -529,29 +654,42 @@ export class MachineSlots {
       while (!signal?.aborted) {
         waiter ??= publishTicket(join(this.dir, ".waiters"), {
           ...freshStamp(owner),
-          request: { bucket: provider.replace(/[^a-z0-9_-]+/gi, "_"), providerCap, globalCap },
+          request: { bucket, providerCap, globalCap },
         });
         admission ??= publishTicket(join(this.dir, ".admission"), freshStamp());
         const turns = readTickets(join(this.dir, ".admission"));
         if (!turns.blocked && turns.tickets[0]?.path === admission.path) {
           try {
             if (this.isOldestEligible(waiter)) {
-              providerRelease = this.tryBucket(provider, providerCap, signal, owner);
-              if (providerRelease) {
-                const globalRelease = this.tryBucket("global", globalCap, signal, owner);
+              if (bucket === "global") {
+                const globalRelease = this.tryBucket("global", Math.min(providerCap, globalCap), signal, owner);
                 if (globalRelease) {
-                  const providerOnce = providerRelease;
                   let done = false;
-                  settled = true; // success: the finally must not release our slot
+                  settled = true;
                   return () => {
                     if (done) return;
                     done = true;
-                    providerOnce();
                     globalRelease();
                   };
                 }
-                providerRelease();
-                providerRelease = undefined;
+              } else {
+                providerRelease = this.tryBucket(bucket, providerCap, signal, owner);
+                if (providerRelease) {
+                  const globalRelease = this.tryBucket("global", globalCap, signal, owner);
+                  if (globalRelease) {
+                    const providerOnce = providerRelease;
+                    let done = false;
+                    settled = true; // success: the finally must not release our slot
+                    return () => {
+                      if (done) return;
+                      done = true;
+                      providerOnce();
+                      globalRelease();
+                    };
+                  }
+                  providerRelease();
+                  providerRelease = undefined;
+                }
               }
             }
           } finally {
@@ -566,7 +704,12 @@ export class MachineSlots {
         const globalHeld = snapshot.globalBucket.held;
         observeWait(snapshot);
         if (Date.now() >= deadline || signal?.aborted) break;
-        const backoff = providerHeld < providerCap || globalHeld < globalCap ? 50 : 250;
+        // Never sleep 250ms while holding an unserved .admission ticket: that
+        // stalls every peer behind us in a serial convoy once the current holder
+        // exits its sub-millisecond critical section.
+        const backoff = admission !== undefined
+          ? 10
+          : providerHeld < providerCap || globalHeld < globalCap ? 50 : 250;
         await sleep(backoff);
       }
     } finally {

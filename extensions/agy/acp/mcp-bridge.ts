@@ -277,7 +277,7 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
             const real = name.slice(PREFIX.length);
             const allowed = await source.list();
             if (!allowed.some((tool) => tool.name === real)) { json(res, 200, { jsonrpc: "2.0", id: request.id, error: { code: -32602, message: `unknown tool ${name}` } }); return; }
-            const args = (request.params?.arguments && typeof request.params.arguments === "object") ? request.params.arguments as Record<string, unknown> : {};
+            const args = (request.params?.arguments && typeof request.params.arguments === "object" && !Array.isArray(request.params.arguments)) ? request.params.arguments as Record<string, unknown> : {};
             const controller = new AbortController();
             const progressToken = request.params?._meta?.progressToken;
             let parked: Promise<BridgeToolResult>;
@@ -302,6 +302,7 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
                 }
               } catch { clearInterval(keepAlive); }
             }, keepAliveMs);
+            keepAlive.unref?.();
             const onClose = () => { clearInterval(keepAlive); if (!controller.signal.aborted) controller.abort(); };
             res.once("close", onClose);
             void parked.then(

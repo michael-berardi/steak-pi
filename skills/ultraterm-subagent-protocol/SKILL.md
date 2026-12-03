@@ -21,8 +21,8 @@ Canonical tools:
 - `ultraterm_subagents`: parent dispatch, foreground or background.
 - `ultraterm_hub`: parent `list`, `status`, bounded `wait`, `cancel`, `send`,
   `redirect` (append instructions without cancelling), `inbox`, metadata-only
-  `diagnose`, and explicit `resume`.
-- `ultraterm_relay`: child-only run-local peer send/request/reply/receive.
+  `diagnose`, explicit `resume`, read-only `routes`, and `record-outcome`.
+- `ultraterm_relay`: child-only run-local peer `send`/`request`/`reply`/`receive`/`read`/`list`.
 
 The legacy `parallel` tool is replaced and is not canonical. Children never
 spawn children or invoke any agent launcher.
@@ -124,8 +124,7 @@ for credits or silent fallback.
 For a task-scoped subscription account, pair the Claude harness or exact
 subscription model with `claudeAccount: "primary"` (the primary Claude account), `"b"`
 (the second Claude account) or any other account id defined in `~/.config/ultraterm/claude-accounts.json`
-(for example `"team-2"`). Available in Steak Pi 0.9.18; UltraTerm receives it through its next
-managed runtime release. Never hand-install managed helpers. The account router must admit that exact account at
+(for example `"team-2"`). Never hand-install managed helpers. The account router must admit that exact account at
 dispatch and each launch. Unknown/unavailable accounts, Pi, profile and API
 routes fail closed, with no fallback, credits or global-default change.
 The primary Claude account unsets `CLAUDE_CONFIG_DIR`; setting `~/.claude` explicitly is a distinct
@@ -189,21 +188,39 @@ schedule the retry instead of keeping an idle worker asleep.
 
 `requireImages: true` on `harness: "claude-code"` admits only an exact explicit
 pinned adapter route (`images: true`); any other route fails closed, with no fallback, default change
-or auth change. It means you stage image files under the run cwd, name each
-staged relative path in the task, and the child opens them with native Read
-(allowlist stays Read/Grep/Glob, reads confined to cwd). It does not mean inline
-attachments, base64 in the prompt, or relay. A missing, unreadable, non-image or
-outside-cwd file is a failed review attempt, not something to guess. Accept the
-capability only after a real native CLI staged-image smoke; synthetic unit checks
-prove admission logic only. Pi admission and stream limits are unchanged.
+or auth change. It means you stage image files under the run cwd or a declared
+`readPaths` directory (subscription routes only; `readPaths` is refused on explicit
+`claude-code-api` routes), name each staged path in the task, and the child opens
+them with native Read (allowlist stays Read/Grep/Glob, reads confined to cwd plus
+any granted `readPaths`). It does not mean inline attachments, base64 in the prompt,
+or relay. A missing, unreadable, non-image or outside-cwd/ungranted file is a failed
+review attempt, not something to guess. Accept the capability only after a real
+native CLI staged-image smoke; synthetic unit checks prove admission logic only.
+Pi admission and stream limits are unchanged.
 
 A Claude leaf with role `reviewer` and no `mayEdit` is read-only. It never
-receives Bash, even when `allowBash: true` requests it; a named
-`claude-review-shell-suppressed` diagnostic explains the denial in its prompt
-and final output. Run git (diff, status, log) and tests yourself, stage the output
-in task text or files under cwd before dispatch, and let the reviewer read them.
-A reviewer needing Bash gets more staged evidence instead. Editable reviewers and other
-roles keep explicit shell grants; this is tool denial, not an OS sandbox.
+receives Bash, even when `allowBash: true` requests it: explicitly naming the
+`claude-code` harness or route with `allowBash: true` on a read-only reviewer is
+refused at dispatch (`claude-review-shell-refused`, no run starts), and runtime
+withholding on an implicit wave emits `claude-review-shell-suppressed` in its
+prompt and final output. Run git (diff, status, log) and tests yourself, stage
+the output in task text, under cwd, or in a `readPaths` directory before dispatch,
+and let the reviewer read them. A reviewer needing Bash gets more staged evidence
+instead. Editable reviewers and other roles keep explicit shell grants; this is
+tool denial, not an OS sandbox.
+
+### Other execution harnesses (`steak-dsh`, `agy`)
+
+- `harness: "steak-dsh"` (or an exact `steak-dsh/<provider>/<model-id>` route)
+  runs the DSH headless CLI with the Steak DSH bundle on API-key authentication
+  (text-only; `requireImages: true` is refused). Writes are CLI-enforced to
+  `ownedPaths`, shell is denied unless `allowBash: true`, relay steering (`send`
+  / `redirect`) is unsupported, and explicit `resume` continues via `--session-id`
+  when recorded (no `forkFrom` or resume `model` override).
+- `harness: "agy"` runs an exact `agy/<model-id>` route (or the operator's
+  `agyDefaults` model) over `agy acp --process-per-session` inside Pi's guarded
+  tool sandbox, with full `ownedPaths`, `readPaths`, relay steering, checkpoints/resume,
+  and worktree isolation (`forkFrom` and resume `model` override remain native-`pi`-only).
 
 ### Native Pi routes
 
@@ -338,11 +355,16 @@ is not acceptance. Profile defaults: `docs/PROFILES.md`.
   `ultraterm_relay` `operation: "read"` (`afterSeq`, `seqs`, `limit`); the parent reads cited entries with
   `ultraterm_hub` `inbox` and `seqs`. Cite `#seq` only to a recipient that can read the board; otherwise pass a file path
   or a short summary. Never re-paste transcripts.
-- **Automatic worktrees (`workspace`).** `auto` (default) gives each writer of a wave with two or more `mayEdit` tasks in
-  a clean git repository its own worktree outside the repository, from the run's base `HEAD`; single-writer, read-only
-  and dirty-checkout waves stay `shared`; `worktree` forces isolation and `shared` turns it off. Worktrees do not relax
-  disjoint `ownedPaths`. Dirty or committed worktrees are kept for the parent, who reviews and merges each branch
-  receipt in the integration gate; nothing is pushed automatically. `allowBash` is still unsandboxed.
+- **Automatic worktrees (`workspace`).** `auto` (default) gives each writer of a wave with two or more independent
+  `mayEdit` tasks (no `mayEdit` task depending transitively on another `mayEdit` task) in a clean git repository its own
+  worktree outside the repository, from the run's base `HEAD`; single-writer, read-only, sequential-writer, and
+  dirty-checkout waves stay `shared`; `worktree` forces isolation and `shared` turns it off. Worktrees do not relax
+  disjoint `ownedPaths`. A read-only dependent of a single isolated worktree runs directly in that predecessor's
+  retained worktree. Dirty or committed worktrees are kept for the parent, who reviews and merges each branch receipt
+  in the integration gate; nothing is pushed automatically. `allowBash` is still unsandboxed.
+- **Parent-owned todo tracking.** When a `todo` plan is active, the parent owns all transitions for delegated leaves:
+  mark leaves in progress on dispatch, `done` only after integration and verification (never on worker self-report),
+  and `block` with the cause on failure, timeout, or partial budget stop.
 - **Failover and warm forks.** On implicit chain runs, a transient mid-run quota or upstream 5xx failure may move the
   worker in place to the next configured alternate, reopening its persisted transcript within the same time and turn
   budgets and capability tier. Policy and content-filter refusals are failures, not reroutes; explicit routes stay
@@ -427,10 +449,11 @@ memory-only sessions do not. Reopen the same parent session and inspect hub
 `status`/`diagnose` before explicit `resume`. Resume creates a new run for
 unfinished tasks only, continues available history, and grants fresh budgets;
 inspect prior side effects first. No automatic restart, detached daemon, or
-durable relay queue exists. Background completion is passive at idle with no
-added model call, not automatic integration. Terminal cards show states/errors
-and expandable bounded evidence. Persist project decisions only through the
-project's reviewed memory convention.
+durable relay queue exists. Background completion steers into a busy parent turn,
+or wakes an idle parent once per coalesced flush (`triggerTurn: true`, disabled via
+`STEAK_USAP_WAKE_PARENT=0|false|off`); it is a completion notice, not automatic
+integration. Terminal cards show states/errors and expandable bounded evidence.
+Persist project decisions only through the project's reviewed memory convention.
 
 ## Parent proof gate
 
@@ -449,12 +472,12 @@ are here, unchanged.
 
 Routes and fallback:
 
-Dispatch bounded tasks, one per independent leaf (as many as the work has, up to 64), through Pi, the official headless Claude Code CLI, or the steak-dsh harness (the DSH headless CLI on an exact steak-dsh/<provider>/<model-id> route). Implicit routine waves run the operator's configured worker chain (textWorkerChain / multimodalWorkerChain in ~/.config/ultraterm/routing.json), then the configured Claude subscription tier (claudeFallbackTier); implicit all-reviewer waves run the configured implicitReview route. With nothing configured an implicit wave fails with the config key to set, while explicit model/profile/harness routes always work. The router's quota is checked first: a configured tier whose every account is cooling down or at 100% is skipped. Explicit routes win and are never rerouted; an explicit route in an exhausted provider is refused with the router's cause. A task may declare a taskClass the operator configured in routing.json: an implicit text worker wave then walks that class's chain first (same launch, quota, paid-route and onlyWhen checks), then the normal route; one run uses one route and a class steers only a wave whose every task carries it (within its slots and scope), an unknown class is ignored with a note, and the receipt names the class and why its route was or was not chosen. A worker that fails before its first model output fails this call itself, background or not, except that an implicit wave refused on a provider quota or usage limit (402 / insufficient credits / no endpoints found, a usage-limit error, a cooling-down router refusal) re-runs the same tasks once on the next configured tier inside this call, before Started. Each turn carries a one-line route availability notice (up, or COOLING until a time, HELD BACK, or NOT ALLOWED by project policy, plus the next usable route): omit model, profile and harness and let the router choose; never pin a COOLING, HELD BACK, UNAVAILABLE or NOT ALLOWED route. Foreground default; ownedPaths grants guarded writes on either harness; readPaths grants a read-only artifact root outside the run cwd to a read-only task; allowBash is unsandboxed shell except Claude read-only reviewers get no Bash. Claude image review uses native Read on staged files under cwd or a declared readPaths root.
+Dispatch bounded tasks, one per independent leaf (as many as the work has, up to 64), through Pi, the official headless Claude Code CLI, steak-dsh (the DSH headless CLI on an exact steak-dsh/<provider>/<model-id> route), or agy (an exact agy/<model-id> route or agyDefaults over agy acp inside Pi's guarded sandbox). Implicit routine waves run the operator's configured worker chain (textWorkerChain / multimodalWorkerChain in ~/.config/ultraterm/routing.json), then the configured Claude subscription tier (claudeFallbackTier); implicit all-reviewer waves run the configured implicitReview route. With nothing configured an implicit wave fails with the config key to set, while explicit model/profile/harness routes always work. The router's quota is checked first: a configured tier whose every account is cooling down or at 100% is skipped. Explicit routes win and are never rerouted; an explicit route in an exhausted provider is refused with the router's cause. A task may declare a taskClass the operator configured in routing.json: an implicit text worker wave then walks that class's chain first (same launch, quota, paid-route and onlyWhen checks), then the normal route; one run uses one route and a class steers only a wave whose every task carries it (within its slots and scope), an unknown class is ignored with a note, and the receipt names the class and why its route was or was not chosen. A worker that fails before its first model output fails this call itself, background or not, except that an implicit wave refused on a provider quota or usage limit (402 / insufficient credits / no endpoints found, a usage-limit error, a cooling-down router refusal) re-runs the same tasks once on the next configured tier inside this call, before Started. Each turn carries a one-line route availability notice (up, or COOLING until a time, HELD BACK, or NOT ALLOWED by project policy, plus the next usable route): omit model, profile and harness and let the router choose; never pin a COOLING, HELD BACK, UNAVAILABLE or NOT ALLOWED route. Foreground default; ownedPaths grants guarded writes on any harness; readPaths grants a read-only artifact root outside the run cwd to a read-only task (refused on explicit claude-code-api routes); allowBash is unsandboxed shell except Claude read-only reviewers get no Bash. Claude image review uses native Read on staged files under cwd or a declared readPaths root.
 
 The claude-code harness:
 
-harness claude-code (or an exact claude-code/<model> route, the Haiku, Sonnet, Opus and Fable subscription routes alike, also by a profile that names one; Fable 5.2 is explicit-only, never a default, implicit review or quota tier) runs the official CLI on its pinned models at the operator's claudeCodeDefaults.effort for that model, else medium, unless thinking asks for high/xhigh with a thinkingReason (a configured default needs none; any other level is refused); with no model named it runs the operator's claudeCodeDefaults. The dispatch note and receipt name the effective effort and its source, e.g. `effort xhigh (claudeCodeDefaults.effort)`. When no step of the configured chain can launch (not authenticated, not configured, not approved in ~/.pi/agent/paid-routes.json, or every account cooling down / at a 100% window per the account router; busy or unknown is NOT exhaustion), an implicit routine wave (an image wave walks multimodalWorkerChain first, with the same checks, and every Claude model reads staged images) runs on the configured claudeFallbackTier with no re-dispatch: ordinary for plain leaves, substantial when any leaf may edit AND run a shell or high/xhigh thinking is requested (the tier and why are named in the dispatch note and receipts); verify that work with an expert review. That fallback never uses the paid claude-code-api route, never passes a proven-ineligible Claude account, and if no route can launch the call is refused synchronously naming every cause. A spent plan the router cannot see, and a gateway's 402 / insufficient credits or no-endpoints-found refusal, only arrive at the request, so an implicit wave whose worker is refused on a provider usage limit before any output falls through to the next tier by itself within the same call (each tier once; the refused run stays failed; the receipt names it; both causes are named if the next tier also cannot launch); auth, route and spawn failures and a bare 429 still fail synchronously. An explicit route whose provider is exhausted is refused with the router cause, not rerouted. mayEdit+ownedPaths are CLI-enforced; allowBash is unsandboxed except read-only reviewers get no shell, even when requested. Stage git evidence for review. requireImages=true admits native Read-image of files staged under cwd, not inline attachments. Explicit routes never fall back; an implicit text review may use the configured implicitReview.fallback only on proven Claude quota/auth unavailability before output. Hub send/redirect steers running Claude workers through stream-json stdin; replies use the same run-local inbox. Native Pi resume is unavailable on this harness. An exact claude-code-api/<model> route runs this same headless CLI on approved Claude API credits: explicit only, never a default or fallback, admitted per dispatch and launch by the operator's task-scoped approval record with hard per-session budget ceilings, and a failure never falls back to the subscription or any other route. Promotional API credits cover headless runs only, never interactive Claude Code.
+harness claude-code (or an exact pinned claude-code/<model> subscription route, also by a profile that names one) runs the official CLI on its pinned models at the operator's claudeCodeDefaults.effort for that model, else medium, unless thinking asks for high/xhigh with a thinkingReason (a configured default needs none; any other level is refused); with no model named it runs the operator's claudeCodeDefaults. The dispatch note and receipt name the effective effort and its source, e.g. `effort xhigh (claudeCodeDefaults.effort)`. When no step of the configured chain can launch (not authenticated, not configured, not approved in ~/.pi/agent/paid-routes.json, or every account cooling down / at a 100% window per the account router; busy or unknown is NOT exhaustion), an implicit routine wave (an image wave walks multimodalWorkerChain first, with the same checks, and every Claude model reads staged images) runs on the configured claudeFallbackTier with no re-dispatch: ordinary for plain leaves, substantial when any leaf may edit AND run a shell or high/xhigh thinking is requested (the tier and why are named in the dispatch note and receipts); verify that work with an expert review. That fallback never uses the paid claude-code-api route, never passes a proven-ineligible Claude account, and if no route can launch the call is refused synchronously naming every cause. A spent plan the router cannot see, and a gateway's 402 / insufficient credits or no-endpoints-found refusal, only arrive at the request, so an implicit wave whose worker is refused on a provider usage limit before any output falls through to the next tier by itself within the same call (each tier once; the refused run stays failed; the receipt names it; both causes are named if the next tier also cannot launch); auth, route and spawn failures and a bare 429 still fail synchronously. An explicit route whose provider is exhausted is refused with the router cause, not rerouted. mayEdit+ownedPaths are CLI-enforced; allowBash is unsandboxed except read-only reviewers get no shell, even when requested (explicit claude-code dispatch with allowBash on a read-only reviewer is refused at dispatch). Stage git evidence for review. requireImages=true admits native Read-image of files staged under cwd or a declared readPaths root, not inline attachments. Explicit routes never fall back; an implicit text review may use the configured implicitReview.fallback only on proven Claude quota/auth unavailability before output. Hub send/redirect steers running Claude workers through stream-json stdin; replies use the same run-local inbox. Hub resume continues Claude Code checkpoints via --resume on the same route (forkFrom and resume model override are Pi-only). An exact claude-code-api/<model> route runs this same headless CLI on approved Claude API credits: explicit only, never a default or fallback, admitted per dispatch and launch by the operator's task-scoped approval record with hard per-session budget ceilings, and a failure never falls back to the subscription or any other route. Promotional API credits cover headless runs only, never interactive Claude Code.
 
 Background runs:
 
-Background only when the parent can integrate while children run, then one ultraterm_hub wait with a timeout near the expected run time (up to 10 minutes); do not loop on short waits or status. Never start a background run merely to wait immediately. A background dispatch holds up to ~25 s for each launched worker to produce its first model output: `Started` means no launched worker has died yet, and a worker that fails before it (router refusal, auth, route, spawn, a first request that errors) makes the call throw with that cause and cancels its siblings (a provider quota or usage-limit refusal on an implicit wave instead re-runs the same tasks on the next tier before `Started`).
+Background only when the parent can integrate while children run, then one ultraterm_hub wait (mode: "all" for the whole wave; default is "next") with a timeout near the expected run time (up to 10 minutes); do not loop on short waits or status. Never start a background run merely to wait immediately. A background dispatch holds up to ~25 s for each launched worker to produce its first model output: `Started` means no launched worker has died yet, and a worker that fails before it (router refusal, auth, route, spawn, a first request that errors) makes the call throw with that cause and cancels its siblings (a provider quota or usage-limit refusal on an implicit wave instead re-runs the same tasks on the next tier before `Started`).

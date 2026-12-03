@@ -161,4 +161,32 @@ describe("a model the CLI cannot run is refused before it is ranked", () => {
     expect(dshModelShapeBlock({ ...ok, baseUrl: "https://user:pw@gw.example/v1" })).toMatch(/credentials in its base URL/);
     expect(dshModelShapeBlock({ ...ok, contextWindow: 0 })).toMatch(/no context window/);
   });
+
+  it("refuses providers reserved by the steak-dsh CLI (which reject --base-url with exit 2)", async () => {
+    const { dshModelShapeBlock, DSH_RESERVED_PROVIDERS } = await import("../src/subagents/dsh-routes.ts");
+    for (const provider of DSH_RESERVED_PROVIDERS) {
+      const blocked = dshModelShapeBlock({
+        provider,
+        id: "synthetic-model",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8080/v1",
+        contextWindow: 32_768,
+      });
+      expect(blocked, provider).toMatch(/reserved by the steak-dsh CLI/);
+      expect(blocked, provider).toContain(provider);
+    }
+    const localModel = model("local", "synthetic-local", { baseUrl: "http://127.0.0.1:8080/v1" });
+    await expect(admitDshRoute("steak-dsh/local/synthetic-local", registryOf([localModel]), { env: { STEAK_DSH_BIN: fakeBin() } }))
+      .rejects.toThrow(/reserved by the steak-dsh CLI/);
+  });
+
+  it("names the misconfigured STEAK_DSH_BIN path when the override does not point to an executable", async () => {
+    const { dshNotInstalledCause } = await import("../src/subagents/dsh-routes.ts");
+    const missing = join(dir, "no-such-dsh-bin");
+    expect(dshNotInstalledCause({ STEAK_DSH_BIN: missing })).toContain(missing);
+    expect(dshNotInstalledCause({ STEAK_DSH_BIN: missing })).toMatch(/not an executable file/);
+    setRoutingConfigOverride({ subscriptionRouteChecks: [{ provider: "alpha-p", host: "alpha-p.example" }] });
+    await expect(admitDshRoute("steak-dsh/alpha-p/alpha-model", registryOf([model("alpha-p", "alpha-model")]), { env: { STEAK_DSH_BIN: missing } }))
+      .rejects.toThrow(/STEAK_DSH_BIN=.*not an executable file/);
+  });
 });

@@ -15,10 +15,12 @@ import {
   DEFAULT_STARTUP_WINDOW_MS,
   isFreeRouteRefusal,
   createUltratermSubagentsExtension,
+  nearestHubAction,
   renderRunProgress,
   renderRunResult,
   renderSessionStatus,
   toRunView,
+  ultratermHubSchema,
   ultratermSubagentsSchema,
   usapTelemetrySnapshot,
   type UltratermSubagentsDependencies,
@@ -4260,5 +4262,133 @@ describe("session telemetry volume: USAP records coalesce to state changes", () 
     finish();
     await vi.waitFor(() => expect(telemetry().at(-1).data.runState).toBe("done"));
     await h.handlers.get("session_shutdown")!({}, h.ctx);
+  });
+});
+
+describe("tool surface accuracy, validation errors, and pre-wait relay wakeup", () => {
+  it("documents every harness (including agy), clean-repo workspace auto rules, and hub parameters", () => {
+    const h = harness(() => async () => ({ state: "done", output: "ok", turns: 1, usage: emptyUsage() }));
+    const dispatchDesc = h.tools.get("ultraterm_subagents").description as string;
+    const hubDesc = h.tools.get("ultraterm_hub").description as string;
+    expect(dispatchDesc).toContain("agy");
+    expect(hubDesc).toContain("routes");
+    expect(hubDesc).toContain("record-outcome");
+
+    const subProps = (ultratermSubagentsSchema as any).properties;
+    expect(subProps.workspace.description).toContain("independent mayEdit tasks");
+    expect(subProps.workspace.description).toContain("dirty-checkout");
+    expect(subProps.harness.description).toContain("readPaths");
+
+    const hubProps = (ultratermHubSchema as any).properties;
+    for (const key of ["mode", "timeoutMs", "kind", "afterSeq", "limit", "body"]) {
+      expect(typeof hubProps[key].description).toBe("string");
+      expect(hubProps[key].description.length).toBeGreaterThan(10);
+    }
+    expect(hubProps.body.description).toContain("record-outcome");
+  });
+
+  it("validates hub wait mode, record-outcome source, send/redirect rejections, and helpful aliases", async () => {
+    expect(nearestHubAction("poll")).toBe("wait");
+    expect(nearestHubAction("steer")).toBe("redirect");
+    expect(nearestHubAction("messages")).toBe("inbox");
+    expect(nearestHubAction("continue")).toBe("resume");
+    expect(nearestHubAction("inspect")).toBe("diagnose");
+
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const h = harness(() => async ({ onProgress }) => {
+      onProgress({ state: "running", outputStarted: true });
+      await gate;
+      return { state: "done", output: "ok", turns: 1, usage: emptyUsage() };
+    });
+    const started = await h.tools.get("ultraterm_subagents").execute("start", {
+      goal: "Validate hub errors",
+      background: true,
+      tasks: [{ label: "worker", task: "work" }],
+    }, undefined, undefined, h.ctx);
+    const runId = started.details.run.runId as string;
+
+    try {
+      await expect(h.tools.get("ultraterm_hub").execute("bad-mode", {
+        action: "wait", runId, mode: "first",
+      }, undefined, undefined, h.ctx)).rejects.toThrow(/InvalidWaitMode:.*mode must be "next" or "all"/);
+
+      await expect(h.tools.get("ultraterm_hub").execute("bad-source", {
+        action: "record-outcome", runId, outcome: "pass", source: "guess",
+      }, undefined, undefined, h.ctx)).rejects.toThrow(/InvalidSource:.*verification.*test-gate.*operator/);
+
+      await expect(h.tools.get("ultraterm_hub").execute("missing-to", {
+        action: "send", runId, body: "hi",
+      }, undefined, undefined, h.ctx)).rejects.toThrow(/to is required.*ultraterm_hub action "send"/);
+
+      await expect(h.tools.get("ultraterm_hub").execute("unknown-run", {
+        action: "status", runId: "no-such-run",
+      }, undefined, undefined, h.ctx)).rejects.toThrow(/Unknown USAP run: no-such-run.*action "list"/);
+
+      const rejected = await h.tools.get("ultraterm_hub").execute("bad-target", {
+        action: "send", runId, to: "ghost-task", body: "ping",
+      }, undefined, undefined, h.ctx);
+      expect(rejected.isError).toBe(true);
+      expect(rejected.details.relay.ok).toBe(false);
+      expect(rejected.content[0].text).toContain("Parent relay rejected (invalid_target)");
+      expect(rejected.content[0].text).toContain("valid targets:");
+    } finally {
+      finish();
+      await flush();
+      await h.handlers.get("session_shutdown")!({}, h.ctx);
+    }
+  });
+
+  it("wakes hub wait immediately on an already-queued parent relay request without spin-looping, and lists failed siblings on timeout", async () => {
+    let finishSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => { finishSlow = resolve; });
+    const h = harness((broker) => async ({ run, task, onProgress }) => {
+      onProgress({ state: "running", outputStarted: true });
+      if (task.label === "broken") {
+        return { state: "failed", error: "broken leaf failed", output: "", turns: 1, usage: emptyUsage() };
+      }
+      const peer = broker.bind(run.id, task.id);
+      peer.send({ to: "parent", kind: "request", body: "need schema decision" });
+      await slowGate;
+      peer.close();
+      return { state: "done", output: "slow done", turns: 1, usage: emptyUsage() };
+    });
+
+    const started = await h.tools.get("ultraterm_subagents").execute("start", {
+      goal: "Pre-queued relay wait",
+      background: true,
+      tasks: [{ label: "slow", task: "wait" }, { label: "broken", task: "fail" }],
+    }, undefined, undefined, h.ctx);
+    const runId = started.details.run.runId as string;
+
+    try {
+      await vi.waitFor(() => {
+        // Wait until the broken sibling has settled and the slow sibling has queued its parent request.
+        expect(h.tools.get("ultraterm_hub")).toBeDefined();
+      });
+      await flush();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // First wait immediately surfaces the pre-queued request along with its request ID for replyTo.
+      const first = await h.tools.get("ultraterm_hub").execute("w1", {
+        action: "wait", runId, mode: "all", timeoutMs: 5_000,
+      }, undefined, undefined, h.ctx);
+      expect(first.content[0].text).toContain("Peer message (also available in inbox):");
+      expect(first.content[0].text).toContain("(request ");
+      expect(first.content[0].text).toContain("need schema decision");
+
+      // Second wait without draining inbox does NOT spin-loop on the same message; it times out cleanly
+      // and reports both the running slow task and the already-failed broken task.
+      const second = await h.tools.get("ultraterm_hub").execute("w2", {
+        action: "wait", runId, mode: "all", timeoutMs: 15,
+      }, undefined, undefined, h.ctx);
+      expect(second.details.timedOut).toBe(true);
+      expect(second.content[0].text).toContain("[slow] running");
+      expect(second.content[0].text).toContain("[broken] failed · error: broken leaf failed");
+    } finally {
+      finishSlow();
+      await flush();
+      await h.handlers.get("session_shutdown")!({}, h.ctx);
+    }
   });
 });

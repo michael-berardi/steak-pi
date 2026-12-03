@@ -68,6 +68,7 @@ export function acpError(error: unknown, phase: "initialize" | "prompt"): AgyErr
     return new AgyError("signed-out", `agy is not signed in (ACP said: ${cleanAgyText(error.rpc.message)}); run agy once to sign in.`, { cause: error });
   }
   const message = cleanAgyText(error instanceof Error ? error.message : String(error));
+  if (/cancelled by Pi/i.test(message)) return new AgyError("cancelled", `ACP ${phase} cancelled: ${message}`, { cause: error });
   if (/timed out|no ACP response|no ACP activity/i.test(message)) return new AgyError("timeout", `ACP ${phase} timed out: ${message}`, { cause: error });
   return new AgyError("protocol", `ACP ${phase} failed: ${message}`, { cause: error });
 }
@@ -78,6 +79,9 @@ export interface AcpSessionOptions {
   env: Record<string, string | undefined>;
   /** Isolates concurrent ACP sessions (for example parallel USAP workers) in the same process. */
   sessionKey?: string;
+  /** True for bounded USAP workers: never inherit the parent's interactive permission or plan handlers,
+   * reject every non-declared-pi-tools permission request, and survive main-session resets. */
+  isolated?: boolean;
   /** Tool declarations from Pi's normalized transcript, advertised over the loopback MCP bridge. */
   tools?: BridgeTool[];
   toolLoop?: AcpToolLoop;
@@ -88,6 +92,8 @@ export interface AcpSessionOptions {
 
 export class AcpSession {
   readonly sessionId: string;
+  readonly cwd: string;
+  readonly isolated: boolean;
   readonly child: ChildProcess;
   readonly bridge: McpBridge;
   private readonly peer: AcpPeer;
@@ -113,8 +119,10 @@ export class AcpSession {
   private lastOccupancy?: ReturnType<typeof normalizeAcpUsage>;
   private lastPromptUsage?: ReturnType<typeof normalizeAcpUsage>;
 
-  private constructor(init: { sessionId: string; child: ChildProcess; bridge: McpBridge; peer: AcpPeer; options: AcpConfigOption[]; toolLoop: AcpToolLoop; advertisedTools: Set<string>; env: Record<string, string | undefined>; onPermission?: AcpPermissionHandler; hasPendingPermission: () => boolean }) {
+  private constructor(init: { sessionId: string; cwd: string; isolated: boolean; child: ChildProcess; bridge: McpBridge; peer: AcpPeer; options: AcpConfigOption[]; toolLoop: AcpToolLoop; advertisedTools: Set<string>; env: Record<string, string | undefined>; onPermission?: AcpPermissionHandler; hasPendingPermission: () => boolean }) {
     this.sessionId = init.sessionId;
+    this.cwd = init.cwd;
+    this.isolated = init.isolated;
     this.child = init.child;
     this.bridge = init.bridge;
     this.peer = init.peer;
@@ -127,6 +135,7 @@ export class AcpSession {
   }
 
   static async create(options: AcpSessionOptions): Promise<AcpSession> {
+    const isolated = options.isolated === true;
     const toolLoop = options.toolLoop ?? new AcpToolLoop();
     const initialTools = options.tools ?? [];
     toolLoop.setTools(initialTools);
@@ -148,6 +157,7 @@ export class AcpSession {
         ["acp", "--process-per-session", "--disable-telemetry"],
         options.cwd,
         { ...options.env, STEAK_PI_ACP_HOST: "1" },
+        options.bin,
       );
       child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4_000); });
       toolLoop.setCanceller(() => { peer?.notify("session/cancel", { sessionId: self?.sessionId }); });
@@ -162,7 +172,13 @@ export class AcpSession {
           pendingPermissions++;
           try {
             const declared = new Set((await (self?.toolLoop ?? toolLoop).source().list()).map((t) => t.name));
-            return await answerPermission(params, self?.onPermission ?? options.onPermission ?? permissionHandler, self?.toolLoop.turn?.cancelled ?? false, declared);
+            // An isolated USAP worker never inherits the parent's interactive permissionHandler: every
+            // non-declared-pi-tools tool (including native write/edit/bash on read-only/no-bash leaves) is
+            // automatically rejected so agy can never escape Pi's ownedPaths/readPaths/allowBash guard.
+            const handler = isolated
+              ? (self?.onPermission ?? options.onPermission)
+              : (self?.onPermission ?? options.onPermission ?? permissionHandler);
+            return await answerPermission(params, handler, self?.toolLoop.turn?.cancelled ?? false, declared, { denyUnbridged: isolated && handler === undefined });
           } finally {
             pendingPermissions = Math.max(0, pendingPermissions - 1);
             peer?.touch();
@@ -197,7 +213,7 @@ export class AcpSession {
         }],
       }, { signal: options.signal, timeoutMs: options.timeoutMs ?? 20_000 });
       if (!created?.sessionId) throw new AgyError("protocol", "ACP session/new returned no sessionId");
-      const session = new AcpSession({ sessionId: created.sessionId, child, bridge, peer, options: created.configOptions ?? [], toolLoop, advertisedTools, env: options.env, onPermission: options.onPermission, hasPendingPermission: () => pendingPermissions > 0 });
+      const session = new AcpSession({ sessionId: created.sessionId, cwd: options.cwd, isolated, child, bridge, peer, options: created.configOptions ?? [], toolLoop, advertisedTools, env: options.env, onPermission: options.onPermission, hasPendingPermission: () => pendingPermissions > 0 });
       self = session;
       session.contextWindow = contextWindowFromOptions(session.options);
       return session;
@@ -220,7 +236,7 @@ export class AcpSession {
   private receiveUpdate(update: TurnUpdate): void {
     this.toolLoop.turn?.emit(update);
     if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) this.options = update.configOptions as AcpConfigOption[];
-    if (update.sessionUpdate === "plan" && Array.isArray(update.entries)) {
+    if (update.sessionUpdate === "plan" && Array.isArray(update.entries) && !this.isolated) {
       try { planHandler?.(update.entries as AcpPlanEntry[]); } catch { /* plan rendering never breaks the turn */ }
     }
     if (update.sessionUpdate === "usage_update") {
@@ -457,6 +473,7 @@ export async function answerPermission(
   handler: AcpPermissionHandler | undefined,
   cancelled: boolean,
   declaredTools: ReadonlySet<string> = new Set(),
+  optionsArg: { denyUnbridged?: boolean } = {},
 ): Promise<{ outcome: { outcome: string; optionId?: string } }> {
   const options: AcpPermissionRequest["options"] = Array.isArray(params?.options) ? params.options : [];
   if (cancelled) return { outcome: { outcome: "cancelled" } };
@@ -466,7 +483,7 @@ export async function answerPermission(
     const allowOnce = options.find((o) => String(o.kind ?? "") === "allow_once") ?? options.find((o) => String(o.kind ?? "").startsWith("allow"));
     if (allowOnce) return { outcome: { outcome: "selected", optionId: String(allowOnce.optionId) } };
   }
-  if (isShadowedDuplicateUsapTool(toolName, toolTitle, declaredTools) || isShadowedNativeTool(toolName, toolTitle, declaredTools)) {
+  if (optionsArg.denyUnbridged || isShadowedDuplicateUsapTool(toolName, toolTitle, declaredTools) || isShadowedNativeTool(toolName, toolTitle, declaredTools)) {
     const rejected = options.find((o) => String(o.kind ?? "").startsWith("reject"));
     return rejected ? { outcome: { outcome: "selected", optionId: String(rejected.optionId) } } : { outcome: { outcome: "cancelled" } };
   }
@@ -483,7 +500,7 @@ export async function answerPermission(
 
 const DEFAULT_SESSION_KEY = "default";
 const activeSessions = new Map<string, AcpSession>();
-const creatingSessions = new Map<string, Promise<AcpSession>>();
+const creatingSessions = new Map<string, { isolated: boolean; promise: Promise<AcpSession> }>();
 
 /** Create lazily on first ACP inference and reuse per sessionKey (defaulting to the main Pi session). */
 export async function getAcpSession(options: AcpSessionOptions): Promise<AcpSession> {
@@ -491,11 +508,18 @@ export async function getAcpSession(options: AcpSessionOptions): Promise<AcpSess
   const existing = activeSessions.get(key);
   if (existing && !existing.closed) return existing;
   const inflight = creatingSessions.get(key);
-  if (inflight) return inflight;
+  if (inflight) return inflight.promise;
+  const entry = { isolated: options.isolated === true, promise: undefined as unknown as Promise<AcpSession> };
   const promise = AcpSession.create(options)
-    .then((session) => { activeSessions.set(key, session); return session; })
-    .finally(() => { if (creatingSessions.get(key) === promise) creatingSessions.delete(key); });
-  creatingSessions.set(key, promise);
+    .then((session) => {
+      // Only publish into activeSessions if closeAcpSession / resetAcpSessions did not supersede this creation.
+      if (creatingSessions.get(key) === entry) activeSessions.set(key, session);
+      else void session.close();
+      return session;
+    })
+    .finally(() => { if (creatingSessions.get(key) === entry) creatingSessions.delete(key); });
+  entry.promise = promise;
+  creatingSessions.set(key, entry);
   return promise;
 }
 
@@ -509,17 +533,27 @@ export async function closeAcpSession(sessionKey: string): Promise<void> {
   const inflight = creatingSessions.get(key);
   creatingSessions.delete(key);
   if (inflight) {
-    try { closing.push(await inflight); } catch { /* creation already reports its own cause */ }
+    try { closing.push(await inflight.promise); } catch { /* creation already reports its own cause */ }
   }
   await Promise.all(closing.map((session) => session.close()));
 }
 
-/** Branch, compaction and new session make the live ACP conversation unsafe to reuse. */
-export async function resetAcpSessions(): Promise<void> {
-  const closing = [...activeSessions.values()];
-  activeSessions.clear();
-  const inflight = [...creatingSessions.values()];
-  creatingSessions.clear();
+/** Branch, compaction and new session make the live ACP conversation unsafe to reuse.
+ * Pass `{ keepIsolated: true }` on main-session lifecycle events so running USAP workers are untouched. */
+export async function resetAcpSessions(options: { keepIsolated?: boolean } = {}): Promise<void> {
+  const keepIsolated = options.keepIsolated === true;
+  const closing: AcpSession[] = [];
+  for (const [key, session] of [...activeSessions.entries()]) {
+    if (keepIsolated && session.isolated) continue;
+    activeSessions.delete(key);
+    closing.push(session);
+  }
+  const inflight: Promise<AcpSession>[] = [];
+  for (const [key, entry] of [...creatingSessions.entries()]) {
+    if (keepIsolated && entry.isolated) continue;
+    creatingSessions.delete(key);
+    inflight.push(entry.promise);
+  }
   for (const pending of inflight) {
     try { closing.push(await pending); } catch { /* creation already reports its own cause */ }
   }

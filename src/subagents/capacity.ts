@@ -50,9 +50,10 @@ function defaults(): CapacityConfig {
 }
 
 function sanitizeProviders(input: unknown): Record<string, number> | undefined {
-  if (input === null || typeof input !== "object") return undefined;
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return undefined;
   const out: Record<string, number> = {};
   for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 64) {
       out[key] = value;
     }
@@ -97,10 +98,18 @@ export function loadCapacityConfig(path = configPath()): CapacityConfig {
   }
 }
 
+function ownProviderCap(providers: Record<string, number>, provider: string): number | undefined {
+  if (!Object.prototype.hasOwnProperty.call(providers, provider)) return undefined;
+  const value = providers[provider];
+  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? value : undefined;
+}
+
 export function sessionCap(config: CapacityConfig, provider: string): number {
-  return Math.min(config.session.providers[provider] ?? config.session.global, config.session.global, MAX_CONCURRENCY);
+  const configured = ownProviderCap(config.session.providers, provider);
+  return Math.min(configured ?? config.session.global, config.session.global, MAX_CONCURRENCY);
 }
 
 export function machineCap(config: CapacityConfig, provider: string): number {
-  return Math.min(config.machine.providers[provider] ?? config.machine.global, config.machine.global);
+  const configured = ownProviderCap(config.machine.providers, provider);
+  return Math.min(configured ?? config.machine.global, config.machine.global);
 }

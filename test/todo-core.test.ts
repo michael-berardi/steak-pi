@@ -338,3 +338,137 @@ describe("phase-name collisions and stable numbering", () => {
     expect(text).toContain("Overall: 0/2 done");
   });
 });
+
+describe("hardened op validation, purity, and reason lifecycle", () => {
+  it("never mutates caller state in place for single ops", () => {
+    const original = plan();
+    const snapshot = structuredClone(original);
+    const next = applyOp(original, { op: "done", task: "install deps" }).state;
+    expect(original).toEqual(snapshot);
+    expect(next.phases[0].items[0].status).toBe("done");
+  });
+
+  it("rejects blank or duplicate phase and task names on init and append", () => {
+    expect(() => applyOp(empty, { op: "init", list: [{ phase: "   ", items: ["a"] }] }))
+      .toThrowError(new TodoError("init phase 1 must have a non-empty phase name"));
+    expect(() => applyOp(empty, { op: "init", list: [{ phase: "Build", items: ["  "] }] }))
+      .toThrowError(new TodoError("init phase 1 items must be non-empty strings"));
+    expect(() => applyOp(empty, { op: "init", list: [
+      { phase: "Build", items: ["a"] },
+      { phase: "Build", items: ["b"] },
+    ]}))
+      .toThrowError(new TodoError("init contains duplicate phase name: Build"));
+    expect(() => applyOp(empty, { op: "init", list: [
+      { phase: "Build", items: ["run tests"] },
+      { phase: "Verify", items: ["run tests"] },
+    ]}))
+      .toThrowError(new TodoError("duplicate task name: run tests — task names must be unique across the plan"));
+
+    const state = plan();
+    const before = structuredClone(state);
+    expect(() => applyOp(state, { op: "append", phase: "Build", items: ["install deps"] }))
+      .toThrowError(new TodoError("duplicate task name: install deps — task names must be unique across the plan"));
+    expect(() => applyOp(state, { op: "append", phase: "Build", items: ["new", "new"] }))
+      .toThrowError(new TodoError("duplicate task name: new — task names must be unique across the plan"));
+    expect(state).toEqual(before);
+  });
+
+  it("validates append phase and items cleanly without raw TypeError", () => {
+    const state = plan();
+    const before = structuredClone(state);
+    expect(() => applyOp(state, { op: "append", phase: "  ", items: ["x"] }))
+      .toThrowError(new TodoError("append requires a phase"));
+    expect(() => applyOp(state, { op: "append", phase: "Build" } as unknown as TodoOp))
+      .toThrowError(new TodoError("append requires a non-empty items array"));
+    expect(() => applyOp(state, { op: "append", phase: "Build", task: "x" } as unknown as TodoOp))
+      .toThrowError(new TodoError("append requires a non-empty items array (pass items: [...], not task)"));
+    expect(() => applyOp(state, { op: "append", phase: "Build", items: [] }))
+      .toThrowError(new TodoError("append requires a non-empty items array"));
+    expect(() => applyOp(state, { op: "append", phase: "Build", items: ["ok", "  "] }))
+      .toThrowError(new TodoError("append items must be non-empty strings"));
+    expect(() => applyOp(state, { op: "append", phase: "Build", items: [123] } as unknown as TodoOp))
+      .toThrowError(new TodoError("append items must be non-empty strings"));
+    expect(state).toEqual(before);
+  });
+
+  it("clears stale block reasons on start, done, phase completion, and blank re-block", () => {
+    let state = plan();
+    state = applyOp(state, { op: "block", task: "install deps", reason: "needs 2FA\ncode" }).state;
+    expect(state.phases[0].items[0].reason).toBe("needs 2FA code");
+    expect(render(state)).toContain("Overall: 0/4 done (1 blocked).");
+
+    // Re-blocking without a reason clears the stale external reason.
+    const reblocked = applyOp(state, { op: "block", task: "install deps" }).state;
+    expect(reblocked.phases[0].items[0].status).toBe("blocked");
+    expect(reblocked.phases[0].items[0].reason).toBeUndefined();
+
+    // Starting a blocked task clears its reason (single and bulk).
+    const started = applyOp(state, { op: "start", task: "install deps" }).state;
+    expect(started.phases[0].items[0].status).toBe("in_progress");
+    expect(started.phases[0].items[0].reason).toBeUndefined();
+
+    const bulkStarted = applyOp(state, { op: "start", items: ["install deps"] }).state;
+    expect(bulkStarted.phases[0].items[0].reason).toBeUndefined();
+
+    // Completing a blocked task or phase clears its reason (single, phase, and bulk).
+    const doneSingle = applyOp(state, { op: "done", task: "install deps" }).state;
+    expect(doneSingle.phases[0].items[0].reason).toBeUndefined();
+
+    const donePhase = applyOp(state, { op: "done", phase: "Setup" }).state;
+    expect(donePhase.phases[0].items[0].reason).toBeUndefined();
+
+    const doneBulk = applyOp(state, { op: "done", items: ["install deps"] }).state;
+    expect(doneBulk.phases[0].items[0].reason).toBeUndefined();
+  });
+
+  it("validates reason type on single block and rejects phase on task-only ops", () => {
+    const state = plan();
+    expect(() => applyOp(state, { op: "block", task: "install deps", reason: 42 } as unknown as TodoOp))
+      .toThrowError(new TodoError("block reason must be a string"));
+    expect(() => applyOp(state, { op: "start", phase: "Setup" } as unknown as TodoOp))
+      .toThrowError(new TodoError("start targets tasks only, not a phase"));
+    expect(() => applyOp(state, { op: "start", task: "install deps", phase: "Setup" } as unknown as TodoOp))
+      .toThrowError(new TodoError("start cannot combine task and phase"));
+    expect(() => applyOp(state, { op: "block", phase: "Setup" } as unknown as TodoOp))
+      .toThrowError(new TodoError("block targets tasks only, not a phase"));
+    expect(() => applyOp(state, { op: "unblock", phase: "Setup" } as unknown as TodoOp))
+      .toThrowError(new TodoError("unblock targets tasks only, not a phase"));
+  });
+
+  it("rejects unblock on non-blocked tasks (single and atomic bulk)", () => {
+    let state = plan();
+    state = applyOp(state, { op: "done", task: "install deps" }).state;
+    state = applyOp(state, { op: "block", task: "implement core", reason: "needs credential" }).state;
+    const before = structuredClone(state);
+
+    expect(() => applyOp(state, { op: "unblock", task: "install deps" }))
+      .toThrowError(new TodoError("task is not blocked: install deps (status: done)"));
+    expect(() => applyOp(state, { op: "unblock", task: "write config" }))
+      .toThrowError(new TodoError("task is not blocked: write config (status: in_progress)"));
+    expect(() => applyOp(state, { op: "unblock", items: ["implement core", "add tests"] }))
+      .toThrowError(new TodoError("task is not blocked: add tests (status: pending)"));
+    expect(state).toEqual(before);
+  });
+
+  it("trims selectors and surfaces legacy duplicate tasks as ambiguous instead of silently picking the first", () => {
+    const state = plan();
+    const trimmed = applyOp(state, { op: "done", task: "  install deps  " }).state;
+    expect(trimmed.phases[0].items[0].status).toBe("done");
+
+    const legacyDupes: TodoState = {
+      phases: [
+        { name: "One", items: [{ content: "check", status: "done" }] },
+        { name: "Two", items: [{ content: "check", status: "in_progress" }] },
+      ],
+    };
+    expect(() => applyOp(legacyDupes, { op: "done", task: "check" }))
+      .toThrowError(new TodoError("ambiguous task: check (duplicate task names exist; target by phase)"));
+    const byPhase = applyOp(legacyDupes, { op: "done", phase: "Two" }).state;
+    expect(byPhase.phases[1].items[0].status).toBe("done");
+  });
+
+  it("names unsupported ops and valid alternatives", () => {
+    expect(() => applyOp(plan(), { op: "bogus" } as unknown as TodoOp))
+      .toThrowError(/unsupported op: bogus \(expected one of: init, start, done, drop, block, unblock, append, rm, view\)/);
+  });
+});

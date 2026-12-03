@@ -31,8 +31,8 @@
  */
 import { spawn as nodeSpawn, execFileSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { realpathSync, statSync } from "node:fs";
-import { dirname, resolve as resolvePath, sep } from "node:path";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve as resolvePath, sep } from "node:path";
 import { homedir } from "node:os";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ClaudeSpawn, ClaudeSpawnHandle } from "./claude-worker.ts";
@@ -41,7 +41,7 @@ import { readPathPromptLines, verifyGrantedReadPath } from "./read-paths.ts";
 import { isRetiredRoute, retiredRouteError } from "../retired-model-selection.ts";
 import { OUTPUT_LIMIT, addUsage, emptyUsage, harnessOf, sanitizeUsage,
   type RunRecord, type TaskRecord, type UsageTotals, type WorkerProgress, type WorkerResult, type WorkerRunner } from "./types.ts";
-import { DSH_APIS, DSH_KEY_ENV, DSH_NOT_INSTALLED, dshRouteModel, dshRouteRefusal, isDshEffort, resolveDshExecutable,
+import { DSH_APIS, DSH_KEY_ENV, DSH_NOT_INSTALLED, DSH_RESERVED_PROVIDERS, dshNotInstalledCause, dshRouteModel, dshRouteRefusal, isDshEffort, resolveDshExecutable,
   type DshEffort } from "./dsh-routes.ts";
 import { truncatePiWorkerOutput, WORKER_CHECK_SCOPE, workerFinalReportInstructions, workerFinishPermission, workerImplementationGate, workerTestGate } from "./pi-worker.ts";
 import { workerJournal } from "./coordinator.ts";
@@ -87,6 +87,10 @@ export function dshWorkerEnv(base: NodeJS.ProcessEnv, routeKey: string): NodeJS.
     env[key] = value;
   }
   env[DSH_KEY_ENV] = routeKey;
+  // A USAP leaf runs as a top-level `steak-dsh run` process, so steak-dsh's finish-guard plugin cannot tell
+  // from the session header that this is a bounded child reporting to a parent orchestrator. Turn it off so
+  // leaves reporting parent follow-ups are never pushed into extra turns.
+  env.STEAK_DSH_FINISH_GUARD = "0";
   return env;
 }
 
@@ -109,16 +113,57 @@ export interface DshWorkerPermissions {
  * fewer than three levels below the filesystem root. With allowBash the shell can write anywhere inside a
  * granted root, which is why the root must never be broad.
  */
+/** Resolve a path through its nearest existing ancestor so nested not-yet-created paths inside cwd
+ * project cleanly without masking dangling symlinks. Returns undefined when an ancestor is a dangling symlink. */
+function physicalProjection(target: string): string | undefined {
+  let current = resolvePath(target);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      lstatSync(current);
+      try {
+        const real = realpathSync(current);
+        return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+      } catch {
+        return undefined;
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+      const parent = dirname(current);
+      if (parent === current) return undefined;
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function comparablePath(value: string): string {
+  const normalized = process.platform === "darwin" ? value.normalize("NFC") : value;
+  return process.platform === "darwin" || process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
 export function dshWritableRoots(ownedPaths: readonly string[], cwd: string | undefined, home: string = homedir()): string[] {
   const real = (path: string): string => { try { return realpathSync(path); } catch { return resolvePath(path); } };
   const isDir = (path: string): boolean => { try { return statSync(path).isDirectory(); } catch { return false; } };
   const base = cwd === undefined ? undefined : real(cwd);
   const realHome = real(home);
-  const inside = (path: string, root: string): boolean => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+  const inside = (path: string, root: string): boolean => {
+    const a = comparablePath(path);
+    const b = comparablePath(root);
+    return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep);
+  };
   const roots: string[] = [];
   for (const owned of ownedPaths) {
     const target = resolvePath(owned);
     const named = JSON.stringify(owned.slice(0, 120));
+    // Paths inside the run cwd (including nested directories that do not exist yet) already fall inside
+    // workspace-write and need no --add-dir grant. Check their physical projection before demanding an
+    // existing parent directory.
+    if (base !== undefined) {
+      const projected = physicalProjection(target);
+      if (projected !== undefined && inside(projected, base)) continue;
+    }
     let dir: string;
     if (isDir(target)) dir = real(target);
     else if (isDir(dirname(target))) dir = real(dirname(target));
@@ -138,12 +183,16 @@ export function dshWorkerArgs(model: DshModel, permissions: DshWorkerPermissions
       throw new Error("steak-dsh sessionId must be a safe non-empty identifier without whitespace or control characters");
     }
   }
+  if (DSH_RESERVED_PROVIDERS.has(model.provider)) {
+    throw new Error(`steak-dsh provider ${JSON.stringify(model.provider)} is reserved by the CLI for a built-in or removed route and cannot be launched with --base-url`);
+  }
   if (!(DSH_APIS as readonly string[]).includes(model.api)) {
     throw new Error(`steak-dsh cannot serve the native API ${JSON.stringify(String(model.api).slice(0, 40))} of ${model.provider}/${model.id}; it supports ${DSH_APIS.join(", ")}`);
   }
   let baseUrl: URL;
   try { baseUrl = new URL(model.baseUrl); } catch { throw new Error(`steak-dsh route ${model.provider}/${model.id} has no usable base URL`); }
   if (baseUrl.protocol !== "https:" && baseUrl.protocol !== "http:") throw new Error(`steak-dsh route ${model.provider}/${model.id} needs an http(s) base URL`);
+  if (baseUrl.username !== "" || baseUrl.password !== "") throw new Error(`steak-dsh route ${model.provider}/${model.id} has credentials in its base URL; the CLI passes the URL on argv and refuses it`);
   if (!Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0) throw new Error(`steak-dsh route ${model.provider}/${model.id} has no positive context window`);
   const ownedPaths = permissions.ownedPaths ?? [];
   if (permissions.mayEdit && ownedPaths.length === 0) throw new Error("steak-dsh mayEdit leaves require at least one owned path");
@@ -151,6 +200,7 @@ export function dshWorkerArgs(model: DshModel, permissions: DshWorkerPermissions
   for (const owned of ownedPaths) {
     if (!owned.startsWith("/")) throw new Error(`steak-dsh owned path must be absolute: ${JSON.stringify(owned.slice(0, 120))}`);
     if (/[\u0000-\u001f\u007f]/.test(owned)) throw new Error("steak-dsh owned path contains control characters and cannot be enforced exactly");
+    if (owned.split(/[\\/]/).includes("..")) throw new Error(`steak-dsh owned path must not contain traversal segments: ${JSON.stringify(owned.slice(0, 120))}`);
   }
   const declaredReadPaths = (permissions.readPaths ?? []).map((path, index) => verifyGrantedReadPath(path, `readPaths[${index}]`));
   if (permissions.mayEdit && declaredReadPaths.length > 0) throw new Error("steak-dsh readPaths are read-only and cannot be granted to a mayEdit leaf");
@@ -414,27 +464,50 @@ export function defaultDshSpawn(executable: string): DshSpawn {
     }
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
+    const killGroup = (signal?: NodeJS.Signals): boolean => {
+      const sig = (signal ?? "SIGTERM") as NodeJS.Signals;
+      if (process.platform === "win32" || !child.pid) return child.kill(sig);
+      const exited = child.exitCode !== null || child.signalCode !== null;
+      // No identity could be captured at launch (ps failed): the child handle is still ours, so signal it
+      // directly instead of leaving a running worker that nothing can stop.
+      if (!launchedIdentity) return exited ? false : child.kill(sig);
+      // While the leader runs, the pid must still be the process we started. After it exits, its process
+      // group id cannot be reused while a member is alive, so a leftover member is still ours to stop.
+      if (!exited && identity() !== launchedIdentity) return false;
+      try { process.kill(-child.pid, sig); return true; }
+      catch { return false; }
+    };
+    // If the CLI exits while a descendant process still holds stdout/stderr open, Node's `close` event would
+    // never fire and the worker would hang until the run deadline. Give pipes a brief drain window, then reap
+    // the detached process group and destroy the pipes so `close` settles cleanly with the child's exit code.
+    let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
+    child.once("exit", () => {
+      exitDrainTimer = setTimeout(() => {
+        killGroup("SIGKILL");
+        try { child.stdout?.destroy(); } catch { /* already destroyed */ }
+        try { child.stderr?.destroy(); } catch { /* already destroyed */ }
+      }, 500);
+      exitDrainTimer.unref?.();
+    });
+    child.once("close", () => {
+      if (exitDrainTimer !== undefined) { clearTimeout(exitDrainTimer); exitDrainTimer = undefined; }
+    });
+    // Always absorb EPIPE / ERR_STREAM_DESTROYED on stdin: when steak-dsh exits immediately (e.g. exit 78
+    // missing dsh or exit 2 bad flags) before reading stdin, a broken pipe must never mask the real exit code.
+    let forwardError: ((error: Error) => void) | undefined;
+    child.stdin?.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED") return;
+      forwardError?.(error);
+    });
     return {
       pid: child.pid,
       onExit(listener) { child.on("close", (code, signal) => listener(code, signal)); },
-      onError(listener) { child.on("error", listener); child.stdin?.on("error", listener); },
+      onError(listener) { forwardError = listener; child.on("error", listener); },
       onStdout(listener) { child.stdout?.on("data", (chunk: string) => listener(chunk)); },
       onStderr(listener) { child.stderr?.on("data", (chunk: string) => listener(chunk)); },
       writeStdin(text) { child.stdin?.write(text); },
       endStdin() { child.stdin?.end(); },
-      kill(signal) {
-        const sig = (signal ?? "SIGTERM") as NodeJS.Signals;
-        if (process.platform === "win32" || !child.pid) return child.kill(sig);
-        const exited = child.exitCode !== null || child.signalCode !== null;
-        // No identity could be captured at launch (ps failed): the child handle is still ours, so signal it
-        // directly instead of leaving a running worker that nothing can stop.
-        if (!launchedIdentity) return exited ? false : child.kill(sig);
-        // While the leader runs, the pid must still be the process we started. After it exits, its process
-        // group id cannot be reused while a member is alive, so a leftover member is still ours to stop.
-        if (!exited && identity() !== launchedIdentity) return false;
-        try { process.kill(-child.pid, sig); return true; }
-        catch { return false; }
-      },
+      kill: killGroup,
     };
   };
 }
@@ -490,8 +563,21 @@ function settleWithin(promise: Promise<void>, timeoutMs: number): Promise<void> 
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     promise,
-    new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); timer.unref?.(); }),
   ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+}
+
+const PATCH_TARGET = /^\*\*\* (?:Update File|Add File|Delete File|Move to): (.+)$/gm;
+
+/** Extract file paths touched by a steak-dsh edit tool call (including apply_patch headers). */
+export function dshEditCallTargets(tool: string, rawInput: unknown): string[] {
+  const input = rawInput && typeof rawInput === "object" ? rawInput as Record<string, unknown> : {};
+  if (tool === "apply_patch") {
+    const text = typeof input.input === "string" ? input.input : typeof input.patch === "string" ? input.patch : "";
+    return [...text.matchAll(PATCH_TARGET)].map((match) => match[1].trim()).filter(Boolean);
+  }
+  const target = typeof input.file_path === "string" ? input.file_path : typeof input.path === "string" ? input.path : undefined;
+  return target ? [target] : [];
 }
 
 /** The last non-empty stderr line, bounded and redacted: the named cause of an ordinary failure. */
@@ -521,8 +607,17 @@ export function classifyDshWorkerState(input: {
   if (state.turnLimitReached) {
     return { state: "failed", error: `Child exhausted the ${maxTurns}-turn limit (steak-dsh turn budget); the partial report above is evidence, not acceptance` };
   }
-  if (state.incompleteFrame) return { state: "failed", error: "steak-dsh ended with an incomplete NDJSON frame" };
-  if (exitCode === 78) return { state: "failed", error: `${DSH_NOT_INSTALLED} (the CLI exited 78)` };
+  if (exitCode === 78) {
+    return { state: "failed", error: `${DSH_NOT_INSTALLED} (the CLI exited 78${input.stderrLine ? `: ${input.stderrLine}` : ""})` };
+  }
+  if (state.incompleteFrame) {
+    if (exitCode !== 0 || exitSignal !== null) {
+      const quota = input.stderrLine === undefined ? undefined : dshQuotaCause(input.stderrLine, input.key);
+      if (quota !== undefined) return { state: "failed", error: quota };
+      return { state: "failed", error: `steak-dsh ended with an incomplete NDJSON frame (CLI exited with code ${exitCode}${exitSignal ? ` (signal ${exitSignal})` : ""}${input.stderrLine ? `: ${input.stderrLine}` : ""})` };
+    }
+    return { state: "failed", error: "steak-dsh ended with an incomplete NDJSON frame" };
+  }
   if (exitCode !== 0 || exitSignal !== null) {
     const quota = input.stderrLine === undefined ? undefined : dshQuotaCause(input.stderrLine, input.key);
     if (quota !== undefined) return { state: "failed", error: quota };
@@ -575,7 +670,7 @@ export function createDshWorkerRunner(options: DshWorkerRunnerOptions): WorkerRu
     }
     const baseEnv = options.env ?? process.env;
     const executable = options.executable ?? resolveDshExecutable(baseEnv);
-    if (executable === undefined) return fail(dshRouteRefusal(run.model, DSH_NOT_INSTALLED));
+    if (executable === undefined) return fail(dshRouteRefusal(run.model, dshNotInstalledCause(baseEnv)));
     // Dispatch eligibility is not a permanent grant: re-check the login shape at every launch.
     if (runtime.dsh.isUsingOAuth(model)) {
       return fail(dshRouteRefusal(run.model, `the inner model ${innerRoute} is served by an OAuth-only login; the steak-dsh harness needs an API key`));
@@ -603,7 +698,7 @@ export function createDshWorkerRunner(options: DshWorkerRunnerOptions): WorkerRu
       outputParts: [], outputLength: 0, toolErrors: 0, toolSuccesses: 0,
       turns: 0, turnLimitReached: false, usage: emptyUsage(), sawFinal: false,
     };
-    const pendingCalls = new Map<string, { tool: string; path?: string }>();
+    const pendingCalls = new Map<string, { tool: string; paths: string[] }>();
     const journal = workerJournal(task);
     const spawn = options.spawn ?? defaultDshSpawn(executable);
     let spawnError: Error | undefined;
@@ -638,6 +733,7 @@ export function createDshWorkerRunner(options: DshWorkerRunnerOptions): WorkerRu
       }
       killed = true;
       stopDeadline = setTimeout(stopExpired, abortGraceMs * 2 + 100);
+      stopDeadline.unref?.();
       child.kill(graceful ? "SIGTERM" : "SIGKILL");
       if (graceful) {
         killTimer = setTimeout(() => { if (!closed && ownsProcess()) child.kill("SIGKILL"); }, abortGraceMs);
@@ -686,14 +782,23 @@ export function createDshWorkerRunner(options: DshWorkerRunnerOptions): WorkerRu
       }
       let newline = stdoutBuffer.indexOf("\n", searchFrom);
       while (newline >= 0) {
-        const line = stdoutBuffer.slice(0, newline).trim();
+        const rawLine = stdoutBuffer.slice(0, newline);
         stdoutBuffer = stdoutBuffer.slice(newline + 1);
         newline = stdoutBuffer.indexOf("\n");
+        if (Buffer.byteLength(rawLine, "utf8") > DSH_FRAME_BYTES_LIMIT) {
+          state.failure = `steak-dsh stream frame exceeded the ${DSH_FRAME_BYTES_LIMIT / 1024 / 1024} MiB frame bound; child terminated`;
+          killOnce(false);
+          return;
+        }
+        const line = rawLine.trim();
         if (line.length === 0) continue;
         const event = parseDshStreamLine(line);
         if (event.kind === "malformed") {
           // Malformed output is terminal: no retry, no reparse, no fallback.
-          state.failure = "steak-dsh emitted malformed NDJSON output";
+          const preview = diagnostic(line, key, 160);
+          state.failure = preview
+            ? `steak-dsh emitted malformed NDJSON output: ${preview}`
+            : "steak-dsh emitted malformed NDJSON output";
           killOnce(false);
           return;
         }
@@ -739,9 +844,8 @@ export function createDshWorkerRunner(options: DshWorkerRunnerOptions): WorkerRu
         }
         if (event.kind === "tool_call") {
           announceOutput();
-          const input = event.input && typeof event.input === "object" ? event.input as { file_path?: unknown; path?: unknown } : {};
-          const target = typeof input.file_path === "string" ? input.file_path : typeof input.path === "string" ? input.path : undefined;
-          pendingCalls.set(event.callId, { tool: event.tool, ...(target !== undefined ? { path: target } : {}) });
+          const paths = dshEditCallTargets(event.tool, event.input);
+          pendingCalls.set(event.callId, { tool: event.tool, paths });
           journal.lastStep = event.tool.toLowerCase();
           onProgress({ state: "running", currentTool: event.tool.slice(0, 80) });
           continue;
@@ -752,8 +856,10 @@ export function createDshWorkerRunner(options: DshWorkerRunnerOptions): WorkerRu
           const call = pendingCalls.get(event.callId);
           if (call) {
             pendingCalls.delete(event.callId);
-            if (event.status !== "error" && call.path !== undefined && ["edit", "write", "apply_patch", "str_replace_editor"].includes(call.tool)) {
-              journal.changedPaths.add(call.path.startsWith("/") ? call.path : `${taskCwd.replace(/\/+$/, "")}/${call.path}`);
+            if (event.status !== "error" && call.paths.length > 0 && ["edit", "write", "apply_patch", "str_replace_editor"].includes(call.tool)) {
+              for (const p of call.paths) {
+                journal.changedPaths.add(p.startsWith("/") ? p : `${taskCwd.replace(/\/+$/, "")}/${p}`);
+              }
             }
           }
           onProgress({ state: "running", currentTool: undefined, toolErrors: state.toolErrors, toolSuccesses: state.toolSuccesses });

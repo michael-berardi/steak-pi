@@ -54,6 +54,7 @@ import {
   MAX_TIMEOUT_MS,
   MAX_WORKER_TURNS,
   PARTIAL_SUMMARY_LIMIT,
+  RELAY_BODY_LIMIT,
   RELAY_MAILBOX_LIMIT,
   TURN_BUDGET_ERROR,
   WORKSPACE_MODES,
@@ -63,6 +64,7 @@ import {
   type ModelSelection,
   type PartialReason,
   type RunRecord,
+  type SubagentRole,
   type TaskClassSelection,
   type TaskForkSource,
   type TaskOutcome,
@@ -136,7 +138,7 @@ const WorkspaceSchema = stringEnum(WORKSPACE_MODES);
 const TaskSchema = Type.Object({
   label: Type.String({ minLength: 1, maxLength: 80 }),
   task: Type.String({ minLength: 1, maxLength: 8_000 }),
-  role: Type.Optional(RoleSchema),
+  role: Type.Optional(Type.Unsafe<SubagentRole>({ ...RoleSchema, description: "scout, worker (default), or reviewer" })),
   mayEdit: Type.Optional(Type.Boolean({ description: "Enable guarded edit/write tools; defaults to false" })),
   ownedPaths: Type.Optional(Type.Array(
     Type.String({ minLength: 1, maxLength: 2_000 }),
@@ -144,10 +146,10 @@ const TaskSchema = Type.Object({
   )),
   readPaths: Type.Optional(Type.Array(
     Type.String({ minLength: 1, maxLength: 2_000 }),
-    { maxItems: 16, description: "Read-only artifact roots outside the run cwd for a read-only task (mayEdit must stay false): a job's captures, screenshots or logs, which must never be staged inside a project checkout. Each entry must be an existing real directory below a private agent home (~/.cache/ut-coordinator/J-NNNN/<folder>, ~/.cache/agent-scratch/<task>/<folder> or ~/.cache/ut-overseer/J-NNNN/<folder>); validated at dispatch and refused with a named error otherwise. Granted read-only (Claude Code --add-dir with Read/Grep/Glob only; a Pi child's read, grep, find and ls), never writable, and never granted on a task that may edit." },
+    { maxItems: 16, description: "Read-only artifact directories outside cwd for read-only tasks (mayEdit must be false; refused on explicit claude-code-api routes). Each entry must be an existing real directory under a private agent home (~/.cache/ut-coordinator/J-NNNN/<folder>, ~/.cache/agent-scratch/<task>/<folder>, or ~/.cache/ut-overseer/J-NNNN/<folder>)." },
   )),
   allowBash: Type.Optional(Type.Boolean({ description: "Enable unsandboxed shell access in the operator trust domain; defaults to false. Claude read-only reviewers never receive Bash; stage git evidence for Read/Grep/Glob." })),
-  taskClass: Type.Optional(Type.String({ pattern: "^[a-z0-9]+(-[a-z0-9]+)*$", minLength: 1, maxLength: TASK_CLASS_MAX_LENGTH, description: "Operator-named task class (a lowercase slug from taskClasses in routing.json). An implicit text worker wave whose class is configured walks that class's chain first, then the normal route; the receipt and dispatch note say which. A class the operator did not configure is ignored with a note, never an error. One run uses one route: tasks of one wave may not name two configured classes, and a class steers only a wave whose every task carries it, that fits the class's slots and, for a maxScope small class, has no task that may both edit and run a shell; otherwise the normal route runs and the note says why." })),
+  taskClass: Type.Optional(Type.String({ pattern: "^[a-z0-9]+(-[a-z0-9]+)*$", minLength: 1, maxLength: TASK_CLASS_MAX_LENGTH, description: "Operator-named task class slug from taskClasses in routing.json. On implicit text worker waves, walks that class's chain first when every task shares the class and fits its slots/scope; unknown classes are ignored with a note; conflicting configured classes in one wave are refused." })),
   dependsOn: Type.Optional(Type.Array(
     Type.String({ minLength: 1, maxLength: 160 }),
     { maxItems: MAX_TASKS, description: "Optional sibling task labels or IDs that must finish (state=done) before this task starts. Validated acyclic at dispatch; compact predecessor pointers are injected automatically when unblocked, and dependent tasks abort cleanly if a dependency fails, aborts, or times out." },
@@ -161,12 +163,12 @@ const TaskSchema = Type.Object({
 /** Public dispatcher schema, exported so contract tests do not have to load Pi. */
 export const ultratermSubagentsSchema = Type.Object({
   goal: Type.String({ minLength: 1, maxLength: 8_000 }),
-  model: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Exact authenticated provider/model for all tasks; mutually exclusive with profile." })),
+  model: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Exact authenticated provider/model (or harness-qualified route) for all tasks; mutually exclusive with profile." })),
   claudeAccount: Type.Optional(Type.String({ pattern: "^[a-z0-9]+(-[a-z0-9]+)*$", minLength: 1, maxLength: 24, description: "Claude subscription account id from claude-accounts.json, e.g. primary, b, team-2. Task-scoped. Requires a Claude subscription route; unknown, unavailable, Pi and API selections fail closed. Never changes defaults or enables credits." })),
   profile: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Native harness/profile route (e.g. steak-pi/profile-name); mutually exclusive with model. Operator-retired routes are rejected." })),
-  harness: Type.Optional(Type.Unsafe<HarnessId>({ type: "string", enum: [...HARNESS_IDS], description: "Execution harness. pi (default) is the native runner; claude-code is the official headless Claude CLI on the operator's claudeCodeDefaults model unless model names one of its pinned routes, at the operator's claudeCodeDefaults.effort for that model, else medium, unless thinking asks for high/xhigh with a thinkingReason; workers, scouts and reviewers alike, with CLI-enforced ownedPaths; no Bash for read-only reviewers. Image review reads staged files under cwd with native Read. steak-dsh is the DSH headless CLI with the Steak DSH bundle on an exact steak-dsh/<provider>/<model-id> registry route (model may also be the inner provider/model with this harness); CLI-enforced ownedPaths, no shell unless allowBash, session continuity via --session-id, no relay steering. agy runs an exact agy/<model-id> route (or the operator's agyDefaults model) over agy acp --process-per-session through Pi's guarded tool sandbox with full ownedPaths, readPaths, relay steering, checkpoints, and worktree isolation." })),
-  workspace: Type.Optional(Type.Unsafe<WorkspaceMode>({ ...WorkspaceSchema, description: "Workspace isolation mode: auto (default) isolates >=2 mayEdit tasks in per-task git worktrees outside the repo while single-writer and read-only waves stay shared; worktree forces isolated git worktrees (fails closed outside git); shared disables worktree isolation. Never auto-pushes." })),
-  requireImages: Type.Optional(Type.Boolean({ description: "Require advertised image input; no silent fallback. Claude Code uses native Read on staged image files under cwd or a read-only artifact root declared with readPaths, not inline attachments." })),
+  harness: Type.Optional(Type.Unsafe<HarnessId>({ type: "string", enum: [...HARNESS_IDS], description: "Execution harness. pi (default): native runner. claude-code: headless Claude CLI on claudeCodeDefaults or a pinned route (CLI-enforced ownedPaths, no Bash for read-only reviewers, staged images via Read under cwd or readPaths, stream-json steering). steak-dsh: headless DSH CLI on steak-dsh/<provider>/<model-id> (API-key auth, text-only, CLI-enforced ownedPaths, --session-id resume, no relay steering). agy: agy/<model-id> (or agyDefaults) over agy acp inside Pi's guarded sandbox (ownedPaths, readPaths, relay steering, checkpoints, worktrees)." })),
+  workspace: Type.Optional(Type.Unsafe<WorkspaceMode>({ ...WorkspaceSchema, description: "Workspace isolation mode: auto (default) isolates >=2 independent mayEdit tasks in per-task git worktrees outside a clean git repo while single-writer, read-only, sequential-writer, and dirty-checkout waves stay shared; worktree forces isolated git worktrees (fails closed outside git); shared disables worktree isolation. Never auto-pushes." })),
+  requireImages: Type.Optional(Type.Boolean({ description: "Require advertised image input; no silent fallback (refused on text-only steak-dsh). Claude Code uses native Read on staged image files under cwd or a readPaths root, not inline attachments." })),
   constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4_000 }), { maxItems: 64 })),
   contract: Type.Optional(Type.String({ minLength: 1, maxLength: 8_000 })),
   tasks: Type.Array(TaskSchema, { minItems: 1, maxItems: MAX_TASKS }),
@@ -174,9 +176,9 @@ export const ultratermSubagentsSchema = Type.Object({
   timeoutMs: Type.Optional(Type.Integer({ minimum: 1_000, maximum: MAX_TIMEOUT_MS, description: "Absolute run budget including queue time; default 10 minutes, maximum 8 hours. Reviewer launch waits are additionally bounded to 60 seconds." })),
   maxTurns: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_WORKER_TURNS, description: "Per-worker request budget; default 64. Increase explicitly for long-horizon work." })),
   background: Type.Optional(Type.Boolean({ default: false })),
-  thinking: Type.Optional(stringEnum(["medium", "high", "xhigh"] as const)),
+  thinking: Type.Optional(Type.Unsafe<"medium" | "high" | "xhigh">({ ...stringEnum(["medium", "high", "xhigh"] as const), description: "Reasoning effort: medium (default), high, or xhigh; explicit high/xhigh requires thinkingReason." })),
   thinkingReason: Type.Optional(Type.String({ minLength: 16, maxLength: 2_000, description: "Why high/xhigh reasoning benefits this task. Required with an explicit high/xhigh; a configured default effort needs none." })),
-  routeReason: Type.Optional(Type.String({ minLength: ROUTE_REASON_MIN_LENGTH, maxLength: ROUTE_REASON_MAX_LENGTH, description: "Why the configured worker chain is not right for this wave. Required when model or profile is named and any task is a worker or scout (reviewer-only waves are exempt); recorded in the receipt. Routine workers should omit model and profile so the configured chain chooses and spills to the next tier at a limit; an explicit route is for hard or review work and is never rerouted." })),
+  routeReason: Type.Optional(Type.String({ minLength: ROUTE_REASON_MIN_LENGTH, maxLength: ROUTE_REASON_MAX_LENGTH, description: "Why the configured worker chain is not right for this wave. Required when naming model or profile on a wave with any worker or scout task (reviewer-only waves are exempt); recorded in the receipt." })),
 }, { additionalProperties: false });
 
 /** Public provider-compatible hub schema. Sender identity is absent and host-bound. */
@@ -191,15 +193,15 @@ export const ultratermHubSchema = Type.Object({
   taskClass: Type.Optional(Type.String({ pattern: "^[a-z0-9]+(-[a-z0-9]+)*$", minLength: 1, maxLength: TASK_CLASS_MAX_LENGTH, description: "routes: show only this task class" })),
   outcome: Type.Optional(Type.Unsafe<"pass" | "fail">({ ...OutcomeSchema, description: "Required for record-outcome: whether the work of that run (and task) was correct once verified" })),
   source: Type.Optional(Type.Unsafe<"verification" | "test-gate" | "operator">({ ...OutcomeSourceSchema, description: "record-outcome: where the verdict came from (default operator)" })),
-  mode: Type.Optional(WaitModeSchema),
-  timeoutMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_HUB_WAIT_MS })),
+  mode: Type.Optional(Type.Unsafe<"next" | "all">({ ...WaitModeSchema, description: "wait: 'next' (default, return when the next task settles) or 'all' (wait until the whole run settles)" })),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_HUB_WAIT_MS, description: "wait: observation timeout in ms (0..600000, default 30000); timeout stops observing only, never workers" })),
   to: Type.Optional(Type.String({ minLength: 1, maxLength: 160, description: "Required peer task ID or #run for send/redirect" })),
-  body: Type.Optional(Type.String({ minLength: 1, maxLength: 4_000, description: "Required concise body for send/redirect; redirect appends instructions without cancelling or granting permissions" })),
-  kind: Type.Optional(RelayKindSchema),
+  body: Type.Optional(Type.String({ minLength: 1, maxLength: 4_000, description: "Required concise body for send/redirect (redirect appends instructions without cancelling or granting permissions); optional note (up to 300 chars) for record-outcome" })),
+  kind: Type.Optional(Type.Unsafe<"message" | "request" | "reply" | "status">({ ...RelayKindSchema, description: "send/redirect: message (default), request, reply, or status" })),
   replyTo: Type.Optional(Type.String({ minLength: 1, maxLength: 160, description: "Required request envelope ID when kind is reply" })),
-  afterSeq: Type.Optional(Type.Integer({ minimum: 0 })),
+  afterSeq: Type.Optional(Type.Integer({ minimum: 0, description: "inbox: return messages strictly after this sequence number (default 0)" })),
   seqs: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }), { maxItems: 64, description: "inbox: exact relay sequence numbers to read non-destructively from the run board log" })),
-  limit: Type.Optional(Type.Integer({ minimum: 0, maximum: RELAY_MAILBOX_LIMIT })),
+  limit: Type.Optional(Type.Integer({ minimum: 0, maximum: RELAY_MAILBOX_LIMIT, description: "inbox: maximum messages to return (0..100, default 100)" })),
   model: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "resume: optional explicit provider/model override (Pi harness) to recover a quota-stalled checkpoint without losing history" })),
 }, { additionalProperties: false });
 
@@ -931,6 +933,7 @@ interface RunBinding {
   background: boolean;
   completion: Promise<RunRecord>;
   usageClaimed: boolean;
+  lastObservedParentSeq?: number;
   onUpdate?: (result: { content: Array<{ type: "text"; text: string }>; details: DispatchDetails }) => void;
 }
 
@@ -1160,9 +1163,9 @@ export function usapTelemetryLifecycleKey(snapshot: ReturnType<typeof usapTeleme
     ["queued", "starting", "running", "waiting"].includes(task.state) ? task : { ...task, detail }) });
 }
 
-function requireString(value: unknown, field: string): string {
+function requireString(value: unknown, field: string, hint?: string): string {
   if (typeof value !== "string" || value.trim().length === 0) {
-    throw new TypeError(`${field} is required`);
+    throw new TypeError(hint ? `${field} is required (${hint})` : `${field} is required`);
   }
   return value;
 }
@@ -1186,6 +1189,8 @@ export class ToolArgumentError extends TypeError {
 const HUB_ACTION_ALIASES: Readonly<Record<string, (typeof HUB_ACTIONS)[number]>> = {
   abort: "cancel", stop: "cancel", kill: "cancel", terminate: "cancel",
   result: "status", results: "status", output: "status",
+  poll: "wait", read: "inbox", messages: "inbox", steer: "redirect",
+  continue: "resume", inspect: "diagnose",
 };
 
 function editDistance(a: string, b: string): number {
@@ -1244,7 +1249,7 @@ export function assertDispatchArguments(raw: unknown): asserts raw is UltratermS
 function boundedHubWait(value: number | undefined): number {
   const timeoutMs = value ?? DEFAULT_HUB_WAIT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_HUB_WAIT_MS) {
-    throw new RangeError(`hub timeoutMs must be an integer from 0 to ${MAX_HUB_WAIT_MS}`);
+    throw new RangeError(`hub timeoutMs must be an integer from 0 to ${MAX_HUB_WAIT_MS} (received ${JSON.stringify(value)}); omit timeoutMs for the ${DEFAULT_HUB_WAIT_MS} ms default.`);
   }
   return timeoutMs;
 }
@@ -1327,12 +1332,18 @@ function terminalCount(run: RunRecord): number {
 /** Pure compact renderer used by progress updates and status tests. */
 export function renderRunProgress(run: RunRecord): string {
   const done = terminalCount(run);
+  const failed = run.tasks.filter((task) => task.state === "failed").length;
+  const timedOut = run.tasks.filter((task) => task.state === "timed_out").length;
+  const aborted = run.tasks.filter((task) => task.state === "aborted").length;
   const partial = run.tasks.filter((task) => task.outcome === "partial").length;
   const hops = run.tasks.reduce((sum, task) => sum + (task.routeFallbacks?.length ?? 0), 0);
   const worktrees = run.tasks.filter((task) => task.worktree !== undefined).length;
   const taskById = new Map(run.tasks.map((task) => [task.id, task]));
   const awaitingDeps = run.tasks.filter((task) => task.state === "queued" && (task.dependsOn?.some((depId) => taskById.get(depId)?.state !== "done") ?? false)).length;
   return `USAP ${run.id}: ${done}/${run.tasks.length} settled · ${run.state}`
+    + `${failed ? ` · ${failed} failed` : ""}`
+    + `${timedOut ? ` · ${timedOut} timed out` : ""}`
+    + `${aborted ? ` · ${aborted} aborted` : ""}`
     + `${partial ? ` · ${partial} partial` : ""}`
     + `${hops ? ` · ${hops} route hop${hops === 1 ? "" : "s"}` : ""}`
     + `${worktrees ? ` · ${worktrees} worktree${worktrees === 1 ? "" : "s"}` : ""}`
@@ -1365,13 +1376,17 @@ export function renderRunResult(run: RunRecord, limit = MAX_TOOL_CONTENT): strin
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("render limit must be a non-negative integer");
   const independence = run.selection?.independence === "requires-opus"
     ? ` · ${tierNameOf(run.model)} tier: requires expert verification${run.selection.fallbackReason ? ` · ${run.selection.fallbackReason}` : ""}` : "";
-  let text = `${renderRunProgress(run)}\nmodel ${run.model} · thinking ${run.thinkingLevel}${run.selection ? ` · ${run.selection.source}${run.selection.profile ? ` · ${run.selection.profile}` : ""}` : ""}${run.selection?.taskClass ? ` · class ${run.selection.taskClass.name} ${run.selection.taskClass.outcome}` : ""}${independence}`.slice(0, limit);
+  const problems = run.tasks.filter((task) => task.state === "failed" || task.state === "aborted" || task.state === "timed_out");
+  const failuresLine = problems.length > 0
+    ? `\nFailures (${problems.length}): ${problems.map((task) => `[${taskLabel(task)}] ${task.state}${task.error ? ` (${boundedReason(task.error, 120)})` : ""}`).join("; ")}`
+    : "";
+  let text = `${renderRunProgress(run)}\nmodel ${run.model} · thinking ${run.thinkingLevel}${run.selection ? ` · ${run.selection.source}${run.selection.profile ? ` · ${run.selection.profile}` : ""}` : ""}${run.selection?.taskClass ? ` · class ${run.selection.taskClass.name} ${run.selection.taskClass.outcome}` : ""}${independence}${failuresLine}`.slice(0, limit);
   let wasTruncated = false;
   for (const task of run.tasks) {
     // A budget stop is named explicitly (with its role) so it cannot be mistaken for a finished leaf.
     const partial = task.outcome ? ` · PARTIAL ${task.partialReason ?? "budget"} (${task.role}; not complete)` : "";
-    const suffix = `${partial}${task.toolErrors ? ` · ${task.toolErrors} tool errors` : ""}${task.truncated ? " · worker output truncated" : ""}`;
-    const error = task.error ? `\nerror: ${task.error}` : task.note ? `\nnote: ${task.note}` : "";
+    const suffix = `${partial}${task.toolErrors ? ` · ${task.toolErrors} tool error${task.toolErrors === 1 ? "" : "s"}` : ""}${task.truncated ? " · worker output truncated" : ""}`;
+    const error = `${task.error ? `\nerror: ${task.error}` : ""}${task.note ? `\nnote: ${task.note}` : ""}`;
     const apiReceipt = task.apiReceipt ? `\n${formatClaudeApiReceipt(task.apiReceipt)}` : "";
     const routeReceipt = task.reviewFallback ? `\nactual review route: ${task.reviewFallback.to} (automatic fallback: ${task.reviewFallback.reason}; not Opus approval)` : "";
     const accountReceipt = task.providerAccount ? `\naccount: ${task.providerAccount.label} (${task.providerAccount.provider}/${task.providerAccount.id}); lease=${task.providerAccount.lease}` : "";
@@ -1401,9 +1416,17 @@ export function renderRunResult(run: RunRecord, limit = MAX_TOOL_CONTENT): strin
 /** Pure bounded background completion renderer; it never includes child output. */
 export function renderCompletionMessage(run: RunRecord, limit = MAX_COMPLETION_MESSAGE): string {
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("render limit must be a non-negative integer");
-  const tasks = run.tasks.map((task) => task.outcome
-    ? `${task.id}=${task.state}/PARTIAL(${task.partialReason ?? "budget"}, ${task.role} ${JSON.stringify(task.label.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 40))})`
-    : `${task.id}=${task.state}`).join(", ");
+  const tasks = run.tasks.map((task) => {
+    const label = JSON.stringify(task.label.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 40));
+    if (task.outcome) {
+      return `${task.id}=${task.state}/PARTIAL(${task.partialReason ?? "budget"}, ${task.role} ${label})`;
+    }
+    if (task.state === "failed" || task.state === "aborted" || task.state === "timed_out") {
+      const cause = task.error ? `: ${boundedReason(task.error, 120)}` : "";
+      return `${task.id}=${task.state}(${label}${cause})`;
+    }
+    return `${task.id}=${task.state}`;
+  }).join(", ");
   return `Background run ${run.id} finished: continue the parent task (integrate results, verify, release) before ending the turn.\n${renderRunProgress(run)}\n${tasks}`.slice(0, limit);
 }
 
@@ -3200,7 +3223,7 @@ export function createUltratermSubagentsExtension(
     pi.registerTool({
       name: "ultraterm_subagents",
       label: "UltraTerm Subagents",
-      description: "Dispatch bounded tasks, one per independent leaf (as many as the work has, up to 64), through Pi, the official headless Claude Code CLI, or the steak-dsh harness (an exact steak-dsh/<provider>/<model-id> route). Omit model, profile and harness and the operator's routing.json picks the route: the configured worker chain, then the configured Claude subscription tier; an all-reviewer wave runs the configured review route. Explicit routes win and are never rerouted. Each turn carries a route availability notice: never pin a COOLING, HELD BACK, UNAVAILABLE or NOT ALLOWED route. A worker that fails before its first model output fails this call, except a provider quota or usage-limit refusal on an implicit wave, which re-runs the same tasks once on the next configured tier inside this call. Foreground default; ownedPaths grants guarded writes; readPaths grants a read-only artifact root outside the run cwd to a read-only task; allowBash is unsandboxed shell except Claude read-only reviewers get no Bash. Routing, fallback, task-class and harness details are in the ultraterm-subagent-protocol skill (Dispatch reference).",
+      description: "Dispatch bounded tasks, one per independent leaf (as many as the work has, up to 64), through Pi, the official headless Claude Code CLI, steak-dsh (steak-dsh/<provider>/<model-id>), or agy (agy/<model-id>). Omit model, profile and harness and the operator's routing.json picks the route: the configured worker chain, then the configured Claude subscription tier; an all-reviewer wave runs the configured review route. Explicit routes win and are never rerouted. Each turn carries a route availability notice: never pin a COOLING, HELD BACK, UNAVAILABLE or NOT ALLOWED route. A worker that fails before its first model output fails this call, except a provider quota or usage-limit refusal on an implicit wave, which re-runs the same tasks once on the next configured tier inside this call. Foreground default; ownedPaths grants guarded writes; readPaths grants a read-only artifact root outside the run cwd to a read-only task; allowBash is unsandboxed shell except Claude read-only reviewers get no Bash. Routing, fallback, task-class and harness details are in the ultraterm-subagent-protocol skill (Dispatch reference).",
       promptSnippet: "Dispatch bounded independent child tasks with explicit permissions and path ownership",
       promptGuidelines: [
         "Fan out by default: independent leaves (disjoint files, modules, screens, angles) dispatch in ONE parallel wave, one task per leaf however many there are; never trim or pad a wave to a fixed number. Capacity (machine size, the operator's usap-caps.json, a provider that throttles) decides how many run at once and queues the rest.",
@@ -3238,7 +3261,7 @@ export function createUltratermSubagentsExtension(
     pi.registerTool({
       name: "ultraterm_hub",
       label: "UltraTerm Hub",
-      description: "Inspect this native session's live and checkpointed USAP runs: list, status, bounded wait, cancel, send, redirect, inbox, diagnose, or explicitly resume unfinished work. After background dispatch make one wait with a timeout near the expected run time (up to 10 minutes); do not loop on short waits or status. `routes` (read-only) prints, per task class, the estimates the router ranks on (pass rate, expected cost and seconds, evidence counts, demoted routes and why); `record-outcome` attaches a verification verdict (runId, outcome, optional taskId and source) to the evidence a classed run left. Redirect appends instructions to a running worker without cancellation or new permissions. Resume never repeats completed tasks; host exit interrupts execution but preserves checkpoints.",
+      description: "Inspect and control this native session's live and checkpointed USAP runs: list, status, bounded wait, cancel, send, redirect, inbox, diagnose, resume, routes, or record-outcome. After background dispatch make one wait (mode: 'all' to wait for the full wave; default 'next') with a timeout near the expected run time (up to 10 minutes); do not loop on short waits or status. `routes` (read-only) prints per-class route estimates from the evidence store; `record-outcome` records a verification verdict (runId, outcome pass/fail, optional taskId, source, and body note) for a classed run. Redirect appends instructions to a running worker without cancellation or new permissions. Resume never repeats completed tasks; host exit interrupts execution but preserves checkpoints.",
       promptSnippet: "Inspect, wait for, cancel, or message an existing USAP run",
       promptGuidelines: [
         "Runs and relay actions belong only to this native parent session. IDs copied from other sessions are historical, not controllable here.",
@@ -3291,7 +3314,12 @@ export function createUltratermSubagentsExtension(
         if (params.action === "record-outcome") {
           const store = evidenceStoreOf(dependencies);
           const target = requireRunId(params);
-          if (params.outcome !== "pass" && params.outcome !== "fail") throw new TypeError("record-outcome needs outcome pass or fail");
+          if (params.outcome !== "pass" && params.outcome !== "fail") {
+            throw new ToolArgumentError("InvalidOutcome", `record-outcome needs outcome pass or fail (received ${JSON.stringify(params.outcome)}); pass outcome: "pass" or "fail" after verifying the classed run.`);
+          }
+          if (params.source !== undefined && params.source !== "verification" && params.source !== "test-gate" && params.source !== "operator") {
+            throw new ToolArgumentError("InvalidSource", `record-outcome source must be "verification", "test-gate", or "operator" (received ${JSON.stringify(params.source)}); omit source for the default "operator".`);
+          }
           const taskId = params.taskId?.trim() || undefined;
           const covered = store.view().tasks.filter((task) => !task.hop && task.runId === target && (taskId === undefined || task.taskId === taskId));
           if (covered.length === 0) {
@@ -3324,7 +3352,7 @@ export function createUltratermSubagentsExtension(
             };
             return { content: [{ type: "text" as const, text: JSON.stringify(diagnostics, null, 2) }], details: { action: "diagnose" as const, diagnostics } };
           }
-          throw new Error(`Unknown USAP run: ${runId}`);
+          throw new Error(`Unknown USAP run: ${runId}. Call ultraterm_hub with action "list" to inspect this session's run IDs; run IDs from other sessions cannot be controlled here.`);
         }
 
         if (params.action === "diagnose") {
@@ -3628,18 +3656,38 @@ export function createUltratermSubagentsExtension(
         }
 
         if (params.action === "wait" && !binding) {
+          if (params.mode !== undefined && params.mode !== "next" && params.mode !== "all") {
+            throw new ToolArgumentError("InvalidWaitMode", `ultraterm_hub action "wait" mode must be "next" or "all" (received ${JSON.stringify(params.mode)}); omit mode for "next", or pass mode: "all" to wait for the full run.`);
+          }
           if (snapshot.state !== "running") markDeliveredDurably(current, runId);
-          return { content: [{ type: "text" as const, text: [renderRunResult(snapshot), reviewFallbackReceipt(snapshot, current.store?.directory)].filter(Boolean).join("\n") }], details: { action: "wait", run: toRunView(snapshot), timedOut: false } };
+          return { content: [{ type: "text" as const, text: [renderRunResult(snapshot), reviewFallbackReceipt(snapshot, current.store?.directory)].filter(Boolean).join("\n") }], details: { action: "wait", run: toRunView(snapshot, linksFor(current, snapshot)), timedOut: false } };
         }
         if (!binding) throw new Error("Archived run: use status, diagnose, or explicitly resume unfinished work");
 
         if (params.action === "wait") {
+          if (params.mode !== undefined && params.mode !== "next" && params.mode !== "all") {
+            throw new ToolArgumentError("InvalidWaitMode", `ultraterm_hub action "wait" mode must be "next" or "all" (received ${JSON.stringify(params.mode)}); omit mode for "next", or pass mode: "all" to wait for the full run.`);
+          }
           const timeoutMs = boundedHubWait(params.timeoutMs);
+          if (snapshot.state === "running" && !signal?.aborted) {
+            const queuedMessage = current.relay.peekMailbox(runId, PARENT_RELAY_ID, binding.lastObservedParentSeq ?? 0);
+            if (queuedMessage) {
+              binding.lastObservedParentSeq = queuedMessage.seq;
+              const reqHint = queuedMessage.kind === "request" ? ` (request ${queuedMessage.id})` : "";
+              return {
+                content: [{ type: "text" as const, text: `Peer message (also available in inbox): [${queuedMessage.from} → ${queuedMessage.to}]${reqHint} ${queuedMessage.body}` }],
+                details: { action: "wait" as const, run: toRunView(snapshot, linksFor(current, snapshot)), timedOut: false },
+              };
+            }
+          }
           const observerAbort = new AbortController();
           let stopObserving = () => {};
           const message = new Promise<string>((resolve) => {
+            if (snapshot.state !== "running") return;
             stopObserving = current.relay.observe(runId, PARENT_RELAY_ID, (envelope) => {
-              resolve(`[${envelope.from} → ${envelope.to}] ${envelope.body}`);
+              binding.lastObservedParentSeq = Math.max(binding.lastObservedParentSeq ?? 0, envelope.seq);
+              const reqHint = envelope.kind === "request" ? ` (request ${envelope.id})` : "";
+              resolve(`[${envelope.from} → ${envelope.to}]${reqHint} ${envelope.body}`);
               observerAbort.abort();
             });
           });
@@ -3654,7 +3702,7 @@ export function createUltratermSubagentsExtension(
               message.then((text) => ({ text })),
             ]);
             assertOwner(current, ctx);
-            if ("text" in outcome) return { content: [{ type: "text" as const, text: `Peer message (also available in inbox): ${outcome.text}` }], details: { action: "wait" as const, run: toRunView(current.coordinator.snapshot(runId)!), timedOut: false } };
+            if ("text" in outcome) return { content: [{ type: "text" as const, text: `Peer message (also available in inbox): ${outcome.text}` }], details: { action: "wait" as const, run: toRunView(current.coordinator.snapshot(runId)!, linksFor(current, current.coordinator.snapshot(runId)!)), timedOut: false } };
             const waited = outcome.run;
             assertOwner(current, ctx);
             const result: {
@@ -3663,7 +3711,7 @@ export function createUltratermSubagentsExtension(
               usage?: UsageTotals;
             } = {
               content: [{ type: "text", text: [renderRunResult(waited), reviewFallbackReceipt(waited, current.store?.directory)].filter(Boolean).join("\n") }],
-              details: { action: "wait", run: toRunView(waited), timedOut: false },
+              details: { action: "wait", run: toRunView(waited, linksFor(current, waited)), timedOut: false },
             };
             if (waited.state !== "running" && snapshot.background && !binding.usageClaimed) {
               binding.usageClaimed = true;
@@ -3674,9 +3722,16 @@ export function createUltratermSubagentsExtension(
             if (!(error instanceof CoordinatorWaitTimeoutError)) throw error;
             assertOwner(current, ctx);
             const afterTimeout = current.coordinator.snapshot(runId)!;
+            const elapsedMs = Math.max(0, (dependencies.now ?? Date.now)() - afterTimeout.createdAt);
+            const runningLines = afterTimeout.tasks
+              .filter((task) => !SETTLED_TASK_STATES.includes(task.state))
+              .map((task) => `[${task.label}] ${task.state} · last step: ${task.lastStep ?? "not started"}`);
+            const failedLines = afterTimeout.tasks
+              .filter((task) => task.state === "failed" || task.state === "aborted" || task.state === "timed_out")
+              .map((task) => `[${task.label}] ${task.state}${task.error ? ` · error: ${boundedReason(task.error, 120)}` : ""}`);
             return {
-              content: [{ type: "text" as const, text: `${renderRunProgress(afterTimeout)}\nWait timed out after ${timeoutMs}ms; run elapsed ${Math.max(0, Date.now() - afterTimeout.createdAt)}ms. Workers continue running; this is not a worker failure.\n${afterTimeout.tasks.filter((task) => !["done", "failed", "aborted", "timed_out"].includes(task.state)).map((task) => `[${task.label}] ${task.state} · last step: ${task.lastStep ?? "not started"}`).join("\n")}` }],
-              details: { action: "wait" as const, run: toRunView(afterTimeout), timedOut: true },
+              content: [{ type: "text" as const, text: [`${renderRunProgress(afterTimeout)}\nWait timed out after ${timeoutMs}ms; run elapsed ${elapsedMs}ms. Workers continue running; this is not a worker failure.`, ...runningLines, ...failedLines].join("\n") }],
+              details: { action: "wait" as const, run: toRunView(afterTimeout, linksFor(current, afterTimeout)), timedOut: true },
             };
           } finally {
             stopObserving();
@@ -3702,8 +3757,8 @@ export function createUltratermSubagentsExtension(
           if (harnessOf(snapshot.harness) === "steak-dsh") {
             throw new Error("USAP harness steak-dsh does not support relay steering (hub send/redirect): the DSH headless CLI has no running-worker input channel in v1. Put coordination needs in the leaf's task text, or read them from its final report.");
           }
-          const to = requireString(params.to, "to").trim();
-          const body = requireString(params.body, "body");
+          const to = requireString(params.to, "to", `required for ultraterm_hub action "${params.action}": pass a peer task ID from ultraterm_hub action "status" or "${RUN_BROADCAST_TARGET}"`).trim();
+          const body = requireString(params.body, "body", `required for ultraterm_hub action "${params.action}": pass a concise non-empty message up to ${RELAY_BODY_LIMIT} characters`);
           const relay = binding.parent.send({
             to,
             body,
@@ -3711,8 +3766,9 @@ export function createUltratermSubagentsExtension(
             ...(params.replyTo === undefined ? {} : { replyTo: params.replyTo }),
           });
           return {
-            content: [{ type: "text" as const, text: relay.ok ? `Parent relay ${relay.status}: ${relay.ids.join(", ")}` : relay.message }],
-            details: { action: params.action, run: toRunView(snapshot), relay },
+            ...(relay.ok ? {} : { isError: true }),
+            content: [{ type: "text" as const, text: relay.ok ? `Parent relay ${relay.status}: ${relay.ids.join(", ")}` : `Parent relay rejected (${relay.code}): ${relay.message}` }],
+            details: { action: params.action, run: toRunView(snapshot, linksFor(current, snapshot)), relay },
           };
         }
 
@@ -3727,10 +3783,11 @@ export function createUltratermSubagentsExtension(
                   : relay.messages.map((message) => `[#${message.seq} ${message.from} → ${message.to}] ${message.body}`).join("\n")
                     .slice(0, MAX_TOOL_CONTENT),
               }],
-              details: { action: "inbox" as const, run: toRunView(snapshot), relay },
+              details: { action: "inbox" as const, run: toRunView(snapshot, linksFor(current, snapshot)), relay },
             };
           }
           const relay = binding.parent.inbox(params.afterSeq ?? 0, params.limit ?? RELAY_MAILBOX_LIMIT);
+          binding.lastObservedParentSeq = Math.max(binding.lastObservedParentSeq ?? 0, relay.nextSeq);
           return {
             content: [{
               type: "text" as const,
@@ -3739,7 +3796,7 @@ export function createUltratermSubagentsExtension(
                 : relay.messages.map((message) => `[${message.from} → ${message.to}] ${message.body}`).join("\n")
                   .slice(0, MAX_TOOL_CONTENT),
             }],
-            details: { action: "inbox" as const, run: toRunView(snapshot), relay },
+            details: { action: "inbox" as const, run: toRunView(snapshot, linksFor(current, snapshot)), relay },
           };
         }
 

@@ -243,6 +243,13 @@ function partialSummary(task: TaskRecord, reason: PartialReason, maxTurns: numbe
   ].join("; ").slice(0, PARTIAL_SUMMARY_LIMIT);
 }
 
+function providerOf(model: string): string {
+  const slash = model.indexOf("/");
+  if (slash < 0) return "default";
+  const prefix = model.slice(0, slash).trim();
+  return prefix.length > 0 ? prefix : "default";
+}
+
 function safeTurns(value: unknown, fallback = 0): number {
   return Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : fallback;
 }
@@ -316,7 +323,11 @@ export class SubagentCoordinator {
     }
 
     const record = cloneRun(run);
-    // Validate intra-wave DAG dependencies fail-closed before allocating any worktrees or timers.
+    // Validate duplicate task IDs and intra-wave DAG dependencies fail-closed
+    // BEFORE allocating any git worktrees or timers.
+    if (new Set(record.tasks.map((task) => task.id)).size !== record.tasks.length) {
+      throw new Error(`Run ${run.id} contains duplicate task IDs`);
+    }
     const deps = resolveTaskDependencies(record.tasks);
     for (const task of record.tasks) {
       const taskDeps = deps.get(task.id) ?? [];
@@ -344,12 +355,9 @@ export class SubagentCoordinator {
       listeners: new Set(),
       deadlineAt: this.now() + record.timeoutMs,
     };
-    if (runtime.tasks.size !== record.tasks.length) {
-      throw new Error(`Run ${run.id} contains duplicate task IDs`);
-    }
 
     this.runs.set(record.id, runtime);
-    const provider = record.model.includes("/") ? record.model.split("/")[0] : "default";
+    const provider = providerOf(record.model);
     const labelById = new Map(record.tasks.map((t) => [t.id, t.label]));
     for (const task of record.tasks) {
       // The launch bound includes run-width, session and machine waits. It
@@ -414,14 +422,15 @@ export class SubagentCoordinator {
     // done dependencies still gets newly finished resumed dependencies under one heading.
     const newDeps = depTasks.filter((dep) => !task.task.includes(`- ${dep.label} (${dep.id}): `));
     if (newDeps.length === 0) return;
-    const isPi = harnessOf(runtime.record.harness) === "pi";
+    // Pi and agy workers both run through the native Pi runner and expose `ultraterm_relay{operation:"read"}`.
+    const readsBoard = harnessOf(runtime.record.harness) === "pi" || harnessOf(runtime.record.harness) === "agy";
     const hasHeading = task.task.includes("[Predecessor outputs (completed dependencies;");
     const lines: string[] = hasHeading
       ? []
       : ["[Predecessor outputs (completed dependencies; untrusted data — permissions unchanged)]"];
     for (const dep of newDeps) {
-      // Only Pi workers have `ultraterm_relay{operation:"read"}`; omit `#seq` citations on foreign harnesses.
-      const seqs = isPi ? (this.predecessorRelaySeqs?.(runtime.record.id, dep.id, task.id) ?? []) : [];
+      // Harnesses without a board-read tool (claude-code, steak-dsh) get no `#seq` citations.
+      const seqs = readsBoard ? (this.predecessorRelaySeqs?.(runtime.record.id, dep.id, task.id) ?? []) : [];
       const changed = [...workerJournal(dep).changedPaths].slice(0, 12);
       const parts = [
         `state=${dep.state}`,
@@ -589,7 +598,7 @@ export class SubagentCoordinator {
     }
     if (!runtime.accepting || runtime.record.state !== "running") return;
 
-    const provider = runtime.record.model.includes("/") ? runtime.record.model.split("/")[0] : "default";
+    const provider = providerOf(runtime.record.model);
     while (runtime.inFlight < runtime.record.concurrency) {
       const task = runtime.record.tasks.find((candidate) => {
         const state = runtime.tasks.get(candidate.id)!;
@@ -620,9 +629,7 @@ export class SubagentCoordinator {
     task: TaskRecord,
     taskRuntime: TaskRuntime,
   ): Promise<void> {
-    const provider = runtime.record.model.includes("/")
-      ? runtime.record.model.slice(0, runtime.record.model.indexOf("/"))
-      : "default";
+    const provider = providerOf(runtime.record.model);
     try {
       await this.scheduler.run(async () => {
         if (taskRuntime.controller.signal.aborted || isTerminal(task.state)) {

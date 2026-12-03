@@ -28,11 +28,20 @@ interface TodoOwner {
 function captureOwner(ctx: ExtensionContext): TodoOwner {
   const ownerSessionId = ctx.sessionManager?.getSessionId();
   const file = ctx.sessionManager?.getSessionFile();
-  if (!ownerSessionId?.trim() || !file?.trim()) {
+  if (!ownerSessionId?.trim() && !file?.trim()) {
     throw new TodoError("todo requires a native session ID and session file");
   }
+  if (!ownerSessionId?.trim()) {
+    throw new TodoError("todo requires a native session ID (sessionManager.getSessionId() was empty)");
+  }
+  if (!file?.trim()) {
+    throw new TodoError("todo requires a native session file (sessionManager.getSessionFile() was empty)");
+  }
+  if (!ctx.cwd?.trim()) {
+    throw new TodoError("todo requires a working directory (cwd)");
+  }
   const ownerSessionFile = canonicalSessionFile(file);
-  const cwd = path.resolve(ctx.cwd);
+  const cwd = canonicalSessionFile(ctx.cwd);
   const namespace = createHash("sha256").update(JSON.stringify([ownerSessionFile, ownerSessionId])).digest("hex");
   return { ownerSessionId, ownerSessionFile, cwd, dir: path.join(cwd, STATE_DIR, "todo", namespace) };
 }
@@ -85,19 +94,19 @@ const inputSchema = Type.Object({
   list: Type.Optional(
     Type.Array(
       Type.Object({
-        phase: Type.String({ description: "Phase name, in execution order" }),
-        items: Type.Array(Type.String({ description: "Task content" })),
+        phase: Type.String({ description: "Unique phase name, in execution order" }),
+        items: Type.Array(Type.String({ description: "Unique non-empty task content" })),
       }),
-      { description: "init only: full phased plan; replaces the current list" },
+      { description: "init only: full phased plan; replaces the current list unless identical" },
     ),
   ),
   task: Type.Optional(Type.String({ description: "Task content or unique prefix" })),
-  phase: Type.Optional(Type.String({ description: "Phase name" })),
+  phase: Type.Optional(Type.String({ description: "Phase name (append, or single done/drop/rm)" })),
   items: Type.Optional(
     Type.Array(Type.String(), { description: "append: tasks to add; start/done/drop/block/unblock/rm: task names or unique prefixes for an atomic ordered bulk transition" }),
   ),
   reason: Type.Optional(
-    Type.String({ description: "block only: why the task is blocked" }),
+    Type.String({ description: "block only: concrete blocker reason (only real external blockers allow ending a turn)" }),
   ),
 });
 
@@ -176,11 +185,10 @@ async function persist(dir: string, state: TodoState, output: string, check: () 
     check();
     markdownTemp = await stageWrite(markdownPath, `# TODO\n\n${output}\n`);
     check();
-    await fs.rename(markdownTemp, markdownPath);
-    markdownTemp = undefined;
-    check();
     await fs.rename(stateTemp, statePath);
     stateTemp = undefined;
+    await fs.rename(markdownTemp, markdownPath);
+    markdownTemp = undefined;
   } finally {
     await Promise.all([
       stateTemp ? fs.rm(stateTemp, { force: true }) : Promise.resolve(),
@@ -217,12 +225,29 @@ function enrichTodoError(error: unknown, state: TodoState): TodoError {
   const failure = userVisibleError(error);
   const phases = state.phases.map((phase) => phase.name);
   const tasks = [...new Set(state.phases.flatMap((phase) => phase.items.map((item) => item.content)))];
-  const isLookupMiss = /^(unknown task|unknown phase|ambiguous task prefix):/.test(failure.message);
+  const isLookupMiss = /^(unknown task|unknown phase|ambiguous task prefix|ambiguous task):/.test(failure.message);
   if (!isLookupMiss) return failure;
-  const known = failure.message.startsWith("unknown phase:")
-    ? phases.length > 0 ? `known phases: ${boundedLabels(phases)}` : undefined
-    : tasks.length > 0 ? `known tasks: ${boundedLabels(tasks)}` : undefined;
-  return known ? new TodoError(`${failure.message} — ${known}`) : failure;
+  if (failure.message.startsWith("unknown phase:")) {
+    return phases.length > 0
+      ? new TodoError(`${failure.message} — known phases: ${boundedLabels(phases)}`)
+      : failure;
+  }
+  if (tasks.length === 0) return failure;
+  let orderedTasks = tasks;
+  if (failure.message.startsWith("ambiguous task prefix:") && tasks.length > MAX_KNOWN_LABELS) {
+    const prefix = failure.message.slice("ambiguous task prefix:".length).trim();
+    const matching = tasks.filter((task) => task.startsWith(prefix) || task.trim().startsWith(prefix));
+    const rest = tasks.filter((task) => !task.startsWith(prefix) && !task.trim().startsWith(prefix));
+    orderedTasks = [...matching, ...rest];
+  }
+  let suffix = `known tasks: ${boundedLabels(orderedTasks)}`;
+  if (failure.message.startsWith("unknown task:")) {
+    const missed = failure.message.slice("unknown task:".length).trim();
+    if (phases.includes(missed)) {
+      suffix += `; "${missed}" is a phase name (bulk ops target tasks only; use phase: "${missed}" for a single op)`;
+    }
+  }
+  return new TodoError(`${failure.message} — ${suffix}`);
 }
 
 /**
@@ -235,7 +260,7 @@ const TODO_GUIDANCE = [
   "",
   "This session has an unfinished plan tracked by the `todo` tool; its `view` op is the only checklist.",
   "- Before starting an item, record it with `op:\"start\"`.",
-  "- Record `op:\"done\"` only after you verified the result yourself; record `op:\"block\"` with a reason when you cannot proceed. Tool activity, edits, and passing tests never mark an item by themselves.",
+  "- Record `op:\"done\"` only after you verified the result yourself; record `op:\"block\"` with a concrete external reason (e.g. 2FA, credential, approval, payment, sign-off) only when you cannot proceed yourself. Tool activity, edits, and passing tests never mark an item by themselves.",
   "- Do not move to a later phase while an earlier item is unfinished or unrecorded.",
   "- Before your final response, run `op:\"view\"` once and reconcile every item; report unfinished or blocked items as such instead of implying success.",
   "- One update per real state change: do not re-view or re-mark the same step.",
@@ -300,7 +325,8 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
     label: "Todo",
     description:
       "Phased task tracker for multi-step work and tracked plans. " +
-      "Ops: init|start|done|drop|block|unblock|append|rm|view. For bulk start/done/drop/block/unblock/rm, pass items (task names or unique prefixes), without task or phase; the ordered batch is atomic. " +
+      "Ops: init|start|done|drop|rm|block|unblock|append|view (drop/rm remove; block takes a concrete reason). " +
+      "For bulk start/done/drop/block/unblock/rm, pass items (task names or unique prefixes), without task or phase; the ordered batch is atomic. " +
       "Nothing is marked automatically: record start/done/block yourself, and re-running init with an identical list keeps the recorded progress.",
     parameters: inputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -353,21 +379,24 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
   // exists, and stay silent when there is none. Chained systemPrompt mutation
   // only — no extra turns, no messages, no auto-marking.
   pi.on?.("before_agent_start", async (event, ctx) => {
+    const capturedEpoch = epoch;
     if (closed) return;
     // Without the todo tool there is no plan to maintain, so the skill that explains it is left out of the catalog.
     if (!toolIsOffered(pi, "todo")) {
       const systemPrompt = hideSkill(event.systemPrompt, "todo");
       return systemPrompt === event.systemPrompt ? undefined : { systemPrompt };
     }
+    const owner = ownerOf(ctx);
+    if (!owner || (activeDir && owner.dir !== activeDir)) return;
     const guidance = await loadGuidance(ctx);
-    if (!guidance) return;
+    if (!guidance || closed || epoch !== capturedEpoch || (activeDir && owner.dir !== activeDir)) return;
     return { systemPrompt: `${event.systemPrompt}\n\n${guidance}` };
   });
 
-  // Tree navigation stays inside one session file: re-publish the persisted plan
-  // for the current owner instead of clearing it or borrowing another session's
-  // plan. Cancellable branch/fork transitions are deliberately left untouched.
-  pi.on?.("session_tree", async (_event, ctx) => {
+  // Tree navigation and compaction stay inside one session file: re-publish the
+  // persisted plan for the current owner instead of clearing it or borrowing
+  // another session's plan. Cancellable branch/fork transitions are left untouched.
+  const republishActivePlan = async (_event: unknown, ctx: ExtensionContext) => {
     const capturedEpoch = epoch;
     const owner = ownerOf(ctx);
     if (!owner || closed || epoch !== capturedEpoch || activeDir !== owner.dir) return;
@@ -378,7 +407,9 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
     } catch {
       // A read failure leaves the existing panel alone; the tool result owns truth.
     }
-  });
+  };
+  pi.on?.("session_tree", republishActivePlan);
+  pi.on?.("session_compact", republishActivePlan);
 
   // Restore the pinned plan for the session that just became active. A missing
   // plan clears the panel; a malformed one must not resurrect a stale plan.

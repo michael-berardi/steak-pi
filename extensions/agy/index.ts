@@ -55,12 +55,12 @@ export default function agyExtension(pi: ExtensionAPI): void {
       if (event === "session_start") {
         clearAgyPlanPanel(ctx);
         if (legacyEnabledConfig()) ctx.ui.notify(LEGACY_NOTICE, "warning");
-        return void resetAcpSessions();
+        return void resetAcpSessions({ keepIsolated: true });
       }
     }) as never);
   }
-  pi.on("session_tree", (_event, ctx) => { clearAgyPlanPanel(ctx); return resetAcpSessions(); });
-  pi.on("session_compact", (_event, ctx) => { clearAgyPlanPanel(ctx); return resetAcpSessions(); });
+  pi.on("session_tree", (_event, ctx) => { clearAgyPlanPanel(ctx); return resetAcpSessions({ keepIsolated: true }); });
+  pi.on("session_compact", (_event, ctx) => { clearAgyPlanPanel(ctx); return resetAcpSessions({ keepIsolated: true }); });
   pi.on("session_shutdown", (_event, ctx) => { clearAgyPlanPanel(ctx); return resetAcpSessions(); });
   pi.registerCommand("agy-status", {
     description: "Check the Antigravity CLI (agy) install and sign-in",

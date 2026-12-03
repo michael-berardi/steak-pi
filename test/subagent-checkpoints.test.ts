@@ -456,6 +456,34 @@ describe("durable USAP checkpoints", () => {
     expect(() => new CheckpointStore(join(root, "parent.jsonl"), join(root, "checkpoints"))).toThrow(/claim is busy/);
   });
 
+  it("preserves in-memory checkpoint cache when prepareResume or markResumed fails on disk", () => {
+    const { store, run } = setup();
+    store.save(run, true);
+    const successor = { ...structuredClone(run), id: "run-retry-succ", resumedFrom: run.id };
+    const atomic = vi.spyOn(store as any, "atomic").mockImplementationOnce(() => {
+      throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+    });
+    try {
+      expect(() => store.prepareResume(run.id, successor)).toThrow(/ENOSPC/);
+      expect(store.get(run.id)!.pendingResume).toBeUndefined();
+      expect(store.get(run.id)!.resumedAs).toBeUndefined();
+    } finally {
+      atomic.mockRestore();
+    }
+    const atomic2 = vi.spyOn(store as any, "atomic").mockImplementationOnce(() => {
+      throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+    });
+    try {
+      expect(() => store.markResumed(run.id, "run-retry-succ")).toThrow(/ENOSPC/);
+      expect(store.get(run.id)!.resumedAs).toBeUndefined();
+    } finally {
+      atomic2.mockRestore();
+    }
+    // Retry succeeds cleanly once disk space returns.
+    store.prepareResume(run.id, successor);
+    expect(store.get(run.id)!.resumedAs).toBe("run-retry-succ");
+  });
+
   it("prunes only retained terminal snapshots and exclusive child sessions", () => {
     const { store, run } = setup(); run.state = "done"; run.tasks[0].state = "done";
     const session = join(store.sessionsDirectory, "old.jsonl"); writeFileSync(session, "history", { mode: 0o600 });

@@ -41,7 +41,8 @@ async function probeModels(env: Record<string, string | undefined>): Promise<Pro
   }
   if (result.code === 0) return { ok: false, throttled: false, error: new AgyError("model-unavailable", "`agy models` listed no models for this account's plan.") };
   const error = errorFromResult(text, "");
-  return { ok: false, throttled: false, error: error.kind === "failed" ? new AgyError("failed", `\`agy models\` failed (exit ${result.code}): ${firstLine()}`) : error };
+  const exitDesc = result.signal ? `signal ${result.signal}` : `exit ${result.code}`;
+  return { ok: false, throttled: false, error: error.kind === "failed" ? new AgyError("failed", `\`agy models\` failed (${exitDesc}): ${firstLine()}`) : error };
 }
 
 /**

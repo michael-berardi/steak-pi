@@ -461,5 +461,69 @@ describe("subagent render readability", () => {
     }, taggedTheme).render(80).join("\n");
     expect(styledFailed).toContain("<error>!</error>");
     expect(styledFailed).toContain("<muted>Subagent · worker-a · 1 failed</muted>");
+
+    const interrupted = renderSubagentCompactLine({
+      details: { run: { runId: "r3", state: "interrupted", tasks: [{ label: "worker-b", state: "interrupted" }] } },
+    }).render(80).join("\n");
+    expect(interrupted).toContain("! Subagent · worker-b · 1 interrupted");
+
+    const partialTask = renderSubagentCompactLine({
+      details: { run: { runId: "r4", state: "done", tasks: [{ label: "worker-c", state: "done", outcome: "partial" }] } },
+    }).render(80).join("\n");
+    expect(partialTask).toContain("! Subagent · worker-c");
+
+    // Non-finite width falls back cleanly without crashing.
+    expect(renderSubagentCompactLine({ details: { run: { runId: "r1", state: "done", tasks: [{ label: "ok", state: "done" }] } } }).render(Number.NaN).length).toBe(1);
+  });
+
+  it("renders >8 tasks without miscounting or hiding late failures in call, result, and list views", () => {
+    const twelve = Array.from({ length: 12 }, (_, i) => ({
+      taskId: `t-${i + 1}`,
+      label: `leaf-${i + 1}`,
+      state: i === 10 ? "failed" : "done",
+      ...(i === 10 ? { error: "late failure", outcome: "partial", partialReason: "turn_budget", partialSummary: "edited a.ts" } : {}),
+      turns: 2,
+    }));
+
+    const callText = renderSubagentCall({ goal: "wide wave", tasks: twelve }).render(80).join("\n");
+    expect(callText).toContain("12 assignments");
+    expect(callText).toContain("+4 more assignments");
+
+    const resultText = renderSubagentResult({ details: { run: { runId: "wide-1", state: "failed", tasks: twelve } } }, { expanded: true }).render(80).join("\n");
+    expect(resultText).toContain("11 done · 1 failed");
+    expect(resultText).toContain("leaf-11");
+    expect(resultText).toContain("partial (turn budget)");
+    expect(resultText).toContain("late failure");
+    expect(resultText).toContain("retained: edited a.ts");
+    // No dangling middot when run.model is absent.
+    expect(resultText).not.toContain("wide-1 · ");
+
+    const listText = renderSubagentResult({ details: { action: "list", runs: [{ runId: "wide-1", state: "failed", tasks: twelve }] } }).render(80).join("\n");
+    expect(listText).toContain("11 done · 1 failed");
+  });
+
+  it("renders hub send rejection, inbox messages, and wait timeout distinctly instead of hiding them", () => {
+    const rejectedSend = renderSubagentResult({
+      isError: true,
+      content: [{ type: "text", text: "Parent relay rejected (invalid_target): unknown relay target: ghost" }],
+      details: { action: "send", run: runView, relay: { ok: false, code: "invalid_target", message: "unknown relay target: ghost" } },
+    }, undefined, themeProbe).render(80).join("\n");
+    expect(rejectedSend).toContain("{error}Subagents · send rejected");
+    expect(rejectedSend).toContain("unknown relay target: ghost");
+
+    const inbox = renderSubagentResult({
+      details: {
+        action: "inbox",
+        run: runView,
+        relay: { messages: [{ seq: 3, from: "task-1", to: "parent", body: "interface pinned" }] },
+      },
+    }).render(80).join("\n");
+    expect(inbox).toContain("Subagents · inbox · 1 message");
+    expect(inbox).toContain("#3 task-1 → parent: interface pinned");
+
+    const timedOutWait = renderSubagentResult({
+      details: { action: "wait", run: runView, timedOut: true },
+    }).render(80).join("\n");
+    expect(timedOutWait).toContain("Wait timed out · workers continue running");
   });
 });

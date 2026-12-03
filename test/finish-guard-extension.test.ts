@@ -212,6 +212,29 @@ describe("finish guard extension", () => {
     expect(await h.settle()).toBeUndefined();
   });
 
+  it("a fork ignores the parent session's todo plan and failed todo results", async () => {
+    const todoEntry = (owner: string | undefined, isError = false) => ({ type: "message", message: {
+      role: "toolResult", toolName: "todo", isError,
+      details: { ownerSessionId: owner, state: { phases: [{ name: "p", items: [pending("parent item")] }] } },
+    } });
+    const user = { type: "message", message: { role: "user", content: "go" } };
+    const h = harness([user, todoEntry("parent-session")]);
+    (h.ctx.sessionManager as any).getSessionId = () => "fork-session";
+    await h.fire("session_start", { reason: "fork" });
+    expect(await h.settle()).toBeUndefined();
+    // The same history in the owning session still guards.
+    (h.ctx.sessionManager as any).getSessionId = () => "parent-session";
+    await h.fire("session_start", { reason: "resume" });
+    expect((await h.settle())?.continue).toBe(true);
+    // An errored todo result never seeds state; unowned legacy results still do.
+    h.ctx.sessionManager.getBranch = () => [user, todoEntry("parent-session", true)];
+    await h.fire("session_start", { reason: "resume" });
+    expect(await h.settle()).toBeUndefined();
+    h.ctx.sessionManager.getBranch = () => [user, todoEntry(undefined)];
+    await h.fire("session_start", { reason: "resume" });
+    expect((await h.settle())?.continue).toBe(true);
+  });
+
   it("does not touch the filesystem or the branch at settle", async () => {
     const h = harness();
     let reads = 0;

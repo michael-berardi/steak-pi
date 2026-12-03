@@ -9,6 +9,9 @@ export const MARKER_KEY = "agy-external";
 export interface AgyProviderOptions {
   /** Isolates concurrent ACP sessions (for example parallel USAP workers) in the same process. */
   sessionKey?: string;
+  /** Enforce bounded USAP worker isolation (mandatory ACP, no headless fallback, no parent UI handlers).
+   * Defaults to true whenever `sessionKey` is set. */
+  isolated?: boolean;
   /** Working directory for `agy acp` / headless `agy` runs (defaults to process.cwd()). */
   cwd?: string;
   /** Pre-populated models (e.g. a USAP worker's already-resolved model) to avoid redundant `agy models` probes. */
@@ -28,6 +31,7 @@ export async function agyStatus(signal?: AbortSignal, options: { force?: boolean
 
 export function createAgyProvider(options: AgyProviderOptions = {}) {
   const { sessionKey, cwd, initialModels } = options;
+  const isolated = options.isolated ?? Boolean(sessionKey);
   return createProvider({
     id: PROVIDER_ID,
     name: "Google Antigravity CLI (agy)",
@@ -55,7 +59,7 @@ export function createAgyProvider(options: AgyProviderOptions = {}) {
     api: {
       stream: (model, context, streamOptions) => streamAgy(model, context, cwd ? { ...streamOptions, cwd } : streamOptions),
       streamSimple: (model, context, streamOptions) =>
-        streamAgyAcp(model, context, (sessionKey || cwd) ? { ...streamOptions, ...(sessionKey ? { sessionKey } : {}), ...(cwd ? { cwd } : {}) } : streamOptions),
+        streamAgyAcp(model, context, (sessionKey || cwd || isolated) ? { ...streamOptions, ...(sessionKey ? { sessionKey } : {}), ...(cwd ? { cwd } : {}), ...(isolated ? { isolated } : {}) } : streamOptions),
     },
   });
 }

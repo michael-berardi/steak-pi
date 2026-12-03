@@ -223,6 +223,23 @@ describe("MachineSlots", () => {
     expect(existsSync(join(dir, "xiaomi", "99.lock"))).toBe(true);
   });
 
+  it("ignores Object.prototype keys in provider caps and array-shaped providers configs", async () => {
+    const path = join(slotDir(), "caps-proto.json");
+    writeFileSync(path, JSON.stringify({ session: { global: 6, providers: [1, 2] }, machine: { global: 6, providers: ["bad"] } }));
+    const config = loadCapacityConfig(path);
+    expect(config.session.providers).toEqual({});
+    expect(config.machine.providers).toEqual({});
+    for (const key of ["toString", "constructor", "valueOf", "__proto__"]) {
+      expect(sessionCap(config, key)).toBe(6);
+      expect(machineCap(config, key)).toBe(6);
+    }
+    const scheduler = new SessionScheduler(6, config);
+    expect(scheduler.capFor("toString")).toBe(6);
+    const release = await scheduler.acquire(undefined, "toString");
+    release();
+    expect(scheduler.activeCount).toBe(0);
+  });
+
   it("NoopSlots never bounds", async () => {
     const noop = new NoopSlots();
     const r1 = await noop.acquire();

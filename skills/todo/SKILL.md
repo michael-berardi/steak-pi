@@ -14,27 +14,33 @@ while you work — the pinned panel and the tool result must never disagree.
 - `op:"start"` an item before you work on it.
 - `op:"done"` only after you verified the result yourself. Tool activity, file
   edits, and passing tests never mark an item by themselves.
-- `op:"block"` with a reason when you cannot proceed; `op:"unblock"` before
-  retrying.
+- `op:"block"` with a concrete external reason (e.g. 2FA, credential, approval,
+  payment, sign-off) only when you cannot proceed yourself; internal issues
+  still count as open work. `op:"unblock"` returns a `blocked` task to `pending`
+  before retrying.
 - Do not move to a later phase while an earlier item is unfinished.
 - Before your final response, `op:"view"` once and reconcile every item.
   Report unfinished or blocked items as such; never imply success.
 
 ## Operations
 
-`init` (full phased plan), `start`, `done`, `drop`, `rm`, `block`, `unblock`,
-`append`, `view`.
+`init` (full phased plan), `start`, `done`, `drop`/`rm` (aliases to remove),
+`block`, `unblock`, `append`, `view`.
 
-- `init` with an identical list (same phases and items, same order) keeps the
-  recorded progress; a different list replaces the plan.
-- Single ops take `task` (content or unique prefix) or `phase`.
+- `init` requires unique non-empty phase and task names across the plan.
+  Re-running `init` with an identical list (same phases and items, same order)
+  keeps the recorded progress; a different list replaces the plan.
+- Single `done`/`drop`/`rm` accept `task` (content or unique prefix) or `phase`;
+  `start`/`block`/`unblock` target tasks only; `append` requires `phase` and
+  non-empty `items`.
 - Bulk `start|done|drop|block|unblock|rm` take `items` (ordered, atomic) with no
-  `task` or `phase`. If any target is unknown or ambiguous, the whole batch
-  fails and nothing is written.
-- Failures name the miss and the known task labels; use one of those labels.
+  `task` or `phase`. If any target is unknown, ambiguous, or invalid (e.g.
+  `unblock` on a non-blocked item), the whole batch fails and nothing is written.
+- Failures name the cause and known labels; use one of those labels.
 
 ## State
 
 The plan is private to one native session (`<cwd>/.steak-pi/todo/<namespace>/`
-with `todo.json` and `TODO.md`), restored on resume and never shared with or
-borrowed from another session.
+with `todo.json` and `TODO.md`). It survives session reload, tree navigation,
+and compaction, is never inherited across forks, and stays isolated when
+multiple terminals share a working directory.

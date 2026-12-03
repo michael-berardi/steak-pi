@@ -28,23 +28,45 @@ export function acpLog(message: string): void {
 }
 export function clearAcpLog(): void { acpLogs.length = 0; }
 
+export type AcpSupportProbe =
+  | { supported: true }
+  | { supported: false; reason: string; error?: AgyError };
+
 /** Google's docs: run `agy acp --help` to confirm the installed version has ACP. No credentials or config are touched. */
-export async function probeAcpSupport(options: {
+export async function probeAcpSupportDetailed(options: {
   bin?: string; env?: Record<string, string | undefined>; cwd?: string; signal?: AbortSignal; force?: boolean;
-} = {}): Promise<boolean> {
+} = {}): Promise<AcpSupportProbe> {
   const env = options.env ?? process.env;
   const bin = options.bin ?? agyBin(env);
   try {
     const result = await runAgy({
+      bin,
       args: ["acp", "--help"],
       cwd: options.cwd ?? process.cwd(),
       env,
       signal: options.signal,
       timeoutMs: 8_000,
     });
-    return result.code === 0 && /acp/i.test(`${result.stdout}\n${result.stderr}`);
+    if (result.code === 0 && /acp/i.test(`${result.stdout}\n${result.stderr}`)) return { supported: true };
+    if (result.timedOut) {
+      return { supported: false, reason: "`agy acp --help` timed out after 8 s", error: new AgyError("timeout", "`agy acp --help` timed out after 8 s") };
+    }
+    if (result.aborted) {
+      return { supported: false, reason: "`agy acp --help` was cancelled", error: new AgyError("cancelled", "`agy acp --help` was cancelled") };
+    }
+    const detail = cleanAgyText(`${result.stderr}\n${result.stdout}`.split("\n").map((l) => l.trim()).filter(Boolean)[0] ?? "", 200);
+    const exitDesc = result.signal ? `signal ${result.signal}` : `exit ${result.code}`;
+    const reason = `installed agy (${bin}) does not support ACP (\`agy acp --help\` returned ${exitDesc}${detail ? `: ${detail}` : ""})`;
+    return { supported: false, reason, error: new AgyError("protocol", reason) };
   } catch (error) {
-    acpLog(`agy acp --help failed: ${error instanceof Error ? error.message : String(error)}`);
-    return false;
+    const reason = `agy acp --help failed: ${error instanceof Error ? error.message : String(error)}`;
+    acpLog(reason);
+    return { supported: false, reason, error: error instanceof AgyError ? error : new AgyError("protocol", reason, { cause: error }) };
   }
+}
+
+export async function probeAcpSupport(options: {
+  bin?: string; env?: Record<string, string | undefined>; cwd?: string; signal?: AbortSignal; force?: boolean;
+} = {}): Promise<boolean> {
+  return (await probeAcpSupportDetailed(options)).supported;
 }

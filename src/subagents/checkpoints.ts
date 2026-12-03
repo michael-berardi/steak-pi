@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, fchmodSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, readdirSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fchmodSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, readdirSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { isClaudeAccountId } from "./claude-account.ts";
+import { ownPidStart, pidIdentityStatus } from "./machine-slots.ts";
 import { claudeCodeModelOf } from "./model-selection.ts";
 import { removeClaudeWorkerSession } from "./claude-session.ts";
 import { MAX_ACTIVE_RUNS, MAX_RETAINED_TERMINAL_RUNS, MAX_TASKS, OUTPUT_LIMIT, TURN_BUDGET_ERROR, type RunRecord } from "./types.ts";
@@ -146,11 +147,14 @@ function isClosedOwnerToken(token: unknown): boolean {
 }
 
 /** Read the owner record for inspection only; never rewrite or delete it here. */
-function readOwnerRecord(lock: string): { pid?: number; token?: unknown } | undefined {
+function readOwnerRecord(lock: string): { pid?: number; pidStart?: number; token?: unknown } | undefined {
   try {
-    const record = JSON.parse(readPrivate(lock, 1024)) as { pid?: unknown; token?: unknown } | null;
+    const record = JSON.parse(readPrivate(lock, 1024)) as { pid?: unknown; pidStart?: unknown; token?: unknown } | null;
     if (!record || typeof record !== "object") return undefined;
-    return { pid: typeof record.pid === "number" ? record.pid : undefined, token: record.token };
+    const pidStart = typeof record.pidStart === "number" && Number.isSafeInteger(record.pidStart) && record.pidStart >= 0
+      ? record.pidStart
+      : undefined;
+    return { pid: typeof record.pid === "number" ? record.pid : undefined, pidStart, token: record.token };
   } catch { return undefined; }
 }
 
@@ -255,9 +259,9 @@ function readPrivate(path: string, maxBytes = MAX_BYTES): string {
     return readFileSync(fd, "utf8");
   } finally { closeSync(fd); }
 }
-function alive(pid: number): boolean {
+function ownerAlive(pid: number, pidStart?: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return true;
-  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+  return pidIdentityStatus(pid, pidStart) !== "dead";
 }
 
 /** Small, owner-only atomic snapshots. No daemon, database, auto-replay, or model calls. */
@@ -303,7 +307,7 @@ export class CheckpointStore {
         // are NEVER evidence of death: they fail closed and leave the lock
         // byte-identical so a live owner (another isolate, another host) keeps
         // working. Unknown is never treated as stale.
-        const deadOwner = prior?.pid !== undefined && !alive(prior.pid);
+        const deadOwner = prior?.pid !== undefined && !ownerAlive(prior.pid, prior.pidStart);
         const releasedOwner = prior !== undefined && isClosedOwnerToken(prior.token);
         if (!deadOwner && !releasedOwner) throw new CheckpointOwnershipError({
           reason: prior === undefined ? "unreadable-owner" : "live-owner",
@@ -313,12 +317,30 @@ export class CheckpointStore {
           lockPath: lock,
         });
         unlinkSync(lock);
-        this.warnings.push(sameProcess || releasedOwner
+        this.warnings.push(releasedOwner
           ? "Reclaimed a stale checkpoint lock left by this process"
-          : `Reclaimed a checkpoint lock left by a host that is no longer running (pid ${prior!.pid})`);
+          : sameProcess
+            ? `Reclaimed a checkpoint lock left by a previous process whose pid (${prior!.pid}) was reused`
+            : `Reclaimed a checkpoint lock left by a host that is no longer running (pid ${prior!.pid})`);
       }
-      const fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      try { writeFileSync(fd, JSON.stringify({ pid: process.pid, token: this.token })); fsyncSync(fd); } finally { closeSync(fd); }
+      const pidStart = ownPidStart();
+      const ownerPayload = JSON.stringify({
+        pid: process.pid,
+        ...(pidStart !== undefined ? { pidStart } : {}),
+        token: this.token,
+      });
+      const tempLock = join(this.directory, `.owner-${randomUUID()}.tmp`);
+      const fd = openSync(tempLock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try {
+        try { writeFileSync(fd, ownerPayload); fsyncSync(fd); } catch (error) {
+          try { closeSync(fd); } catch { /* Preserve first failure. */ }
+          throw error;
+        }
+        closeSync(fd);
+        linkSync(tempLock, lock);
+      } finally {
+        try { if (existsSync(tempLock)) unlinkSync(tempLock); } catch { /* ignore */ }
+      }
     } finally { rmdirSync(claim); }
     try {
       const files = readdirSync(this.directory).filter((name) => ID.test(name.replace(/\.json$/, "")) && name.endsWith(".json"));
@@ -378,6 +400,7 @@ export class CheckpointStore {
 
   /** Write-ahead reservation: execution may start only after both records commit. */
   prepareResume(id: string, successor: RunRecord, options?: { allowModelOverride?: boolean }): void {
+    if (this.closed) throw new Error("USAP checkpoint store is closed");
     const checkpoint = this.cache.get(id);
     if (!checkpoint || checkpoint.resumedAs || checkpoint.pendingResume) throw new Error("Checkpoint is already resumed or reserved");
     // The single choke point for the bounded-resume contract: a successor may
@@ -403,23 +426,28 @@ export class CheckpointStore {
       const predecessor = original.tasks.find((item) => item.id === task.resumedFrom);
       if (predecessor?.subscriptionReceipt && JSON.stringify(task.subscriptionReceipt) !== JSON.stringify(predecessor.subscriptionReceipt)) throw new Error("Resume refused: the original Claude authentication receipt must be preserved");
     }
-    checkpoint.pendingResume = successor.id;
-    this.atomic(id, checkpoint);
+    const reserved: Checkpoint = { ...checkpoint, pendingResume: successor.id };
+    this.atomic(id, reserved);
+    this.cache.set(id, reserved);
     this.save(successor, true);
-    checkpoint.resumedAs = successor.id;
-    delete checkpoint.pendingResume;
-    this.atomic(id, checkpoint);
+    const finalized: Checkpoint = { ...reserved, resumedAs: successor.id };
+    delete finalized.pendingResume;
+    this.atomic(id, finalized);
+    this.cache.set(id, finalized);
   }
 
   markResumed(id: string, successor: string | undefined): void {
+    if (this.closed) throw new Error("USAP checkpoint store is closed");
     const checkpoint = this.cache.get(id);
     if (!checkpoint) throw new Error("Missing checkpoint");
     if (successor && checkpoint.resumedAs) throw new Error(`Already resumed as ${checkpoint.resumedAs}; inspect that run instead`);
-    checkpoint.resumedAs = successor;
-    this.atomic(id, checkpoint);
+    const updated: Checkpoint = { ...checkpoint, resumedAs: successor };
+    this.atomic(id, updated);
+    this.cache.set(id, updated);
   }
 
   markDelivered(id: string): void {
+    if (this.closed) throw new Error("USAP checkpoint store is closed");
     const checkpoint = this.cache.get(id);
     if (!checkpoint || checkpoint.delivered) return;
     const delivered = { ...checkpoint, delivered: true };
@@ -445,6 +473,7 @@ export class CheckpointStore {
    * session file in `this.sessionsDirectory`. Never copies scratch or workspace directories.
    */
   forkSession(sourcePath: string, cwd: string): string {
+    if (this.closed) throw new Error("USAP checkpoint store is closed");
     this.validateSession(sourcePath);
     return forkWorkerSessionFile(sourcePath, this.sessionsDirectory, cwd);
   }
@@ -562,13 +591,16 @@ export function sweepDeadNamespaces(
       try {
         const lock = join(dir, "owner.json");
         if (existsSync(lock)) {
-          let owner: { pid?: unknown };
+          let owner: { pid?: unknown; pidStart?: unknown };
           try {
-            owner = JSON.parse(readPrivate(lock, 1024)) as { pid?: unknown };
+            owner = JSON.parse(readPrivate(lock, 1024)) as { pid?: unknown; pidStart?: unknown };
           } catch {
             continue; // Unreadable lock: fail closed.
           }
-          if (typeof owner.pid !== "number" || alive(owner.pid)) continue;
+          const pidStart = typeof owner.pidStart === "number" && Number.isSafeInteger(owner.pidStart) && owner.pidStart >= 0
+            ? owner.pidStart
+            : undefined;
+          if (typeof owner.pid !== "number" || ownerAlive(owner.pid, pidStart)) continue;
         }
         const newest = newestMtimeInNamespace(dir, st.mtimeMs);
         if (now - newest >= maxAgeMs) {

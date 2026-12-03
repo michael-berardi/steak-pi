@@ -24,4 +24,22 @@ describe("bounded nonsecret checkpoint causes", () => {
     expect(health.diagnose()).toMatchObject({ state: "validated-save", pendingRuns: 0,
       retainedFailure: { first: { code: "ENOSPC" }, latest: { code: "EPERM" }, count: 2 } });
   });
+
+  it("classifies ELOOP/EISDIR/ENOTDIR and USAP_CHECKPOINT_OWNERSHIP cleanly without leaking payloads", () => {
+    for (const code of ["ELOOP", "EISDIR", "ENOTDIR"]) {
+      const cause = checkpointFailureCause(Object.assign(new Error(`/secret/${code}`), { code, syscall: "open" }), "open");
+      expect(cause.code).toBe(code);
+      expect(JSON.stringify(cause)).not.toContain("/secret");
+    }
+    const owned = checkpointFailureCause(
+      Object.assign(new Error("USAP checkpoints already owned by /secret"), { code: "USAP_CHECKPOINT_OWNERSHIP", name: "CheckpointOwnershipError" }),
+      "startup",
+    );
+    expect(owned).toMatchObject({
+      code: "USAP_CHECKPOINT_OWNERSHIP",
+      name: "CheckpointOwnershipError",
+      message: "Checkpoint store is owned by another live host",
+    });
+    expect(JSON.stringify(owned)).not.toContain("/secret");
+  });
 });

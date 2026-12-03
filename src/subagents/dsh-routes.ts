@@ -73,6 +73,17 @@ export function dshRouteRefusal(route: string, cause: string): string {
 export const DSH_NOT_INSTALLED =
   "steak-dsh harness not installed: the steak-dsh executable does not resolve. Install the Steak DSH bundle so `steak-dsh` is on PATH, or point STEAK_DSH_BIN at the executable";
 
+/** Named cause when the steak-dsh executable cannot be resolved, adding the bad STEAK_DSH_BIN path when set. */
+export function dshNotInstalledCause(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env[DSH_BIN_ENV]?.trim();
+  if (!override) return DSH_NOT_INSTALLED;
+  return `${DSH_NOT_INSTALLED} (${DSH_BIN_ENV}=${JSON.stringify(override.slice(0, 200))} is not an executable file)`;
+}
+
+/** Provider names that the steak-dsh CLI reserves for its own built-in or removed routes and rejects
+ * with UsageError (exit 2) whenever --base-url is supplied. */
+export const DSH_RESERVED_PROVIDERS = new Set(["local", "claude-code", "openai-codex", "agy", "antigravity"]);
+
 function isExecutableFile(path: string): boolean {
   try {
     if (!statSync(path).isFile()) return false;
@@ -99,6 +110,9 @@ export function resolveDshExecutable(env: NodeJS.ProcessEnv = process.env): stri
  * before it is ranked instead of failing the wave after it wins. */
 export function dshModelShapeBlock(model: { provider: string; id: string; api?: unknown; baseUrl?: unknown; contextWindow?: unknown }): string | undefined {
   const route = `${model.provider}/${model.id}`;
+  if (DSH_RESERVED_PROVIDERS.has(model.provider)) {
+    return `the inner provider ${JSON.stringify(model.provider)} is reserved by the steak-dsh CLI for a built-in or removed route and cannot be launched with --base-url`;
+  }
   if (typeof model.api !== "string" || !(DSH_APIS as readonly string[]).includes(model.api)) {
     return `the inner model ${route} uses the API ${JSON.stringify(String(model.api ?? "none").slice(0, 40))}, and the steak-dsh harness supports ${DSH_APIS.join(", ")}`;
   }
@@ -199,8 +213,9 @@ export async function admitDshRoute(route: string | undefined, registry: DshRegi
       throw new Error(dshRouteRefusal(full, `the inner model ${innerRoute} is a paid metered route that is not approved in ~/.pi/agent/paid-routes.json`));
     }
   }
-  if (resolveDshExecutable(options.env ?? process.env) === undefined) {
-    throw new Error(dshRouteRefusal(full, DSH_NOT_INSTALLED));
+  const env = options.env ?? process.env;
+  if (resolveDshExecutable(env) === undefined) {
+    throw new Error(dshRouteRefusal(full, dshNotInstalledCause(env)));
   }
   return model;
 }
