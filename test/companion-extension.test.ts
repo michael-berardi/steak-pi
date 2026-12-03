@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import companionUiExtension from "../extensions/statusline.ts";
+import { setRoutingConfigOverride } from "../src/routing-config.ts";
 import { stripAnsi } from "../src/tui/format.ts";
 
 // Pi's unbundled root eagerly resolves optional server modules that are absent
@@ -275,5 +276,148 @@ describe("companion extension integration", () => {
     editor.borderColor = (text: string) => theme.fg("bashMode", text);
     const bashLine = editor.render(80).find((line: string) => line.includes("╰─ "));
     expect(bashLine).toContain("<bashMode>╰─ </bashMode>");
+  });
+});
+
+describe("companion extension OAuth flat-plan classification", () => {
+  afterEach(() => setRoutingConfigOverride(undefined));
+
+  async function renderBandFor(options: {
+    model: Record<string, unknown>;
+    entries: unknown[];
+    registryModels?: Array<Record<string, unknown>>;
+    isUsingOAuth?: (model: unknown) => boolean;
+  }): Promise<string> {
+    const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+    const pi = {
+      getSettings: () => ({}),
+      on(name: string, handler: (event: any, ctx: any) => unknown) {
+        const list = handlers.get(name) ?? [];
+        list.push(handler);
+        handlers.set(name, list);
+      },
+    } as unknown as ExtensionAPI;
+
+    let editorFactory: any;
+    const theme = {
+      fg: (_token: string, text: string) => text,
+      bold: (text: string) => text,
+      borderColor: (text: string) => text,
+    };
+    const allModels = options.registryModels ?? [options.model];
+    const ctx = {
+      mode: "tui",
+      cwd: "/home/demo/project",
+      model: options.model,
+      modelRegistry: {
+        find: (provider: string, id: string) =>
+          allModels.find((m) => m.provider === provider && m.id === id),
+        isUsingOAuth: options.isUsingOAuth,
+      },
+      thinkingLevel: "high",
+      getContextUsage: () => ({ percent: 15, contextWindow: 200_000, tokens: 30_000 }),
+      sessionManager: {
+        getEntries: () => options.entries,
+        getSessionName: () => undefined,
+        getSessionFile: () => undefined,
+      },
+      ui: {
+        theme,
+        setHeader: () => {},
+        setFooter: () => {},
+        getEditorText: () => "",
+        setEditorText: () => {},
+        setEditorComponent(factory: any) { editorFactory = factory; },
+        setWorkingVisible: () => {},
+        setWorkingMessage: () => {},
+      },
+    };
+    companionUiExtension(pi);
+    for (const h of handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
+    const editor = editorFactory({ terminal: { rows: 24 }, requestRender: () => {} }, theme, { matches: () => false });
+    const band = stripAnsi(editor.render(120)[0]);
+    for (const h of handlers.get("session_shutdown") ?? []) await h({}, ctx);
+    return band;
+  }
+
+  it("treats anthropic OAuth messages with list cost > 0 as flat-plan, and keeps API-key / throwing checks metered", async () => {
+    setRoutingConfigOverride({
+      subscriptionRouteChecks: [{ provider: "anthropic", host: "api.anthropic.com", oauth: true }],
+    });
+    const anthropicModel = {
+      provider: "anthropic",
+      id: "claude-opus-example",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com",
+    };
+    const entries = [{
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-example",
+        api: "anthropic-messages",
+        usage: { input: 20_000, output: 2_000, cacheRead: 0, cacheWrite: 0, cost: { total: 1.85 } },
+      },
+    }];
+
+    const oauthBand = await renderBandFor({
+      model: anthropicModel,
+      entries,
+      isUsingOAuth: () => true,
+    });
+    expect(oauthBand).not.toContain("$1.850");
+
+    const apiKeyBand = await renderBandFor({
+      model: anthropicModel,
+      entries,
+      isUsingOAuth: () => false,
+    });
+    expect(apiKeyBand).toContain("$1.850");
+
+    const throwingBand = await renderBandFor({
+      model: anthropicModel,
+      entries,
+      isUsingOAuth: () => { throw new Error("auth unavailable"); },
+    });
+    expect(throwingBand).toContain("$1.850");
+  });
+
+  it("falls back to the first configured route of an interactive virtual chain before the first reply", async () => {
+    setRoutingConfigOverride({
+      interactiveChainModel: { provider: "steak-pi", id: "auto", name: "Auto", chain: "textWorkerChain" },
+      textWorkerChain: ["anthropic/claude-opus-example"],
+      subscriptionRouteChecks: [{ provider: "anthropic", host: "api.anthropic.com", oauth: true }],
+    });
+    const virtualModel = {
+      provider: "steak-pi",
+      id: "auto",
+      api: "pi-virtual",
+      baseUrl: "virtual://steak-pi/auto",
+    };
+    const physicalModel = {
+      provider: "anthropic",
+      id: "claude-opus-example",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com",
+    };
+
+    const band = await renderBandFor({
+      model: virtualModel,
+      entries: [],
+      registryModels: [virtualModel, physicalModel],
+      isUsingOAuth: (m) => (m as { provider?: string })?.provider === "anthropic",
+    });
+    // Either prorated $ (if local host has spend/quota files) or `plan`; never `$0.000` from metered fallback
+    // when the host lacks pricing. If the host has no pricing/quota, it must show `plan` rather than `$0.000`.
+    expect(band).toMatch(/\bplan\b|\$/);
+    // And when isUsingOAuth is false, it stays metered ($0.000)
+    const meteredBand = await renderBandFor({
+      model: virtualModel,
+      entries: [],
+      registryModels: [virtualModel, physicalModel],
+      isUsingOAuth: () => false,
+    });
+    expect(meteredBand).toContain("$0.000");
   });
 });

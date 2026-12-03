@@ -13,6 +13,7 @@ import {
   queryTelemetryWindowUsage,
   readQuotaWindow,
   resolvePlanForProvider,
+  telemetryProvidersFor,
   weightedTokens,
   windowPriceUsd,
   type PlanPriceConfig,
@@ -382,6 +383,7 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
 
     const plans = loadConfiguredPlans({ homeDir: home });
     expect(resolvePlanForProvider("agy", plans, { homeDir: home }).plan?.priceUsd).toBe(200);
+    expect(resolvePlanForProvider("google-gemini-cli", plans, { homeDir: home }).plan?.priceUsd).toBe(200);
     const team2 = resolvePlanForProvider("claude-code", plans, {
       homeDir: home,
       env: { CLAUDE_CONFIG_DIR: join(home, ".claude-team-2") },
@@ -389,9 +391,49 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
     expect(team2.plan?.priceUsd).toBe(100);
     expect(team2.accountConfigDir).toContain(".claude-team-2");
 
+    // anthropic (Claude OAuth login) resolves the exact same account & plan as claude-code
+    const anthropicPrimary = resolvePlanForProvider("anthropic", plans, { homeDir: home });
+    expect(anthropicPrimary.plan?.priceUsd).toBe(200);
+    expect(anthropicPrimary.account).toBe("primary");
+    const anthropicTeam2 = resolvePlanForProvider("anthropic", plans, {
+      homeDir: home,
+      env: { CLAUDE_CONFIG_DIR: join(home, ".claude-team-2") },
+    });
+    expect(anthropicTeam2.plan?.priceUsd).toBe(100);
+    expect(anthropicTeam2.accountConfigDir).toContain(".claude-team-2");
+
+    // openai-codex maps to the codex plan
+    expect(resolvePlanForProvider("openai-codex", plans, { homeDir: home }).plan?.priceUsd).toBe(200);
+
     const quota = readQuotaWindow("agy", { homeDir: home });
     expect(quota?.usedPercent).toBe(8.5);
     expect(quota?.windowSeconds).toBe(WEEK_SECONDS);
+
+    // google-gemini-cli reads the same Antigravity/Google quota window
+    const geminiCliQuota = readQuotaWindow("google-gemini-cli", { homeDir: home });
+    expect(geminiCliQuota?.usedPercent).toBe(8.5);
+    expect(geminiCliQuota?.windowSeconds).toBe(WEEK_SECONDS);
+
+    // anthropic reads the same claude-${account}.json quota window as claude-code
+    writeFileSync(join(home, ".ultraterm", "provider-accounts", "usage", "claude-team-2.json"), JSON.stringify({
+      available: true,
+      signedIn: true,
+      updatedAt: now - 10,
+      windows: [{ name: "seven_day", usedPercent: 31.5, resetAt: now + 4 * 86_400, windowSeconds: WEEK_SECONDS }],
+    }));
+    const anthropicQuota = readQuotaWindow("anthropic", {
+      homeDir: home,
+      env: { CLAUDE_CONFIG_DIR: join(home, ".claude-team-2") },
+    });
+    expect(anthropicQuota?.usedPercent).toBe(31.5);
+    expect(anthropicQuota?.windowSeconds).toBe(WEEK_SECONDS);
+
+    // telemetryProvidersFor mappings
+    expect(telemetryProvidersFor("anthropic")).toEqual(["claude-code", "anthropic"]);
+    expect(telemetryProvidersFor("google-gemini-cli")).toEqual(["antigravity", "agy", "google-gemini-cli"]);
+    expect(telemetryProvidersFor("google-ai-plan")).toEqual(["antigravity", "agy"]);
+    expect(telemetryProvidersFor("openai-codex")).toEqual(["openai-codex"]);
+    expect(telemetryProvidersFor("codex")).toEqual(["openai-codex", "codex"]);
 
     writeFileSync(join(home, ".ultraterm", "provider-accounts", "usage", "codex-primary.json"), JSON.stringify({
       signedIn: true,

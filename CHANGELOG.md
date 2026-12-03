@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Prorated plan spend for OAuth login accounts (`src/subscription-first-routing.ts`, `src/tui/prorated-spend.ts`, `src/tui/render.ts`, `extensions/statusline.ts`):**
+  - Added an `oauth` parameter (default `false`) to `isFlatPlanRoute(model, oauth)` and passed `ctx.modelRegistry.isUsingOAuth(model)` from `extensions/statusline.ts` (keeping unproven or throwing checks metered), plus a fallback to an interactive virtual chain's first configured route before the first assistant reply.
+  - Mapped `anthropic` (Claude OAuth login) to the same account, plan, quota-window, and telemetry pool resolution as `claude-code`, and mapped `google-gemini-cli` like `google-ai-plan`/`antigravity`.
+  - Classified assistant messages in `collectUsage` via a route predicate so OAuth flat-plan messages with catalog list `cost.total > 0` are attributed to plan token buckets and excluded from metered `usage.cost`, eliminating list-price double-counting in both pure OAuth and mixed sessions.
+
 ## 0.49.16 (2026-12-02)
 
 - **Test fixtures can no longer outlive a test run (`test/`).** Fixtures that loop forever (some ignore SIGTERM to test cleanup) could keep running after an interrupted run. Each one now exits on its own after 120 seconds, and `test/fixture-lifetime.test.ts` fails if a new forever-loop lacks that limit. Nothing that ships changed. Runaway agents whose tmux server died are stopped by UltraTerm 4.10.82's orphan guard.

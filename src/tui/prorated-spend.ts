@@ -76,6 +76,8 @@ export interface TelemetryWindowQuery {
   windowStartSeconds: number;
   /** Optional canonical path prefix (e.g. `<claudeConfigDir>/projects/`) for per-account isolation. */
   filePathPrefix?: string;
+  /** Optional per-provider path prefix override (e.g. isolate `claude-code` without filtering `anthropic` Pi logs). */
+  filePathPrefixByProvider?: Readonly<Record<string, string>>;
   /** Optional current Pi session file to exclude from SQLite for zero-lag Pi-indexed pools. */
   excludeFilePath?: string;
 }
@@ -553,12 +555,12 @@ export function resolvePlanForProvider(
   const home = options.homeDir ?? homedir();
   const env = options.env ?? process.env;
 
-  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan") {
-    const plan = plans.find((p) => p.provider === "antigravity" || p.provider === "agy" || p.provider === "google-ai-plan");
+  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan" || normalized === "google-gemini-cli") {
+    const plan = plans.find((p) => p.provider === "antigravity" || p.provider === "agy" || p.provider === "google-ai-plan" || p.provider === "google-gemini-cli");
     return { plan };
   }
 
-  if (normalized === "claude-code") {
+  if (normalized === "claude-code" || normalized === "anthropic") {
     const { account, configDir } = resolveClaudeAccountInfo(home, env);
     if (account === "primary") {
       return { plan: plans.find((p) => p.provider === "claude-code" && !p.account), account, accountConfigDir: configDir };
@@ -601,7 +603,7 @@ export function readQuotaWindow(
   const home = options.homeDir ?? homedir();
   const env = options.env ?? process.env;
 
-  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan") {
+  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan" || normalized === "google-gemini-cli") {
     const snap = readJsonFile(join(home, ".ultraterm", "antigravity", "usage.json")) as {
       available?: unknown;
       capturedAt?: unknown;
@@ -618,7 +620,7 @@ export function readQuotaWindow(
     };
   }
 
-  if (normalized === "claude-code") {
+  if (normalized === "claude-code" || normalized === "anthropic") {
     const account = options.account ?? resolveClaudeAccountInfo(home, env).account;
     const snap = readJsonFile(join(home, ".ultraterm", "provider-accounts", "usage", `claude-${account}.json`)) as {
       available?: unknown;
@@ -707,11 +709,15 @@ export function readQuotaWindow(
 /** Ordered list of `telemetry_records.provider` values representing a Steak Pi provider's pool. */
 export function telemetryProvidersFor(provider: string): string[] {
   const normalized = provider.trim().toLowerCase();
-  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan") {
+  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan" || normalized === "google-gemini-cli") {
     // Prefer the canonical Antigravity CLI transcript stream (which captures both direct
-    // and Steak Pi `agy acp` sessions without double-counting); fall back to Pi's `agy`.
-    return ["antigravity", "agy"];
+    // and Steak Pi `agy acp` sessions without double-counting); fall back to Pi's `agy`
+    // (and `google-gemini-cli` when queried for Gemini CLI OAuth).
+    return normalized === "google-gemini-cli"
+      ? ["antigravity", "agy", "google-gemini-cli"]
+      : ["antigravity", "agy"];
   }
+  if (normalized === "anthropic") return ["claude-code", "anthropic"];
   if (normalized === "codex") return ["openai-codex", "codex"];
   return [normalized];
 }
@@ -855,14 +861,15 @@ export async function queryTelemetryWindowUsage(query: TelemetryWindowQuery): Pr
   const excludedSelf = Boolean(query.excludeFilePath);
 
   for (const prov of safeProviders) {
+    const filePathPrefix = query.filePathPrefixByProvider?.[prov] ?? query.filePathPrefix;
     const dedupSql = buildDeduplicatedSql(prov, safeStart, {
-      filePathPrefix: query.filePathPrefix,
+      filePathPrefix,
       excludeFilePath: query.excludeFilePath,
     });
     let res = await runSqliteQuery(query.dbPath, dedupSql);
     if (!res.ok && /no such (table|column)/i.test(res.stderr)) {
       const fallbackSql = buildRecordsOnlySql(prov, safeStart, {
-        filePathPrefix: query.filePathPrefix,
+        filePathPrefix,
         excludeFilePath: query.excludeFilePath,
       });
       res = await runSqliteQuery(query.dbPath, fallbackSql);
@@ -1023,8 +1030,12 @@ export class ProratedSpendTracker {
     if (typeof state.plan.allowanceCredits === "number" && state.plan.allowanceCredits > 0) return;
 
     state.inFlight = true;
-    const filePathPrefix = key === "claude-code" && state.accountConfigDir
+    const claudeProjectsPrefix = state.accountConfigDir
       ? `${join(state.accountConfigDir, "projects")}/`
+      : undefined;
+    const filePathPrefix = key === "claude-code" ? claudeProjectsPrefix : undefined;
+    const filePathPrefixByProvider = key === "anthropic" && claudeProjectsPrefix
+      ? { "claude-code": claudeProjectsPrefix }
       : undefined;
     const excludeFilePath = !usesExternalTranscripts(key) && sessionFile
       ? canonicalDir(sessionFile)
@@ -1035,6 +1046,7 @@ export class ProratedSpendTracker {
       providers: telemetryProvidersFor(key),
       windowStartSeconds: state.windowStart,
       filePathPrefix,
+      filePathPrefixByProvider,
       excludeFilePath,
     })
       .then((usage) => {

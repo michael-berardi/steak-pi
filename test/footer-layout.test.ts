@@ -187,6 +187,108 @@ describe("plan classification reuses subscriptionRouteChecks", () => {
     expect(flushedOut).not.toContain("87.5k");
   });
 
+  it("classifies oauth: true subscriptionRouteChecks only when oauth is proven per provider", () => {
+    setRoutingConfigOverride({
+      subscriptionRouteChecks: [
+        { provider: "anthropic", host: "api.anthropic.com", oauth: true },
+        { provider: "openai-codex", host: "chatgpt.com", pathPattern: "^/backend-api(?:/|$)", oauth: true },
+        { provider: "google-gemini-cli", host: "cloudcode-pa.googleapis.com", oauth: true },
+        { provider: "google-ai-plan", host: "generativelanguage.googleapis.com", pathPattern: "^/v1beta(?:/|$)", oauth: true },
+        { provider: "opencode-go", host: "opencode.ai", pathPattern: "^/zen/go(?:/|$)" },
+      ],
+    });
+    const oauthRoutes = [
+      { provider: "anthropic", baseUrl: "https://api.anthropic.com" },
+      { provider: "openai-codex", baseUrl: "https://chatgpt.com/backend-api" },
+      { provider: "google-gemini-cli", baseUrl: "https://cloudcode-pa.googleapis.com" },
+      { provider: "google-ai-plan", baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
+    ];
+    for (const route of oauthRoutes) {
+      expect(isFlatPlanRoute(route)).toBe(false);
+      expect(isFlatPlanRoute(route, false)).toBe(false);
+      expect(isFlatPlanRoute(route, true)).toBe(true);
+    }
+    const nonOAuth = { provider: "opencode-go", baseUrl: "https://opencode.ai/zen/go/v1" };
+    expect(isFlatPlanRoute(nonOAuth)).toBe(true);
+    expect(isFlatPlanRoute(nonOAuth, false)).toBe(true);
+    expect(isFlatPlanRoute(nonOAuth, true)).toBe(true);
+  });
+
+  it("excludes catalog list cost on OAuth plan messages and renders prorated $ instead of list $", () => {
+    const isPlanMessage = ({ provider }: { provider: string }) => provider === "anthropic";
+    const entries = [
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-opus-example",
+          api: "anthropic-messages",
+          usage: { input: 20_000, output: 2_000, cacheRead: 80_000, cacheWrite: 5_000, cost: { total: 1.85 } },
+        },
+      },
+    ];
+    const usage = collectUsage(entries, { isPlanMessage });
+    expect(usage.cost).toBe(0);
+    expect(usage.requests).toBe(1);
+    expect(usage.planRequests).toBe(1);
+    expect(usage.planInput).toBe(20_000);
+    expect(usage.planOutput).toBe(2_000);
+    expect(usage.planCacheRead).toBe(80_000);
+    expect(usage.planCacheWrite).toBe(5_000);
+    expect(usage.planByProvider?.["anthropic"]?.total).toEqual({
+      input: 20_000,
+      output: 2_000,
+      cacheRead: 80_000,
+      cacheWrite: 5_000,
+    });
+    const pricedOut = rowsAt(140, snapshot({ planRoute: true, proratedCost: 0.042, usage })).join("\n");
+    expect(pricedOut).toContain("$0.042");
+    expect(pricedOut).not.toContain("$1.850");
+    expect(pricedOut).not.toContain("$1.892");
+    const unpricedOut = rowsAt(140, snapshot({ planRoute: true, proratedCost: null, usage })).join("\n");
+    expect(unpricedOut).toContain("plan");
+    expect(unpricedOut).not.toContain("$1.850");
+  });
+
+  it("keeps metered $ and adds prorated plan $ without double-counting OAuth list cost in mixed sessions", () => {
+    const isPlanMessage = ({ provider }: { provider: string }) => provider === "anthropic";
+    const mixed = collectUsage([
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "openrouter",
+          model: "vendor/metered-model",
+          usage: { input: 5_000, output: 500, cacheRead: 0, cacheWrite: 0, cost: { total: 0.42 } },
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-opus-example",
+          api: "anthropic-messages",
+          usage: { input: 10_000, output: 1_000, cacheRead: 40_000, cacheWrite: 0, cost: { total: 1.85 } },
+        },
+      },
+    ], { isPlanMessage });
+    expect(mixed.requests).toBe(2);
+    expect(mixed.planRequests).toBe(1);
+    expect(mixed.cost).toBeCloseTo(0.42, 6);
+    expect(mixed.planByProvider?.["openrouter"]).toBeUndefined();
+    expect(mixed.planByProvider?.["anthropic"]?.total).toEqual({
+      input: 10_000,
+      output: 1_000,
+      cacheRead: 40_000,
+      cacheWrite: 0,
+    });
+    const pricedOut = rowsAt(140, snapshot({ planRoute: true, proratedCost: 0.042, usage: mixed })).join("\n");
+    expect(pricedOut).toContain("$0.462");
+    expect(pricedOut).not.toContain("$2.312");
+  });
+
   it("preserves metered dollar spend and separates planRequests in mixed sessions", () => {
     const mixed = collectUsage([
       { type: "message", message: { role: "assistant", usage: { input: 5000, output: 500, cacheRead: 0, cacheWrite: 0, cost: { total: 0.42 } } } },

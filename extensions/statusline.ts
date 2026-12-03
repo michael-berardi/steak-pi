@@ -39,6 +39,7 @@ import { isCompactBurstActive } from "../src/tui/tool-collapse.ts";
 import { disposeMainScreenClicks, ensureMainScreenClicks } from "../src/tui/main-screen-clicks.ts";
 import { isFreeModelId, ProratedSpendTracker, type ModelCostRates } from "../src/tui/prorated-spend.ts";
 import { isFlatPlanRoute } from "../src/subscription-first-routing.ts";
+import { interactiveChainModelConfig, interactiveChainSteps, isInteractiveChainModel } from "../src/interactive-chain-model.ts";
 import { effectiveAgyContextWindow } from "./agy/acp/options.ts";
 
 /**
@@ -118,6 +119,18 @@ function workingMessage(state: CompanionState): string | undefined {
   }
 }
 
+function isModelUsingOAuth(
+  registry: ExtensionContext["modelRegistry"] | undefined,
+  model: NonNullable<ExtensionContext["model"]> | undefined,
+): boolean {
+  if (!registry || !model || typeof registry.isUsingOAuth !== "function") return false;
+  try {
+    return registry.isUsingOAuth(model) === true;
+  } catch {
+    return false;
+  }
+}
+
 export default function companionUiExtension(pi: ExtensionAPI): void {
   let state: CompanionState = initialCompanionState();
   let requestRender = () => {};
@@ -177,12 +190,26 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
     });
 
     let footerData: ReadonlyFooterDataProvider | undefined;
+    const isPlanRouteFor = (provider: string, modelId: string): boolean => {
+      if (!provider || isFreeModelId(modelId)) return false;
+      const physical = ctx.modelRegistry?.find?.(provider, modelId);
+      if (physical) return isFlatPlanRoute(physical, isModelUsingOAuth(ctx.modelRegistry, physical));
+      if (ctx.model && ctx.model.provider === provider && ctx.model.id === modelId) {
+        return isFlatPlanRoute(ctx.model, isModelUsingOAuth(ctx.modelRegistry, ctx.model));
+      }
+      if (provider === "agy") return isFlatPlanRoute({ provider: "agy", baseUrl: "process://agy" });
+      if (provider === "claude-code") return isFlatPlanRoute({ provider: "claude-code", baseUrl: "process://claude-code" });
+      return false;
+    };
+
     const snapshot = () => {
       const model = ctx.model as { provider?: string; id?: string; api?: string } | undefined;
       const usage = (() => {
         if (usageDirty) {
           const entries = ctx.sessionManager.getEntries();
-          cachedUsage = collectUsage(entries);
+          cachedUsage = collectUsage(entries, {
+            isPlanMessage: ({ provider, model: modelId }) => isPlanRouteFor(provider, modelId),
+          });
           cachedRouted = lastRoutedModel(entries);
           usageDirty = false;
         }
@@ -193,18 +220,21 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         ? routed.slice(0, routed.indexOf("/"))
         : undefined;
       const routedModelId = routedProvider && routed ? routed.slice(routedProvider.length + 1) : undefined;
-      const effectiveProvider = routedProvider ?? model?.provider;
-      const effectiveModelId = routedModelId ?? model?.id;
+      const fallbackVirtualRoute = (() => {
+        if (routedProvider || model?.api !== "pi-virtual" || !ctx.model) return undefined;
+        const config = interactiveChainModelConfig();
+        if (!isInteractiveChainModel(ctx.model, config)) return undefined;
+        const first = interactiveChainSteps(config)[0];
+        return first ? { provider: first.provider, id: first.id } : undefined;
+      })();
+      const effectiveProvider = routedProvider ?? fallbackVirtualRoute?.provider ?? model?.provider;
+      const effectiveModelId = routedModelId ?? fallbackVirtualRoute?.id ?? model?.id;
       const planRoute = (() => {
         if (!ctx.model) return false;
         if (isFreeModelId(effectiveModelId)) return false;
-        if (routedProvider && routedModelId) {
-          const physical = ctx.modelRegistry?.find?.(routedProvider, routedModelId);
-          if (physical) return isFlatPlanRoute(physical);
-          if (routedProvider === "agy") return isFlatPlanRoute({ provider: "agy", baseUrl: "process://agy" });
-          if (routedProvider === "claude-code") return isFlatPlanRoute({ provider: "claude-code", baseUrl: "process://claude-code" });
-        }
-        return isFlatPlanRoute(ctx.model);
+        if (routedProvider && routedModelId) return isPlanRouteFor(routedProvider, routedModelId);
+        if (fallbackVirtualRoute) return isPlanRouteFor(fallbackVirtualRoute.provider, fallbackVirtualRoute.id);
+        return isFlatPlanRoute(ctx.model, isModelUsingOAuth(ctx.modelRegistry, ctx.model));
       })();
       const sessionFile = ctx.sessionManager.getSessionFile() ?? undefined;
       const costLookupFor = (prov: string) => (modelId: string): ModelCostRates | undefined => {

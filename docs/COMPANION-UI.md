@@ -63,12 +63,14 @@ usage is shown as zero; an unavailable cache ratio is not invented.
 
 The band leaves its last pane column blank, so the stats end inside the pane
 edge and an edge-hugging pane cannot clip the cost. On a flat-plan route (a
-subscription CLI adapter or configured non-OAuth `subscriptionRouteChecks`
-endpoint) the cost atom shows the session's prorated share of the configured
-plan (`$0.036`), calculated from the governing quota window's proportional
-cycle price and observed window usage (falling back to `plan` when pricing or
-quota evidence is unavailable, never `$0.000`). Metered routes keep the exact
-dollar figure.
+subscription CLI adapter or a configured `subscriptionRouteChecks` endpoint,
+including OAuth login accounts proven via `modelRegistry.isUsingOAuth`) the cost
+atom shows the session's prorated share of the configured plan (`$0.036`),
+calculated from the governing quota window's proportional cycle price and
+observed window usage (falling back to `plan` when pricing or quota evidence is
+unavailable, never `$0.000`). Plan messages exclude their catalog list price
+from metered `usage.cost` so OAuth sessions are never double-counted, while
+metered routes keep the exact dollar figure.
 
 Native terminal captures with example data, cropped to the status band:
 
@@ -142,18 +144,22 @@ collapse into one outcome-focused block (1–3 lines) using Pi's native
 ## Flat-plan and ACP usage normalization
 
 Built-in subscription CLI adapters (`claude-code` on `process://claude-code` and
-`agy` on `process://agy`) — including virtual models routed to them — are
-classified as flat-plan routes alongside configured non-OAuth
-`subscriptionRouteChecks`. Instead of `$0.000`, the composer band shows the
+`agy` on `process://agy`) and configured `subscriptionRouteChecks` endpoints —
+including OAuth login accounts (`anthropic`, `openai-codex`, `google-gemini-cli`,
+`google-ai-plan`) verified through `modelRegistry.isUsingOAuth(model)` and
+virtual models routed to them (falling back to the virtual chain's first
+configured step before the first reply) — are classified as flat-plan routes.
+Instead of `$0.000` or catalog list prices, the composer band shows the
 session's prorated USD share (`$0.036`) computed from operator-configured plan
 pricing (`~/.ultraterm/spend.json` and optional `~/.config/ultraterm/spend-plans.json`)
 and local quota/telemetry snapshots (combined with any metered spend in mixed
-sessions, or falling back honestly to `plan` when pricing or quota data is
-unavailable). Session token totals sum granular buckets when
-present and fall back to a high-water `usage.totalTokens` watermark only when no
-granular buckets exist, `agy acp` records per-step usage on both tool-use and
-final turns, and server-learned ACP context windows persist in the shared probe
-cache across new panes (and apply in the footer even on frozen model objects).
+sessions without double-counting OAuth list costs, or falling back honestly to
+`plan` when pricing or quota data is unavailable). Session token totals sum
+granular buckets when present and fall back to a high-water `usage.totalTokens`
+watermark only when no granular buckets exist, `agy acp` records per-step usage
+on both tool-use and final turns, and server-learned ACP context windows persist
+in the shared probe cache across new panes (and apply in the footer even on
+frozen model objects).
 
 ## Theme neutrality
 

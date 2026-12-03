@@ -105,7 +105,23 @@ function usageCost(usage: unknown): number {
   );
 }
 
-function addUsage(total: UsageTotals, usage: unknown): void {
+export interface PlanMessageRoute {
+  provider: string;
+  model: string;
+  api?: string;
+}
+
+export interface CollectUsageOptions {
+  /**
+   * Classify whether an assistant message's route spends flat-plan quota rather than
+   * per-token metered dollars. When provided, plan messages are attributed to plan token
+   * buckets and their catalog list `usage.cost` is excluded from `usage.cost`. When
+   * omitted, falls back to the zero-cost heuristic (`usageCost(usage) === 0`).
+   */
+  isPlanMessage?: (route: PlanMessageRoute) => boolean;
+}
+
+function addUsage(total: UsageTotals, usage: unknown, includeCost = true): void {
   if (!usage || typeof usage !== "object") return;
   const value = usage as {
     input?: unknown;
@@ -127,12 +143,13 @@ function addUsage(total: UsageTotals, usage: unknown): void {
     const reported = finite(value.totalTokens);
     if (reported > 0) total.occupancyFallback = Math.max(total.occupancyFallback ?? 0, reported);
   }
-  total.cost += usageCost(value);
+  if (includeCost) total.cost += usageCost(value);
 }
 
 /** Collect only usage already persisted by Pi. No hooks, polling, or provider interception. */
-export function collectUsage(entries: readonly unknown[]): UsageTotals {
+export function collectUsage(entries: readonly unknown[], options?: CollectUsageOptions): UsageTotals {
   const total = emptyUsage();
+  const isPlanMessage = options?.isPlanMessage;
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     const item = entry as {
@@ -141,15 +158,20 @@ export function collectUsage(entries: readonly unknown[]): UsageTotals {
       usage?: unknown;
     };
     if (item.type === "message") {
-      if (item.message?.role === "assistant" || item.message?.role === "toolResult") {
-        addUsage(total, item.message.usage);
-      }
       if (item.message?.role === "assistant") {
         total.requests = (total.requests ?? 0) + 1;
-        const msgMeta = item.message as { provider?: unknown; model?: unknown };
+        const msgMeta = item.message as { provider?: unknown; model?: unknown; api?: unknown };
         const msgModel = typeof msgMeta.model === "string" ? msgMeta.model.trim() : "";
-        const msgProvider = typeof msgMeta.provider === "string" ? msgMeta.provider.trim().toLowerCase() : "";
-        if (usageCost(item.message.usage) === 0 && !isFreeModelId(msgModel)) {
+        const rawProvider = typeof msgMeta.provider === "string" ? msgMeta.provider.trim() : "";
+        const msgProvider = rawProvider.toLowerCase();
+        const msgApi = typeof msgMeta.api === "string" ? msgMeta.api.trim() : undefined;
+        const isPlan = !isFreeModelId(msgModel) && (
+          isPlanMessage
+            ? Boolean(isPlanMessage({ provider: rawProvider, model: msgModel, api: msgApi }))
+            : usageCost(item.message.usage) === 0
+        );
+        addUsage(total, item.message.usage, !isPlan);
+        if (isPlan) {
           total.planRequests = (total.planRequests ?? 0) + 1;
           const u = item.message.usage as {
             input?: unknown;
@@ -196,6 +218,8 @@ export function collectUsage(entries: readonly unknown[]): UsageTotals {
             }
           }
         }
+      } else if (item.message?.role === "toolResult") {
+        addUsage(total, item.message.usage);
       }
     } else if (item.type === "compaction" || item.type === "branch_summary") {
       addUsage(total, item.usage);

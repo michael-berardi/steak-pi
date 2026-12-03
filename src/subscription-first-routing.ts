@@ -94,15 +94,15 @@ export function isSubscriptionOrLocalRoute(model: Pick<Model, "provider" | "base
 }
 
 /** Flat-plan route for the footer: a configured subscription endpoint that spends plan quota
- * rather than per-token dollars. Only non-OAuth checks count, because the footer cannot prove
- * which auth the session uses; an unproven route keeps the metered `$` label. Local endpoints
- * are free but are not plan quota, so they are excluded. */
-export function isFlatPlanRoute(model: Pick<Model, "provider" | "baseUrl">): boolean {
+ * rather than per-token dollars. Checks marked `oauth: true` match only when the caller proves
+ * the session uses OAuth (`oauth = true`); unproven routes default to `false` and keep the
+ * metered `$` label. Local endpoints are free but are not plan quota, so they are excluded. */
+export function isFlatPlanRoute(model: Pick<Model, "provider" | "baseUrl">, oauth = false): boolean {
   // Built-in CLI adapters spend the operator's own subscription plan by construction
   // (never per-token API keys), matching isSubscriptionOrLocalRoute above.
   if (model.provider === "claude-code" && model.baseUrl === "process://claude-code") return true;
   if (model.provider === "agy" && model.baseUrl === "process://agy") return true;
-  return subscriptionRouteChecks().some((check) => !check.oauth && matchesSubscriptionCheck(check, model));
+  return subscriptionRouteChecks().some((check) => (!check.oauth || oauth) && matchesSubscriptionCheck(check, model));
 }
 
 /** Explicit auth headers must not silently substitute a different billing identity. */
