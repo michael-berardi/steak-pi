@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.22 (2026-12-03)
+
+- **Claude subagent workers use the 5-minute prompt cache (`src/subagents/claude-worker.ts`).** A worker runs its turns back to back: in one week 99.96% of worker cache reads came less than 5 minutes after the previous turn, yet every worker cache write was billed at the 1-hour rate (2x input instead of 1.25x; 52M tokens). Workers now set `FORCE_PROMPT_CACHING_5M=1`, which costs 37.5% less per write and loses nothing a worker uses. Interactive Pi sessions keep the 1-hour cache: 6-9% of their cache reads come 5-60 minutes after the previous turn, so 5 minutes would cost more there.
+
 ## 0.49.21 (2026-12-03)
 
 - **Dependency security fixes (`package.json`, `package-lock.json`):** cross-spawn 7.0.6 -> 7.1.2 and minimatch 11.0.3 -> 11.0.10 through `overrides`, clearing the three open advisories (one critical, one high, one moderate). `npm audit` reports 0 vulnerabilities. No behaviour change.

@@ -119,6 +119,10 @@ export const CLAUDE_CODE_PRESERVED_ENV = new Set([
  */
 export const CLAUDE_CODE_WORKER_ENV: Readonly<Record<string, string>> = Object.freeze({
   CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+  // A leaf runs its turns back to back: in one week 99.96% of worker cache reads came less than 5 minutes after the
+  // previous turn, yet every cache write was billed at the 1-hour rate (2x input instead of 1.25x; 52M tokens, 2026-12-03).
+  // The 5-minute cache costs 37.5% less per write and loses nothing a leaf uses. Interactive Pi sessions keep 1 hour.
+  FORCE_PROMPT_CACHING_5M: "1",
 });
 
 export function claudeWorkerEnv(base: NodeJS.ProcessEnv = process.env, subscription = false): NodeJS.ProcessEnv {

@@ -332,6 +332,8 @@ describe("headless worker settings", () => {
   it("a worker can never schedule a background wake-up after its final result", () => {
     expect(claudeWorkerEnv({ PATH: "/bin", HOME: "/h" }).CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe("1");
     expect(claudeWorkerEnv({ PATH: "/bin", HOME: "/h", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0" }).CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe("1");
+    // Leaf turns run back to back: the 5-minute prompt cache is cheaper per write and nothing a leaf does waits longer.
+    expect(claudeWorkerEnv({ PATH: "/bin", HOME: "/h" }).FORCE_PROMPT_CACHING_5M).toBe("1");
   });
 });
 
