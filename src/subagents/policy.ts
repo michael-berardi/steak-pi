@@ -187,7 +187,11 @@ function pathUnderCwd(cwd: { lexical: string; physical: string }, inputPath: unk
   const supplied = nonemptyString(inputPath, field);
   assertNoTraversal(supplied, field);
   const lexical = resolve(cwd.lexical, supplied);
-  if (!isWithin(cwd.lexical, lexical)) fail(`${field} is outside cwd`);
+  // The commonest dispatch refusal (30 of 135 in one week, 2026-12-03): the parent's cwd is $HOME and the worker owns
+  // a worktree elsewhere. Name the fix in the error so the next call is right the first time instead of a retry loop.
+  if (!isWithin(cwd.lexical, lexical)) {
+    fail(`${field} is outside cwd (${cwd.lexical}); a parent whose cwd is an ancestor of ${lexical} may own it, otherwise run the parent from that folder or a folder above it`);
+  }
 
   const physical = physicalProjection(lexical, field);
   if (!isWithin(cwd.physical, physical) && !isDeclaredOverflowMirror(lexical, physical, field)) {

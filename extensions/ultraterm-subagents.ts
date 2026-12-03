@@ -2402,19 +2402,15 @@ export function createUltratermSubagentsExtension(
       const current = ensureRuntime(ctx);
       setStatus(current, ctx);
       flushCompletions(current);
-      // The hub only acts on existing runs: expose it when this session has
-      // checkpointed or live runs, or on ACP-backed agy sessions (where tools/list
-      // is cached at session/new), otherwise after the first dispatch.
+      // The hub arrives with the dispatch tool. Adding it later (after the first dispatch, as before 0.49.18) changed
+      // the tool list mid-conversation, so the provider wrote the whole conversation to its prompt cache again: 48 such
+      // rewrites, ~4.9M cache-write tokens in one week on the operator machine (2026-12-03). Its schema costs less than
+      // one rewrite. A one-shot light session still starts without either and grows both together (adaptive tools).
       if (deferredToolsEnabled()) {
         const hasRuns = current.coordinator.list().length > 0 || (current.store?.list().length ?? 0) > 0;
-        const agyProvider = ctx.model?.provider === "agy";
-        setToolActive(pi, "ultraterm_hub", hasRuns || agyProvider);
+        if (toolIsOffered(pi, "ultraterm_subagents")) setToolActive(pi, "ultraterm_hub", true);
         if (hasRuns) signalStart(pi, "dispatch runs");
       }
-    });
-
-    pi.on("tool_result", (event) => {
-      if (event.toolName === "ultraterm_subagents") setToolActive(pi, "ultraterm_hub", true);
     });
 
     // Delegation nudge (2026-11-04: the operator found parents doing long serial work that independent subagents could have

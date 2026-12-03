@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import type { Message } from "@earendil-works/pi-ai";
-import { prepareFrames } from "../../extensions/claude-code/transcript.ts";
+import { IMAGE_BOUND_KEEP, IMAGE_BOUND_STEP, prepareFrames } from "../../extensions/claude-code/transcript.ts";
 
 const shot = (seed: number, kb = 400) => Buffer.alloc(kb * 1024, seed).toString("base64");
 const at = (ordinal: number): Record<string, number> => ({ timestamp: ordinal });
@@ -31,11 +31,12 @@ const imageCount = (json: string) => (json.match(/"type":"image"/gu) ?? []).leng
 
 test("old large images are replaced by a short text naming the file, recent ones are kept", () => {
   const json = wire(history(20));
-  assert.ok(imageCount(json) <= 7 && imageCount(json) >= 4, `kept ${imageCount(json)}`);
+  assert.ok(imageCount(json) <= IMAGE_BOUND_KEEP + IMAGE_BOUND_STEP - 1 && imageCount(json) >= IMAGE_BOUND_KEEP, `kept ${imageCount(json)}`);
   assert.match(json, /image omitted[^"]*\/tmp\/shot-0\.png/);
   assert.ok(json.includes(shot(20)), "the newest image is sent whole");
   assert.ok(!json.includes(shot(1)), "the oldest image bytes are not re-sent");
-  assert.ok(Buffer.byteLength(json) < 4 * 1024 * 1024, `body ${Buffer.byteLength(json)} bytes`);
+  // At most KEEP + STEP - 1 large images ride along (400 KB each here, base64 ~545 KB).
+  assert.ok(Buffer.byteLength(json) < (IMAGE_BOUND_KEEP + IMAGE_BOUND_STEP) * 560 * 1024, `body ${Buffer.byteLength(json)} bytes`);
 });
 
 test("small images are never replaced", () => {
@@ -68,12 +69,27 @@ test("appending an image leaves every earlier frame byte-identical on most turns
 
 test("user-message images are bounded the same way", () => {
   const messages: Message[] = [];
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 20; i++) {
     messages.push({ role: "user", content: [{ type: "text", text: `t${i}` }, { type: "image", data: shot(i + 1), mimeType: "image/png" }], ...at(i) } as never);
     messages.push({ role: "assistant", content: [{ type: "text", text: "ok" }], ...at(i) } as never);
   }
   messages.push({ role: "user", content: "last", ...at(99) } as never);
   const json = wire(messages);
-  assert.ok(imageCount(json) < 12);
+  assert.ok(imageCount(json) < 20);
   assert.match(json, /image omitted/);
+});
+
+test("reading screenshots one after another rewrites the cached prefix rarely (cache-write tokens)", () => {
+  // Every move of the replaced-image window changes an early frame, so the provider writes the whole rest of the
+  // conversation to its cache again. 2026-12-03: a step of 4 did that after a quarter of all image reads (~44M
+  // cache-write tokens a week); the window now moves at most once per IMAGE_BOUND_STEP images.
+  let rewrites = 0;
+  let previous = prepareFrames(history(1)).map((frame) => JSON.stringify(frame));
+  for (let n = 2; n <= 40; n++) {
+    const current = prepareFrames(history(n)).map((frame) => JSON.stringify(frame));
+    if (!previous.every((frame, index) => frame === current[index] || index === previous.length - 1)) rewrites += 1;
+    previous = current;
+  }
+  assert.ok(rewrites <= 3, `prefix rewritten on ${rewrites} of 39 image reads`);
+  assert.ok(IMAGE_BOUND_STEP >= 12);
 });

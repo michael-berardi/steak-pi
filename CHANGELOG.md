@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.49.18 (2026-12-03)
+
+Token waste fixes from a week of session history (measured on the operator machine; Claude cache-write tokens are the expensive part):
+
+- **Screenshots no longer rewrite the Claude prompt cache every few reads (`extensions/claude-code/transcript.ts`).** Older large images are replaced by a short note so requests stay small; that replacement window moved every 4 images, and each move changed an early message, so Claude wrote the whole conversation to its cache again. That followed a quarter of all image reads: 127 rewrites, about 44M cache-write tokens a week. The window now moves every 12 images (about 34 rewrites, ~13M), while a request still carries at most 15 large images.
+- **The run-inspection tool arrives with the dispatch tool (`extensions/ultraterm-subagents.ts`, `src/adaptive-tools.ts`).** `ultraterm_hub` used to appear after the first dispatch, which changed the tool list mid-conversation and rewrote the cache (48 rewrites, ~4.9M cache-write tokens a week). It is now offered from the start wherever `ultraterm_subagents` is, and grows together with it in light one-shot sessions.
+- **The commonest dispatch refusal names its fix (`src/subagents/policy.ts`).** `ownedPaths ... is outside cwd` (30 of 135 refused dispatches in a week) now says which cwd it checked and how to fix it, so the next call is right instead of a retry.
+
 ## 0.49.17 (2026-12-03)
 
 - **Prorated plan spend for OAuth login accounts (`src/subscription-first-routing.ts`, `src/tui/prorated-spend.ts`, `src/tui/render.ts`, `extensions/statusline.ts`):**

@@ -16,9 +16,9 @@ export const LOADER_TOOL = "load_tools";
 export const DISPATCH_TOOL = "ultraterm_subagents";
 export const HUB_TOOL = "ultraterm_hub";
 export const TODO_TOOL = "todo";
-/** Tools the light shape leaves out. The hub is not in GROWN_TOOLS: it follows the first dispatch, as before. */
+/** Tools the light shape leaves out; all three grow together. */
 export const LIGHT_OFF_TOOLS = [DISPATCH_TOOL, HUB_TOOL, TODO_TOOL] as const;
-export const GROWN_TOOLS = [DISPATCH_TOOL, TODO_TOOL] as const;
+export const GROWN_TOOLS = [DISPATCH_TOOL, HUB_TOOL, TODO_TOOL] as const;  // grown together: one tool-list change, one cache rewrite
 /** Short tasks make 4 to 7 tool calls and long ones 10 to 40, so the tenth call marks long work. */
 export const CALL_THRESHOLD = 10;
 

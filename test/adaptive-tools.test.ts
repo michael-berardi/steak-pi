@@ -113,6 +113,14 @@ describe("adaptive tool loadout: extension", () => {
     f.emit("session_start", {});
     expect(f.active()).not.toContain(LOADER_TOOL);
   });
+  it("the hub grows with the dispatch tool, in the same single tool-list change (no later cache rewrite)", () => {
+    const f = fakePi();
+    adaptiveTools(f.pi as any);
+    f.emit("session_start", {});
+    expect(f.active()).not.toContain("ultraterm_hub");
+    f.emit("input", { text: "Split it across subagents in parallel" });
+    expect(f.active()).toEqual(expect.arrayContaining(["ultraterm_subagents", "ultraterm_hub", "todo"]));
+  });
   it("prompt trigger loads the tools before the first request, once", () => {
     const f = fakePi();
     adaptiveTools(f.pi as any);

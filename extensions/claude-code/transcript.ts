@@ -150,8 +150,13 @@ function projectionsEqual(left: AssistantProjection, right: AssistantProjection)
 export const IMAGE_BOUND_MIN_CHARS = 64 * 1024;
 /** At least this many of the newest large images are always sent whole. */
 export const IMAGE_BOUND_KEEP = 4;
-/** The window of replaced images moves in steps of this many, so the request prefix stays byte-identical between steps (prompt cache). */
-export const IMAGE_BOUND_STEP = 4;
+/**
+ * The window of replaced images moves in steps of this many, so the request prefix stays byte-identical between steps (prompt cache).
+ * Every step rewrites an early frame, so the whole conversation after it is written to the cache again. With a step of 4 that rewrite
+ * followed a quarter of all image reads: 127 rewrites and ~44M cache-write tokens a week on the operator machine (2026-12-03). A step of
+ * 12 replays the same history with 34 rewrites (~13M) while a request still carries at most the newest 4 + 11 large images.
+ */
+export const IMAGE_BOUND_STEP = 12;
 
 const PATH_ARGUMENTS = ["path", "file_path", "filePath", "file", "filename", "url"];
 
