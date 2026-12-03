@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.21 (2026-12-03)
+
+- **Dependency security fixes (`package.json`, `package-lock.json`):** cross-spawn 7.0.6 -> 7.1.2 and minimatch 11.0.3 -> 11.0.10 through `overrides`, clearing the three open advisories (one critical, one high, one moderate). `npm audit` reports 0 vulnerabilities. No behaviour change.
+
 ## 0.49.20 (2026-12-03)
 
 USAP and todo audit: safer when several terminals dispatch subagents on one machine, tighter agy and steak-dsh worker isolation, and a stricter todo tool.
