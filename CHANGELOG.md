@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.49.17 (2026-12-03)
 
 - **Prorated plan spend for OAuth login accounts (`src/subscription-first-routing.ts`, `src/tui/prorated-spend.ts`, `src/tui/render.ts`, `extensions/statusline.ts`):**
   - Added an `oauth` parameter (default `false`) to `isFlatPlanRoute(model, oauth)` and passed `ctx.modelRegistry.isUsingOAuth(model)` from `extensions/statusline.ts` (keeping unproven or throwing checks metered), plus a fallback to an interactive virtual chain's first configured route before the first assistant reply.
