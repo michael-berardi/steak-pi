@@ -5,6 +5,7 @@ import { appendFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 const args = process.argv.slice(2);
 if (process.env.FAKE_AGY_LOG) appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify(args) + "\n");
+if (process.env.FAKE_AGY_HOST_LOG) appendFileSync(process.env.FAKE_AGY_HOST_LOG, String(process.env.STEAK_PI_ACP_HOST ?? "") + "\n");
 const scenario = process.env.FAKE_AGY_SCENARIO || "success";
 const C = "c3b66b04-872b-4fbe-a3a4-058a026ef20a";
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");

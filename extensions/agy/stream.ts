@@ -113,7 +113,10 @@ export function streamAgy(
           if (s.state === "DONE" && s.usage && typeof s.step_index === "number" && !usedSteps.has(s.step_index)) { usedSteps.add(s.step_index); addUsage(output.usage, s.usage); sawStepUsage = true; }
         } else if (event.event === "result" && event.result) result = event.result;
       };
-      const run = await runAgy({ args, input: promptInput(built.prompt), cwd, env, signal: options?.signal, timeoutMs, onLine });
+      // Pi already sends its own rules, memory and identity in the prompt. Without this flag the steak-antigravity plugin's
+      // SessionStart hook added AGENTS.md, work rules, memory and pane identity again (~10k characters) to every one-shot
+      // call: 1,565 batch translation/summary calls in one week (2026-12-03). The ACP path has always set it.
+      const run = await runAgy({ args, input: promptInput(built.prompt), cwd, env: { ...env, STEAK_PI_ACP_HOST: "1" }, signal: options?.signal, timeoutMs, onLine });
       if (run.aborted || options?.signal?.aborted) { output.stopReason = "aborted"; output.errorMessage = "agy run cancelled"; stream.push({ type: "error", reason: "aborted", error: output }); stream.end(); return; }
       if (run.signedOut && !result) throw new AgyError("signed-out", "agy is not signed in (agy said: Authentication required); run agy once to sign in.");
       if (run.timedOut) throw new AgyError("timeout", `agy timed out after ${Math.round(timeoutMs / 1000)} s and was stopped (set STEAK_PI_AGY_TIMEOUT_MS to change the limit)`);

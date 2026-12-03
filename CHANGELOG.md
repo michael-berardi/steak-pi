@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.19 (2026-12-03)
+
+- **One-shot Gemini 4 Neon calls stop paying for rules twice (`extensions/agy/stream.ts`).** Pi already sends its rules, memory and identity in the prompt, but each `agy` stream-json call also let the steak-antigravity plugin's SessionStart hook add AGENTS.md, work rules, memory and pane identity again (about 10k characters per call). That hit 1,565 batch translation and summary calls in one week. These calls now set `STEAK_PI_ACP_HOST=1`, as the ACP path always has, so plugins skip the duplicate.
+
 ## 0.49.18 (2026-12-03)
 
 Token waste fixes from a week of session history (measured on the operator machine; Claude cache-write tokens are the expensive part):

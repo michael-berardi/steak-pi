@@ -55,6 +55,19 @@ describe("models", () => {
   });
 });
 
+describe("plugin hooks", () => {
+  it("tells agy plugins the run is Pi-hosted, so their SessionStart hook does not resend rules and memory", async () => {
+    const hostLog = join(dir, "host.log");
+    process.env.FAKE_AGY_HOST_LOG = hostLog;
+    try {
+      await run("success");
+      expect(readFileSync(hostLog, "utf8").split("\n").filter(Boolean).at(-1)).toBe("1");
+    } finally {
+      delete process.env.FAKE_AGY_HOST_LOG;
+    }
+  });
+});
+
 describe("missing and signed-out", () => {
   it("names a missing binary with the official install command", async () => {
     process.env.STEAK_PI_AGY_BIN = join(dir, "does-not-exist");
