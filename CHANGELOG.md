@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.23 (2026-12-03)
+
+- **Old large tool outputs are shortened in later requests (`extensions/ultracompress/src/elide.ts`).** A long test log or grep dump used to be re-sent in full with every later turn until the session compacted. Once a `bash`, `grep`, `find`, `ls` or `read` output over 16,000 characters is three assistant turns old, later requests carry its first and last part (6,000 characters) and a note saying where the rest is: the saved bash log, the file to read again, or the command to re-run. The session file is never changed. Outputs are shortened in batches (once 200,000 characters can go at once), decided from the history alone, so requests stay byte-identical between batches and the prompt cache is rewritten rarely. Replayed over last week's sessions: about 1.56B fewer cache-read tokens for 67 cache rewrites. Errors, images, edits, subagent reports and recall results are never touched. Turn off or tune with `elide` in `~/.pi/agent/ultracompress.json` (`enabled`, `minChars`, `afterTurns`, `keepChars`, `batchChars`, `tools`).
+
 ## 0.49.22 (2026-12-03)
 
 - **Claude subagent workers use the 5-minute prompt cache (`src/subagents/claude-worker.ts`).** A worker runs its turns back to back: in one week 99.96% of worker cache reads came less than 5 minutes after the previous turn, yet every worker cache write was billed at the 1-hour rate (2x input instead of 1.25x; 52M tokens). Workers now set `FORCE_PROMPT_CACHING_5M=1`, which costs 37.5% less per write and loses nothing a worker uses. Interactive Pi sessions keep the 1-hour cache: 6-9% of their cache reads come 5-60 minutes after the previous turn, so 5 minutes would cost more there.

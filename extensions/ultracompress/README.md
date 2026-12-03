@@ -6,9 +6,12 @@ Configuration: `~/.pi/agent/ultracompress.json` (partial JSON merges with defaul
 {
   "snap": { "enabled": true, "minChars": 8192 },
   "snapshot": { "enabled": true, "maxCount": 10, "maxAgeDays": 14 },
-  "summaryMaxBytes": 16384
+  "summaryMaxBytes": 16384,
+  "elide": { "enabled": true, "minChars": 16000, "afterTurns": 3, "keepChars": 6000, "batchChars": 200000 }
 }
 ```
+
+Old large tool outputs (`bash`, `grep`, `find`, `ls`, `read`, at least `elide.minChars` characters) are shortened in later requests once `elide.afterTurns` assistant turns followed them: the request keeps the first and last part and a note naming where the full text is (the saved bash log, the file, or the command). Cuts happen in batches of at least `elide.batchChars`, decided from the history alone, so the prompt cache is rewritten rarely. The raw session is never rewritten. Set `elide.enabled` to `false` to turn it off.
 
 Fresh `read` and `bash` results stay verbatim for the first model request; old results remain eligible for snap frames. Recall results are never archived again. Snap frames require a supported vision provider; without one, tool output remains readable. The raw session is never rewritten.
 

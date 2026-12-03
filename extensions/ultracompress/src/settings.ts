@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_SNAPSHOT_RETENTION, normalizeSnapshotRetention, type SnapshotRetention } from "./snapshot";
+import { DEFAULT_ELIDE, mergeElide, type ElideSettings } from "./elide";
 
 export interface SnapSettings {
   enabled: boolean;
@@ -21,6 +22,8 @@ export interface UltraCompressSettings {
   keepUserTurns: number | null;
   ultracompressBin: string;
   snap: SnapSettings;
+  /** Old large tool outputs shortened in later requests (see src/elide.ts). */
+  elide: ElideSettings;
   snapshot: { enabled: boolean } & SnapshotRetention;
   summaryMaxBytes: number;
   debug: boolean;
@@ -33,6 +36,7 @@ export const DEFAULT_SETTINGS: UltraCompressSettings = {
   keepUserTurns: null,
   ultracompressBin: "",
   snap: { enabled: true, minChars: 8192, placement: "nextUser", imageTokensPerFrame: null, providers: ["anthropic", "google"] },
+  elide: { ...DEFAULT_ELIDE, tools: [...DEFAULT_ELIDE.tools] },
   snapshot: { enabled: true, ...DEFAULT_SNAPSHOT_RETENTION },
   summaryMaxBytes: 16384,
   debug: false,
@@ -70,6 +74,7 @@ export function mergeSettings(raw: unknown): UltraCompressSettings {
       out.snap.providers = snap.providers.filter((x) => typeof x === "string");
     }
   }
+  out.elide = mergeElide(obj.elide);
   if (obj.snapshot && typeof obj.snapshot === "object") {
     const sn = obj.snapshot as Record<string, unknown>;
     if (typeof sn.enabled === "boolean") out.snapshot.enabled = sn.enabled;

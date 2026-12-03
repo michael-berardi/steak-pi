@@ -15,6 +15,7 @@ import {
 } from "./src/settings";
 import { deferredToolsEnabled, setToolActive } from "../../src/deferred-tools.ts";
 import { listSnaps, writeSnapEntries } from "./src/snapshot";
+import { elideOldOutputs } from "./src/elide";
 import {
   applyTransforms,
   cacheKey,
@@ -314,6 +315,16 @@ export default function ultraCompressExtension(pi: ExtensionAPI): void {
     } catch {}
     dbg({ compact: { reason: ev.reason, stats: rc.stats, summaryPreview: rc.summary.slice(0, 400) } });
     return { compaction: mapped };
+  });
+
+  // ── Old large tool outputs ─────────────────────────────────────────────
+  // Runs on every route (no binary or vision needed) and after snap frames: a block already turned into frames carries the ultracompress mark and is
+  // skipped. Deterministic from the history alone, so repeated builds stay byte-identical for the cache.
+  pi.on("context", (event) => {
+    const elided = elideOldOutputs(event.messages as unknown as AgentLikeMessage[], settings.elide);
+    if (!elided) return undefined;
+    dbg({ elide: { messages: event.messages.length } });
+    return { messages: elided as unknown as typeof event.messages };
   });
 
   // ── Commands ───────────────────────────────────────────────────────────
