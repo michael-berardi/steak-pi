@@ -337,13 +337,13 @@ to `hold.json.bad-<timestamp>`, says so, and starts a clean file, so the rest of
 `ensure` takes one reference for its holder and starts the server if none runs; `release` gives one back. A holder is a
 Pi process (a session, or the workers it launches) or the pinned `manual` holder that `start` uses. Leases are
 refcounted per holder and a holder whose process died is dropped, so a crashed session cannot keep the server up. When
-the last reference is gone a small supervisor process waits the grace period (10 minutes) and then stops the
+the last reference is gone a small supervisor process waits the grace period (2 minutes) and then stops the
 `llama-server` it started, confirms the port is released and exits. A new lease inside the grace period cancels the stop.
 `local stop` stops it at once, whoever still holds a lease. A lease that lands on a server already stopping for idle
 waits for that stop to finish and starts a fresh server, instead of failing with `server-exited`.
 
 State lives in `~/.pi/agent/local/`: `profiles/`, `leases.json`, `server.json` (PIDs, port, start times: only what
-is recorded there is ever stopped), `server.log`, `hold.json` (the hold rules above). Environment: `STEAK_PI_LOCAL_GRACE_S` (idle grace, default 600),
+is recorded there is ever stopped), `server.log`, `hold.json` (the hold rules above). Environment: `STEAK_PI_LOCAL_GRACE_S` (idle grace, default 120),
 `STEAK_PI_LOCAL_HEALTH_TIMEOUT_S` (default 180), `STEAK_PI_LLAMA_SERVER` (path to the binary).
 
 ## In a Pi session

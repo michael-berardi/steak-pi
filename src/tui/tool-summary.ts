@@ -913,6 +913,13 @@ export function summarizeToolStep(input: SummarizeInput): ToolStepSummary {
       }
     }
 
+    // A settled run whose worker failed, timed out or was cancelled is a failure: it shows "!" and the worker's own
+    // cause, never a green check that hides it.
+    let workerFailed: string | undefined;
+    if (hasResult && !isError && runState && runState !== "running") {
+      const bad = runTasks.find((t) => ["failed", "timed_out", "aborted", "cancelled", "interrupted"].includes(sanitizeInline(t.state).toLowerCase()));
+      if (bad) workerFailed = truncateToWidth(sanitizeInline(bad.error) || `${sanitizeInline(bad.label) || "a worker"} ${sanitizeInline(bad.state).replace(/_/g, " ")}`, 160, "…");
+    }
     const noun = taskCount === 1 ? "Subagent" : "Subagents";
     const activeVerb = toolName === "ultraterm_hub" && action === "wait"
       ? (taskCount === 1 ? "Waiting for subagent" : "Waiting for subagents")
@@ -929,8 +936,8 @@ export function summarizeToolStep(input: SummarizeInput): ToolStepSummary {
       diffRemoved: 0,
       linesWritten: 0,
       outcome,
-      isFailure: hasResult && isError,
-      errorLine: hasResult && isError ? extractErrorLine(resultText) : undefined,
+      isFailure: (hasResult && isError) || workerFailed !== undefined,
+      errorLine: hasResult && isError ? extractErrorLine(resultText) : workerFailed,
     };
   }
 

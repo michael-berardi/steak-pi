@@ -23,7 +23,7 @@ import { resolveLimits } from "./limits.ts";
 import { activeHold, type HoldProbe } from "./hold.ts";
 import { stableNodePath } from "../../extensions/claude-code/stable-node-path.ts";
 
-export const DEFAULT_GRACE_MS = 10 * 60_000;
+export const DEFAULT_GRACE_MS = 2 * 60_000; // 2 minutes: an idle model gives its memory back quickly
 export const DEFAULT_HEALTH_TIMEOUT_MS = 180_000;
 export const MANUAL_HOLDER = "manual";
 const POLL_MS = 2000;

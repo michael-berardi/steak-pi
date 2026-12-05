@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.49.24 (2026-12-05)
+
+- **An idle local model gives its memory back after 2 minutes, not 10 (`src/local/runtime.ts`).** Once no session is running a prompt on a `local/...` model, the supervisor now stops `llama-server` after 2 minutes, freeing the 15-20 GB its weights and KV cache hold; the next prompt loads it again. A pane left open at its prompt already holds no lease, so this applies to it too. `STEAK_PI_LOCAL_GRACE_S` still overrides the default (now 120).
+- **A subagent run with a failed worker no longer shows a green check when collapsed (`src/tui/tool-summary.ts`).** A settled run whose worker failed, timed out or was cancelled now shows `!` and that worker's own error (for example "Turn budget reached"), instead of `✓` with the cause hidden behind ctrl+o. The TUI smoke test that checks this had been failing since 0.49.20.
+
 ## 0.49.23 (2026-12-03)
 
 - **Old large tool outputs are shortened in later requests (`extensions/ultracompress/src/elide.ts`).** A long test log or grep dump used to be re-sent in full with every later turn until the session compacted. Once a `bash`, `grep`, `find`, `ls` or `read` output over 16,000 characters is three assistant turns old, later requests carry its first and last part (6,000 characters) and a note saying where the rest is: the saved bash log, the file to read again, or the command to re-run. The session file is never changed. Outputs are shortened in batches (once 200,000 characters can go at once), decided from the history alone, so requests stay byte-identical between batches and the prompt cache is rewritten rarely. Replayed over last week's sessions: about 1.56B fewer cache-read tokens for 67 cache rewrites. Errors, images, edits, subagent reports and recall results are never touched. Turn off or tune with `elide` in `~/.pi/agent/ultracompress.json` (`enabled`, `minChars`, `afterTurns`, `keepChars`, `batchChars`, `tools`).

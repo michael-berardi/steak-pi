@@ -2,7 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
-import { ensure, WATCHDOG, manualHolder, pidHolder, Refused, release, status, stop, supervise, type Deps, type LeaseFile, type ServerRecord } from "../src/local/runtime.ts";
+import { DEFAULT_GRACE_MS, ensure, WATCHDOG, manualHolder, pidHolder, Refused, release, status, stop, supervise, type Deps, type LeaseFile, type ServerRecord } from "../src/local/runtime.ts";
 import { LocalError, readJson } from "../src/local/store.ts";
 import { fakeMachine, GIB, seedProfile, tempDir, type Fake } from "./helpers/local-fixture.ts";
 
@@ -459,4 +459,10 @@ describe("the server dies with its supervisor (real sh watchdog)", () => {
     expect(gone(sleeper)).toBe(true);
     expect(gone(watchdog)).toBe(true);
   }, 15_000);
+});
+
+describe("idle grace default", () => {
+  it("is 2 minutes, so an idle local model gives its memory back quickly", () => {
+    expect(DEFAULT_GRACE_MS).toBe(120_000);
+  });
 });

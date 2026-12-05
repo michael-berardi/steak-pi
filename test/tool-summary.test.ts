@@ -398,4 +398,17 @@ describe("tool-summary", () => {
     expect(fail.outcome).toBeUndefined();
   });
 
+
+  it("a settled subagent run with a failed worker is a failure carrying the worker's own cause", () => {
+    const run = { runId: "r1", state: "failed", tasks: [
+      { taskId: "a", label: "Source review", state: "done" },
+      { taskId: "b", label: "Verification", state: "failed", error: "Turn budget reached — partial work retained" },
+    ] };
+    const res = summarizeToolStep({ toolName: "ultraterm_subagents", args: {}, result: { content: [{ type: "text", text: "settled" }], details: { run } }, isError: false, argsComplete: true, cwd: "/repo" });
+    expect(res.isFailure).toBe(true);
+    expect(res.errorLine).toBe("Turn budget reached — partial work retained");
+    expect(res.outcome).toBe("1 done · 1 failed");
+    const ok = summarizeToolStep({ toolName: "ultraterm_subagents", args: {}, result: { content: [{ type: "text", text: "settled" }], details: { run: { ...run, state: "done", tasks: [run.tasks[0]] } } }, isError: false, argsComplete: true, cwd: "/repo" });
+    expect(ok.isFailure).toBe(false);
+  });
 });
