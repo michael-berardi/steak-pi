@@ -45,10 +45,29 @@ export interface GgufInfo {
   loraAlpha?: number;
   /** Tensor names and shapes, only when asked for (`readGguf(path, { tensors: true })`). */
   tensors?: Map<string, number[]>;
+  /** Bytes each tensor occupies in this file (from the data offsets), only when asked for (`{ sizes: true }`). */
+  tensorBytes?: Map<string, number>;
+  /** `<arch>.expert_count` / `<arch>.expert_used_count` for a mixture-of-experts model. */
+  expertCount?: number;
+  expertUsedCount?: number;
+  /** Multi-token-prediction layers at the end of the stack (`nextn_predict_layers`). */
+  nextnLayers?: number;
+  /** `attention.indexer.key_length`: the model keeps an attention indexer with its own K cache. */
+  indexerKeyLength?: number;
+  /** Recurrent-layer shape (`ssm.*`), for the per-sequence state. */
+  ssm?: { innerSize?: number; stateSize?: number; convKernel?: number; groupCount?: number };
+  /** How many layers are recurrent (`attention.recurrent_layers`, else the layers without a KV cache when `ssm.*` is present). */
+  recurrentLayers?: number;
+  /** `attention.sliding_window` and its per-layer pattern (non-zero = sliding). */
+  slidingWindow?: number;
+  slidingWindowPattern?: number[];
 }
 
-/** `tensors`: also read the tensor table. `shard`: a later shard of a split model, which may carry no architecture key. */
-export interface ReadOptions { tensors?: boolean; shard?: boolean }
+/**
+ * `tensors`: also read the tensor table. `sizes`: also the bytes of every tensor (implies reading the table).
+ * `shard`: a later shard of a split model, which may carry no architecture key.
+ */
+export interface ReadOptions { tensors?: boolean; sizes?: boolean; shard?: boolean }
 const MAX_TENSORS = 1_000_000;
 const MAX_DIMS = 8;
 
@@ -144,6 +163,30 @@ function readValue(reader: Reader, type: number): Value | undefined {
 const num = (value: Value | undefined): number | undefined => typeof value === "number" ? value : undefined;
 const max = (value: Value | undefined): number | undefined => Array.isArray(value) ? Math.max(...value) : num(value);
 
+/** The keys the memory estimate needs beyond the attention shape (only those the file has). */
+function layoutKeys(arch: (suffix: string) => Value | undefined, blockCount: number | undefined, kvHeadsPerLayer: number[] | undefined): Partial<GgufInfo> {
+  const out: Partial<GgufInfo> = {};
+  const nextn = num(arch("nextn_predict_layers"));
+  if (nextn) out.nextnLayers = nextn;
+  const indexer = num(arch("attention.indexer.key_length"));
+  if (indexer) out.indexerKeyLength = indexer;
+  const ssm = { innerSize: num(arch("ssm.inner_size")), stateSize: num(arch("ssm.state_size")), convKernel: num(arch("ssm.conv_kernel")), groupCount: num(arch("ssm.group_count")) };
+  if (ssm.innerSize && ssm.stateSize) {
+    out.ssm = Object.fromEntries(Object.entries(ssm).filter(([, value]) => value !== undefined)) as GgufInfo["ssm"];
+    const flags = arch("attention.recurrent_layers");
+    out.recurrentLayers = Array.isArray(flags)
+      ? flags.slice(0, blockCount).filter((flag) => flag !== 0).length
+      : (kvHeadsPerLayer ?? []).filter((heads) => heads === 0).length;
+  }
+  const window = num(arch("attention.sliding_window"));
+  if (window) {
+    out.slidingWindow = window;
+    const pattern = arch("attention.sliding_window_pattern");
+    if (Array.isArray(pattern)) out.slidingWindowPattern = pattern;
+  }
+  return out;
+}
+
 /** Read the metadata of a GGUF file (the first shard of a split model is enough). */
 export function readGguf(path: string, options: ReadOptions = {}): GgufInfo {
   let fd: number;
@@ -201,9 +244,12 @@ export function readGguf(path: string, options: ReadOptions = {}): GgufInfo {
       if (org) baseModelOrgs.push(org);
     }
     let tensors: Map<string, number[]> | undefined;
-    if (options.tensors) {
-      // The tensor table follows the metadata: name, dimension count, dimensions, type, offset. Only names and shapes are kept.
+    let tensorBytes: Map<string, number> | undefined;
+    if (options.tensors || options.sizes) {
+      // The tensor table follows the metadata: name, dimension count, dimensions, type, offset. Names and shapes are kept;
+      // with `sizes`, the offsets too, so each tensor's bytes are the distance to the next one (the last runs to the end).
       tensors = new Map();
+      const offsets: Array<[string, number]> = [];
       for (let i = 0; i < tensorCount; i++) {
         const tensor = reader.string(4096);
         if (tensor === undefined) throw new GgufError("the header holds an oversized tensor name");
@@ -212,9 +258,21 @@ export function readGguf(path: string, options: ReadOptions = {}): GgufInfo {
         const dims: number[] = [];
         for (let d = 0; d < count; d++) dims.push(reader.u64());
         reader.u32(); // type
-        reader.u64(); // offset
+        offsets.push([tensor, reader.u64()]);
         tensors.set(tensor, dims);
       }
+      if (options.sizes) {
+        const alignment = num(kv.get("general.alignment")) || 32;
+        const dataStart = Math.ceil(reader.pos / alignment) * alignment;
+        const dataBytes = Math.max(0, fstatSync(fd).size - dataStart);
+        offsets.sort((a, b) => a[1] - b[1]);
+        tensorBytes = new Map();
+        offsets.forEach(([tensor, offset], index) => {
+          const end = index + 1 < offsets.length ? offsets[index + 1][1] : dataBytes;
+          tensorBytes!.set(tensor, Math.max(0, end - offset));
+        });
+      }
+      if (!options.tensors) tensors = undefined;
     }
     return {
       fileBytes: fstatSync(fd).size,
@@ -239,6 +297,10 @@ export function readGguf(path: string, options: ReadOptions = {}): GgufInfo {
       ...(typeof adapterType === "string" ? { adapterType } : {}),
       ...(loraAlpha !== undefined ? { loraAlpha } : {}),
       ...(tensors ? { tensors } : {}),
+      ...(tensorBytes ? { tensorBytes } : {}),
+      ...(num(arch("expert_count")) !== undefined ? { expertCount: num(arch("expert_count")) } : {}),
+      ...(num(arch("expert_used_count")) !== undefined ? { expertUsedCount: num(arch("expert_used_count")) } : {}),
+      ...layoutKeys(arch, blockCount, kvHeadsPerLayer),
     };
   } finally {
     closeSync(fd);

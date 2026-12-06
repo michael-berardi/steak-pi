@@ -1,0 +1,243 @@
+// The admission estimate: what a start really holds, component by component, measured against llama-server's own log
+// (a 35B hybrid MoE at 262144 tokens on a 36 GiB M5 Max, 2026-12-06), and the refusals it drives.
+import { closeSync, openSync, truncateSync, writeSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { readGguf } from "../src/local/gguf.ts";
+import { availableFromVmStat, kvBytesPerToken } from "../src/local/hardware.ts";
+import { computeBytes, describeNeed, draftKvBytes, loadOptions, profileLayout, readModelLayout, recurrentBytesPerSeq, splitWeights, startNeed, type LoadOptions } from "../src/local/memory.ts";
+import { check, estimateStart, type Deps } from "../src/local/runtime.ts";
+import { writeProfile } from "../src/local/store.ts";
+import { fakeMachine, GIB, profileFor, tempDir } from "./helpers/local-fixture.ts";
+
+const MIB = 1024 ** 2;
+const dirs: Array<{ cleanup(): void }> = [];
+afterEach(() => { while (dirs.length) dirs.pop()!.cleanup(); });
+const temp = (): string => { const dir = tempDir("steak-pi-mem-"); dirs.push(dir); return dir.path; };
+
+// ---- a GGUF with a real tensor table; the data section is sparse, so a "25 GiB" file costs nothing on disk -------------
+
+type Meta = [key: string, kind: "str" | "u32" | "u32[]", value: string | number | number[]];
+const u32 = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+const u64 = (n: number) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
+const str = (s: string) => Buffer.concat([u64(Buffer.byteLength(s)), Buffer.from(s)]);
+
+function writeModel(path: string, meta: Meta[], tensors: Array<[name: string, bytes: number]>): string {
+  const parts: Buffer[] = [Buffer.from("GGUF"), u32(3), u64(tensors.length), u64(meta.length)];
+  for (const [key, kind, value] of meta) {
+    parts.push(str(key));
+    if (kind === "str") parts.push(u32(8), str(value as string));
+    else if (kind === "u32") parts.push(u32(4), u32(value as number));
+    else { parts.push(u32(9), u32(4), u64((value as number[]).length)); for (const item of value as number[]) parts.push(u32(item)); }
+  }
+  let offset = 0;
+  for (const [name, bytes] of tensors) {
+    parts.push(str(name), u32(1), u64(1), u32(0), u64(offset));
+    offset += Math.ceil(bytes / 32) * 32;
+  }
+  const header = Buffer.concat(parts);
+  const dataStart = Math.ceil(header.length / 32) * 32;
+  const fd = openSync(path, "w");
+  writeSync(fd, header);
+  closeSync(fd);
+  truncateSync(path, dataStart + offset);
+  return path;
+}
+
+/** The big-moe layout as llama-server reported it: 41 blocks (the last a multi-token-prediction layer), attention on
+ * every 4th, an indexer, Gated DeltaNet state, and a 10986 MiB per-layer n-gram embedding table in the second shard. */
+const MOE_META: Meta[] = [
+  ["general.architecture", "str", "hmoe"],
+  ["hmoe.block_count", "u32", 41],
+  ["hmoe.context_length", "u32", 1048576],
+  ["hmoe.embedding_length", "u32", 2048],
+  ["hmoe.attention.head_count", "u32", 16],
+  ["hmoe.attention.head_count_kv", "u32", 2],
+  ["hmoe.attention.key_length", "u32", 256],
+  ["hmoe.attention.value_length", "u32", 256],
+  ["hmoe.full_attention_interval", "u32", 4],
+  ["hmoe.expert_count", "u32", 256],
+  ["hmoe.expert_used_count", "u32", 8],
+  ["hmoe.nextn_predict_layers", "u32", 1],
+  ["hmoe.ssm.conv_kernel", "u32", 4],
+  ["hmoe.ssm.state_size", "u32", 128],
+  ["hmoe.ssm.group_count", "u32", 16],
+  ["hmoe.ssm.inner_size", "u32", 4096],
+  ["hmoe.attention.recurrent_layers", "u32[]", Array.from({ length: 41 }, (_, layer) => (layer === 40 || (layer + 1) % 4 === 0 ? 0 : 1))],
+  ["hmoe.attention.indexer.key_length", "u32", 128],
+];
+const GPU_MIB = 13634.29; // MTL0_Mapped 13300.85 + 333.44
+function moeModel(dir: string): string {
+  const first = join(dir, "big-moe-00001-of-00002.gguf");
+  // 40 working blocks share the GPU bytes; block 40 (MTP, 464 MiB) is never loaded; token_embd is CPU-mapped (515.31 MiB).
+  const perBlock = Math.floor((GPU_MIB - 333.44) * MIB / 40);
+  writeModel(first, MOE_META, [
+    ...Array.from({ length: 40 }, (_, block): [string, number] => [`blk.${block}.ffn_up_exps.weight`, perBlock]),
+    ["blk.40.ffn_up_exps.weight", 464 * MIB],
+    ["output.weight", 333.44 * MIB],
+    ["token_embd.weight", 515.31 * MIB],
+  ]);
+  writeModel(join(dir, "big-moe-00002-of-00002.gguf"), [], [["per_layer_token_embd.weight", 10986.57 * MIB]]);
+  return first;
+}
+function draftModel(dir: string): string {
+  return writeModel(join(dir, "big-moe-draft.gguf"), [
+    ["general.architecture", "str", "dflash"],
+    ["dflash.block_count", "u32", 5],
+    ["dflash.attention.head_count", "u32", 16],
+    ["dflash.attention.head_count_kv", "u32", 2],
+    ["dflash.attention.key_length", "u32", 128],
+    ["dflash.attention.value_length", "u32", 128],
+    ["dflash.attention.sliding_window", "u32", 2048],
+    ["dflash.attention.sliding_window_pattern", "u32[]", [1, 1, 1, 1, 1]],
+  ], [["fc.weight", 753.91 * MIB]]);
+}
+const MOE_EXTRA = (draft: string) => [
+  "--model-draft", draft, "--spec-type", "draft-dflash2", "--spec-draft-n-max", "6", "-kvu", "--no-warmup", "--cache-ram", "2048",
+  "-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on", "-t", "6", "-b", "4096", "-ub", "1024",
+];
+/** The incident's profile: its modelBytes is the first shard only, its kvBytesPerToken leaves out the indexer cache. */
+function moeProfile(dir: string, extra: string[] = [], ctx = 262144) {
+  return profileFor({ id: "big-moe", source: { kind: "file", path: moeModel(dir) }, ctx, modelBytes: 15334727744, kvBytesPerToken: 10880, server: { slots: 4 }, extraArgs: [...MOE_EXTRA(draftModel(dir)), ...extra] });
+}
+
+function machine(dir: string, available: number): Deps {
+  return fakeMachine(dir, { availableBytes: () => available }).deps;
+}
+
+// ---- the components -------------------------------------------------------------------------------------------------
+
+describe("the start estimate, component by component", () => {
+  it("reads every tensor's bytes from the data offsets, across shards", () => {
+    const dir = temp();
+    const path = moeModel(dir);
+    const head = readGguf(path, { sizes: true });
+    expect(head.tensors).toBeUndefined();
+    expect(head.tensorBytes?.get("token_embd.weight")).toBe(Math.ceil(515.31 * MIB / 32) * 32);
+    expect(head).toMatchObject({ nextnLayers: 1, indexerKeyLength: 128, recurrentLayers: 30, ssm: { innerSize: 4096, stateSize: 128, convKernel: 4, groupCount: 16 } });
+    expect(readGguf(path.replace("00001-of", "00002-of"), { sizes: true, shard: true }).tensorBytes?.get("per_layer_token_embd.weight")).toBeGreaterThan(10 * GIB);
+  });
+
+  it("matches llama-server's own buffers for big-moe at 262144 tokens", () => {
+    const need = estimateStart(moeProfile(temp()));
+    expect(need.weights.gpu / MIB).toBeCloseTo(GPU_MIB, -1); // MTL0_Mapped model buffers
+    expect(need.weights.cpu / MIB).toBeCloseTo(515.31, -1); // CPU_Mapped token_embd
+    expect(need.weights.streamed / MIB).toBeCloseTo(10986.57, -1); // lazy per_layer_token_embd: not resident
+    expect(need.weights.unused / MIB).toBeCloseTo(464, -1);
+    expect(need.kvCellBytes).toBe(13600); // 10880 (main, q8_0) + 2720 (indexer K, q8_0)
+    expect(need.kv / MIB).toBe(3400); // 2720 + 680 MiB
+    expect(need.recurrent / MIB).toBeGreaterThan(299.39); // RS buffer
+    expect(need.recurrent / MIB).toBeLessThan(310);
+    expect(need.draftKv / MIB).toBe(45); // 9216 SWA cells x 5 layers, f16
+    expect(need.compute / MIB).toBeGreaterThan(2193.59 + 567.26); // MTL0 + CPU compute buffers
+    expect(need.compute / MIB).toBeLessThan(2900);
+    expect(need.promptCache).toBe(2048 * MIB);
+    expect(need.total / GIB).toBeCloseTo(24.3, 1);
+  });
+
+  it("counts the KV pool once (ctx cells) whether or not -kvu is set; only recurrent state is per slot", () => {
+    const layout = { weights: { gpu: 10 * GIB, cpu: 0, streamed: 0, unused: 0 }, kvCellBytes: 13600, recurrentBytesPerSeq: 79 * MIB, indexer: true, measured: true };
+    const base = loadOptions(["-np", "4", "-ub", "1024"], { slots: 1, ubatch: 512 });
+    const unified = startNeed({ ctx: 262144, layout, adapters: 0, options: { ...base, unified: true } });
+    const split = startNeed({ ctx: 262144, layout, adapters: 0, options: { ...base, unified: false } });
+    expect(unified.kv).toBe(262144 * 13600);
+    expect(split.kv).toBe(unified.kv);
+    const one = startNeed({ ctx: 262144, layout, adapters: 0, options: { ...base, slots: 1 } });
+    expect(unified.recurrent).toBe(4 * one.recurrent);
+    expect(describeNeed(unified)).toContain("one unified pool");
+    expect(describeNeed(split)).toContain("split across slots");
+  });
+
+  it("streams a lazy table only when the weights are memory-mapped (the oMLX lesson); copied weights count in full", () => {
+    const tensors = new Map([["blk.0.ffn_up_exps.weight", 10 * GIB], ["token_embd.weight", GIB / 2], ["per_layer_token_embd.weight", 11 * GIB]]);
+    const info = { blockCount: 1 };
+    const opts = (args: string[]): LoadOptions => loadOptions(args, { slots: 1, ubatch: 512 });
+    expect(splitWeights(tensors, info, opts(["--load-mode", "mmap", "--lazy-mode", "on"]))).toEqual({ gpu: 10 * GIB, cpu: GIB / 2, streamed: 11 * GIB, unused: 0 });
+    expect(splitWeights(tensors, info, opts([])).streamed).toBe(11 * GIB); // defaults: mmap, lazy auto (tables > 4 GiB)
+    expect(splitWeights(tensors, info, opts(["--lazy-mode", "off"]))).toMatchObject({ cpu: 11.5 * GIB, streamed: 0 });
+    for (const noMmap of [["--no-mmap"], ["--load-mode", "none"], ["--mlock"], ["--lazy-mode", "on", "--load-mode", "mlock"]]) {
+      expect(splitWeights(tensors, info, opts(noMmap)), noMmap.join(" ")).toMatchObject({ cpu: 11.5 * GIB, streamed: 0 });
+    }
+    expect(splitWeights(tensors, info, opts(["--cpu-moe"]))).toMatchObject({ gpu: 0, cpu: 10.5 * GIB });
+  });
+
+  it("includes an attention indexer's K cache in the KV figure, and nothing extra without one", () => {
+    const hybrid = { kvHeadsPerLayer: [0, 0, 0, 2, 0, 0, 0, 2], keyLength: 256, valueLength: 256 };
+    expect(kvBytesPerToken(hybrid).bytesPerToken).toBe(2 * 2 * 512 * 34 / 32);
+    expect(kvBytesPerToken({ ...hybrid, indexerKeyLength: 128 }).bytesPerToken).toBe((2 * 2 * 512 + 2 * 2 * 128) * 34 / 32);
+  });
+
+  it("sizes recurrent state, a sliding-window draft cache and the compute buffer from the shape", () => {
+    expect(recurrentBytesPerSeq({})).toBe(0);
+    expect(recurrentBytesPerSeq({ recurrentLayers: 30, ssm: { innerSize: 4096, stateSize: 128, convKernel: 4, groupCount: 16 } }) / MIB).toBeCloseTo(75.4, 0);
+    const draft = { kvHeadsPerLayer: [2, 2, 2, 2, 2], keyLength: 128, valueLength: 128 };
+    const options = { slots: 4, ubatch: 1024, draftKvBytesPerElement: 2 };
+    expect(draftKvBytes({ ...draft, slidingWindow: 2048 }, 262144, options)).toBe(45 * MIB);
+    expect(draftKvBytes(draft, 262144, options)).toBe(262144 * 5 * 2 * 256 * 2); // no window: the whole context
+    expect(computeBytes(32768, 512, false)).toBe(GIB); // ordinary models keep the old 1 GiB floor
+    expect(computeBytes(262144, 512, true)).toBeLessThan(computeBytes(262144, 1024, true));
+  });
+
+  it("falls back to the profile's figures when the model file cannot be read", () => {
+    const dir = temp();
+    const options = loadOptions([], { slots: 1, ubatch: 512 });
+    expect(readModelLayout(join(dir, "missing.gguf"), options)).toBeUndefined();
+    const need = startNeed({ ctx: 32768, layout: profileLayout(12e9, 34816), adapters: 0, options });
+    expect(need.weights.gpu).toBe(12e9);
+    expect(need.total).toBe(12e9 + 32768 * 34816 + GIB + 2048 * MIB + GIB);
+  });
+});
+
+// ---- free or reclaimable ------------------------------------------------------------------------------------------------
+
+describe("free or reclaimable memory from vm_stat", () => {
+  const vmStat = (pages: Record<string, number>) => ["Mach Virtual Memory Statistics: (page size of 16384 bytes)", ...Object.entries(pages).map(([label, n]) => `${label}:${" ".repeat(20)}${n}.`)].join("\n");
+  const page = 16384;
+  it("adds free pages to the larger of the queues and the file cache, never both", () => {
+    // The 2026-12-06 snapshot before the probe: free 105717, inactive 1170817, speculative 3830, purgeable 8024, file 1330968.
+    const out = vmStat({ "Pages free": 105717, "Pages active": 900000, "Pages inactive": 1170817, "Pages speculative": 3830, "Pages purgeable": 8024, "File-backed pages": 1330968, "Anonymous pages": 426567 });
+    expect(availableFromVmStat(out)).toBe((105717 + 1330968 + 8024) * page);
+  });
+  it("counts the inactive queue when it is the larger (anonymous inactive pages compress without swapping)", () => {
+    const out = vmStat({ "Pages free": 267957, "Pages inactive": 836855, "Pages speculative": 74584, "Pages purgeable": 89219, "File-backed pages": 599669 });
+    expect(availableFromVmStat(out)).toBe((267957 + 836855 + 74584) * page);
+  });
+});
+
+// ---- admission ----------------------------------------------------------------------------------------------------------
+
+describe("admission at 262144 tokens on a 36 GiB Mac", () => {
+  it("refuses the incident's 17.5 GiB: the server really wires about 21 GiB, and the message names every component", async () => {
+    const dir = temp();
+    writeProfile(dir, moeProfile(dir));
+    await expect(check(machine(dir, 17.5 * GIB), "big-moe")).rejects.toMatchObject({
+      code: "insufficient-memory",
+      message: expect.stringMatching(/needs about 24\.3 GiB at 262144 tokens \[weights 13\.8 GiB resident \(13\.3 GiB GPU-wired, 0\.5 GiB CPU-mapped; 10\.7 GiB streamed from disk, not counted\), KV 3\.3 GiB \(262144 cells x 13600 B, one unified pool\), recurrent state 0\.3 GiB \(4 slots\), draft 1\.2 GiB .*compute 2\.8 GiB, prompt cache 2\.0 GiB, margin 1\.0 GiB\] but only 17\.5 GiB is free or reclaimable/),
+    });
+  });
+
+  it("admits it once enough is free, without counting the 10.7 GiB streamed table", async () => {
+    const dir = temp();
+    writeProfile(dir, moeProfile(dir));
+    const result = await check(machine(dir, 25 * GIB), "big-moe");
+    expect(result).toMatchObject({ kind: "fits" });
+    // Counting every byte of both shards (the oMLX mistake) would have needed 25.0 GiB of weights alone.
+    expect((result as { need: number }).need).toBeLessThan(25 * GIB);
+  });
+
+  it("admits the leaner 256K profile (1 slot, -ub 512, --cache-ram 512) in the 21.5 GiB a busy Mac can still give", async () => {
+    const dir = temp();
+    const profile = moeProfile(dir, ["-np", "1", "-ub", "512", "--cache-ram", "512"]);
+    writeProfile(dir, profile);
+    const need = estimateStart(profile);
+    expect(need.total / GIB).toBeLessThan(21.5);
+    await expect(check(machine(dir, 21.5 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits" });
+    await expect(check(machine(dir, 17.5 * GIB), "big-moe")).rejects.toMatchObject({ code: "insufficient-memory" });
+  });
+
+  it("still refuses a genuinely too-small machine (16 GiB Mac, 9 GiB free) even at 32768 tokens", async () => {
+    const dir = temp();
+    writeProfile(dir, moeProfile(dir, [], 32768));
+    await expect(check(machine(dir, 9 * GIB), "big-moe")).rejects.toMatchObject({ code: "insufficient-memory" });
+  });
+});

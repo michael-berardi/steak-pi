@@ -260,7 +260,7 @@ and nothing is left running or leased:
 | `other-server` | another local model server (llama-server, llama-cli, ollama, vllm, sglang, lms) is running; one model server at a time |
 | `other-model-running` | Steak Pi's server for another model has users; an idle one is replaced instead |
 | `port-busy` | the port is held by a process Steak Pi did not start |
-| `insufficient-memory` | free plus reclaimable RAM is below weights + KV cache at the profile's context + about 3 GiB of server overhead (a 12 GB model at 32768 needs about 15 GiB) |
+| `insufficient-memory` | free plus reclaimable RAM (vm_stat: free + the larger of inactive/speculative and file cache/purgeable) is below what the start holds, read from the model's own GGUF files: GPU and CPU weights (a table read lazily from disk with `--lazy-mode` is not counted; GPU weights are wired even when memory-mapped), the KV pool at the profile's context (one pool, with or without `-kvu`, plus an attention indexer's cache), recurrent state per slot, a draft model, the compute buffer (it grows with context x `--ubatch-size`), `--cache-ram`, and a 1 GiB margin. The refusal names each part (a 12 GB model at 32768 needs about 16 GiB) |
 | `health-timeout` / `server-exited` | the server never reported healthy within 180 s, or stopped while loading (the log tail is included) |
 | `unknown-model` | no such id; the message lists the added ones |
 | `bad-limit` / `bad-server` | the profile's `limits` or `server` block has a bad or unknown key; the message names it |

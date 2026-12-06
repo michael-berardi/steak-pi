@@ -282,7 +282,7 @@ describe("shipped files are provider-neutral", () => {
     });
     expect(module.map((path) => relative(root, path)).sort()).toEqual([
       "docs/LOCAL-MODELS.md", "extensions/local/index.ts", "src/local/adapter.ts", "src/local/cli.ts", "src/local/errors.ts", "src/local/gguf.ts",
-      "src/local/gpu-probe.ts", "src/local/hardware.ts", "src/local/harness-adapter.ts", "src/local/hf.ts", "src/local/hold.ts", "src/local/limits.ts", "src/local/main.ts",
+      "src/local/gpu-probe.ts", "src/local/hardware.ts", "src/local/harness-adapter.ts", "src/local/hf.ts", "src/local/hold.ts", "src/local/limits.ts", "src/local/main.ts", "src/local/memory.ts",
       "src/local/profile.ts", "src/local/runtime.ts", "src/local/store.ts", "src/local/tune.ts",
     ]);
     // The local module's own tests ship in the repo too: they name no model family, repo or quant either.

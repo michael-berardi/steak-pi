@@ -29,13 +29,18 @@ export const DISK_MAX_PERCENT = 90;
 
 export interface KvEstimate { bytesPerToken: number; estimated: boolean }
 
-/** KV-cache bytes per token at q8_0, from the attention shape in the metadata. */
-export function kvBytesPerToken(info: Pick<GgufInfo, "kvHeadsPerLayer" | "keyLength" | "valueLength" | "embeddingLength" | "headCount">): KvEstimate {
+/**
+ * KV-cache bytes per token at q8_0, from the attention shape in the metadata. A model with an attention indexer keeps a
+ * second, K-only cache of 2 x indexer.key_length per attention layer (llama-server's own log, 2026-12-06: 680 MiB at 262144
+ * cells for 10 layers of key_length 128, next to the 2720 MiB main cache).
+ */
+export function kvBytesPerToken(info: Pick<GgufInfo, "kvHeadsPerLayer" | "keyLength" | "valueLength" | "embeddingLength" | "headCount" | "indexerKeyLength">): KvEstimate {
   const keyLength = info.keyLength ?? (info.embeddingLength && info.headCount ? info.embeddingLength / info.headCount : undefined);
   if (!info.kvHeadsPerLayer?.length || !keyLength) return { bytesPerToken: FALLBACK_KV_BYTES_PER_TOKEN, estimated: true };
   const valueLength = info.valueLength ?? keyLength;
   const elements = info.kvHeadsPerLayer.reduce((sum, heads) => sum + heads, 0) * (keyLength + valueLength);
-  return { bytesPerToken: Math.ceil(elements * KV_BYTES_PER_ELEMENT), estimated: false };
+  const indexer = info.indexerKeyLength ? info.kvHeadsPerLayer.filter((heads) => heads > 0).length * 2 * info.indexerKeyLength : 0;
+  return { bytesPerToken: Math.ceil((elements + indexer) * KV_BYTES_PER_ELEMENT), estimated: false };
 }
 
 export const floorPow2 = (n: number): number => n >= 1 ? 2 ** Math.floor(Math.log2(n)) : 0;
@@ -78,15 +83,24 @@ export const startNeedBytes = (modelBytes: number, ctx: number, kvPerToken: numb
 
 export const totalMemory = (): number => totalmem();
 
-/** Memory that can be had without swapping: free + reclaimable (file cache, inactive, purgeable). */
+/**
+ * Memory that can be had without swapping, from macOS `vm_stat`: free pages, plus the larger of (inactive + speculative)
+ * and (file cache + purgeable). Those overlap (an inactive page is often a file page; purgeable pages sit in the queues), so
+ * adding all four would count one page twice; the larger is a floor on their union. The file cache counts in full, active or
+ * not: clean file pages are dropped on demand, and pages of the model file already cached are the very pages a start reads.
+ */
+export function availableFromVmStat(out: string): number {
+  const page = Number(/page size of (\d+)/.exec(out)?.[1] ?? 16384);
+  const pages = (label: string) => Number(new RegExp(`${label}:\\s+(\\d+)`).exec(out)?.[1] ?? 0);
+  const queues = pages("Pages inactive") + pages("Pages speculative");
+  const cache = pages("File-backed pages") + pages("Pages purgeable");
+  return (pages("Pages free") + Math.max(queues, cache)) * page;
+}
+
+/** Memory that can be had without swapping (`availableFromVmStat` on macOS, MemAvailable on Linux). */
 export function availableMemory(): number {
   try {
-    if (platform() === "darwin") {
-      const out = execFileSync("vm_stat", { encoding: "utf8", timeout: 5000 });
-      const page = Number(/page size of (\d+)/.exec(out)?.[1] ?? 16384);
-      const pages = (label: string) => Number(new RegExp(`${label}:\\s+(\\d+)`).exec(out)?.[1] ?? 0);
-      return (pages("Pages free") + pages("Pages inactive") + pages("Pages speculative") + pages("Pages purgeable")) * page;
-    }
+    if (platform() === "darwin") return availableFromVmStat(execFileSync("vm_stat", { encoding: "utf8", timeout: 5000 }));
     if (platform() === "linux") {
       const kb = /MemAvailable:\s+(\d+) kB/.exec(readFileSync("/proc/meminfo", "utf8"))?.[1];
       if (kb) return Number(kb) * 1024;

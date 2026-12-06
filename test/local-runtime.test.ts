@@ -191,7 +191,8 @@ describe("refusals", () => {
     fake.state.healthy = true;
     await ensure(fake.deps, "model-a", pidHolder(100));
     await release(fake.deps, pidHolder(100));
-    fake.deps.availableBytes = () => (fake.alive.has(5000) ? 1 * GIB : 64 * GIB); // model-a's weights are still resident until it stops
+    // model-a still holds its weights, KV and buffers (13.2 GiB) until it stops: only with that counted does model-b (16.2 GiB) fit
+    fake.deps.availableBytes = () => (fake.alive.has(5000) ? 4 * GIB : 64 * GIB);
     expect((await ensure(fake.deps, "model-b", pidHolder(100))).started).toBe(true);
   });
 

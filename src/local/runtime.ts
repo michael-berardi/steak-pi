@@ -16,7 +16,8 @@ import { accessSync, closeSync, constants, existsSync, openSync, readFileSync, r
 import { createServer } from "node:net";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { availableMemory, diskUsedPercent, DISK_MAX_PERCENT, gib, startNeedBytes } from "./hardware.ts";
+import { availableMemory, diskUsedPercent, DISK_MAX_PERCENT, gib } from "./hardware.ts";
+import { describeNeed, loadOptions, profileLayout, readDraftLayout, readModelLayout, startNeed, type StartNeed } from "./memory.ts";
 import { listProfiles, LocalError, readJson, readProfile, withLock, writeAtomic } from "./store.ts";
 import { resolveServer, serverArgs, type LaunchProfile } from "./profile.ts";
 import { resolveLimits } from "./limits.ts";
@@ -200,6 +201,22 @@ export async function reconcile(deps: Deps): Promise<Orphan | undefined> {
 /** Adapter weights are loaded next to the model's, so they count toward what a start needs. */
 const adapterBytes = (profile: LaunchProfile): number => (profile.adapters ?? []).reduce((sum, adapter) => sum + (adapter.bytes || 0), 0);
 
+/**
+ * What starting this profile takes, component by component (see memory.ts). The model's own GGUF files are read when they are
+ * on disk, so a stale profile figure (one shard's size, a KV figure without the indexer cache) cannot mislead the check; a
+ * model that cannot be read is sized from the profile, every weight byte counted as resident.
+ */
+export function estimateStart(profile: LaunchProfile): StartNeed {
+  const server = resolveServer(profile);
+  const options = loadOptions(serverArgs(profile), { slots: server.slots, ubatch: server.ubatchSize });
+  const measured = profile.source.kind === "file" ? readModelLayout(profile.source.path, options) : undefined;
+  const layout = measured
+    ? { ...measured, kvCellBytes: Math.max(measured.kvCellBytes, profile.kvBytesPerToken) }
+    : profileLayout(profile.modelBytes, profile.kvBytesPerToken);
+  const draft = options.draftPath ? readDraftLayout(options.draftPath, profile.ctx, options) : undefined;
+  return startNeed({ ctx: profile.ctx, layout, ...(draft ? { draft } : {}), adapters: adapterBytes(profile), options });
+}
+
 async function preflight(deps: Deps, profile: LaunchProfile, running: ServerRecord | undefined): Promise<{ need: number; free: number }> {
   // A profile whose limits or server settings do not validate is refused here, by name, before anything is started.
   resolveLimits(profile);
@@ -215,11 +232,13 @@ async function preflight(deps: Deps, profile: LaunchProfile, running: ServerReco
   // The server being replaced holds its own port (every profile defaults to the same one): it is stopped before the start,
   // so its port is not a conflict, and its weights and KV cache are memory the start gets back.
   const replacedProfile = running ? readProfile(deps.dir, running.id) : undefined;
-  const replacedBytes = replacedProfile ? startNeedBytes(replacedProfile.modelBytes + adapterBytes(replacedProfile), replacedProfile.ctx, replacedProfile.kvBytesPerToken) : 0;
+  // Only what it holds comes back (weights, KV, buffers); its prompt cache may never have filled, and the margin was never memory.
+  const replacedBytes = replacedProfile ? estimateStart(replacedProfile).held : 0;
   if (!(running && running.port === profile.port) && !(await deps.portFree(profile.port))) refuse("port-busy", `127.0.0.1:${profile.port} is held by a process Steak Pi did not start`);
-  const need = startNeedBytes(profile.modelBytes + adapterBytes(profile), profile.ctx, profile.kvBytesPerToken);
+  const estimate = estimateStart(profile);
+  const need = estimate.total;
   const free = deps.availableBytes() + replacedBytes;
-  if (free < need) refuse("insufficient-memory", `starting ${profile.id} needs about ${gib(need)} (weights + KV cache at ${profile.ctx} tokens + server overhead) but only ${gib(free)} is free or reclaimable; close something heavy or lower the context with: steak-pi local add ... --ctx N`);
+  if (free < need) refuse("insufficient-memory", `starting ${profile.id} needs about ${gib(need)} at ${profile.ctx} tokens [${describeNeed(estimate)}] but only ${gib(free)} is free or reclaimable${replacedBytes ? ` (including ${gib(replacedBytes)} from stopping ${replacedProfile?.id})` : ""}; close something heavy, or lower the context, slots, --ubatch-size or --cache-ram`);
   return { need, free };
 }
 
