@@ -154,6 +154,11 @@ function runRows(raw: unknown, expanded: boolean, observedAt: number): Row[] {
     rows.push(taskRow(task, run, observedAt));
     const hints: string[] = [];
     if (sanitize(task.outcome) === "partial") hints.push(`partial (${stateLabel(task.partialReason || "budget")})`);
+    const continuations = typeof task.continuations === "number" && Number.isSafeInteger(task.continuations) && task.continuations > 0 ? task.continuations : 0;
+    if (continuations > 0) {
+      const last = Array.isArray(task.continuationReasons) ? task.continuationReasons.at(-1) : undefined;
+      hints.push(`continued ${continuations}x${typeof last === "string" ? ` (${sanitize(last)})` : ""}`);
+    }
     const hops = (Array.isArray(task.routeFallbacks) ? task.routeFallbacks.slice(-4) : []).filter((hop): hop is string => typeof hop === "string" && hop.includes("->"));
     if (hops.length > 0) hints.push(`hop ${sanitize(hops.at(-1))}`);
     const wt = record(task.worktree);

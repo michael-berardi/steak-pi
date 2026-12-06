@@ -378,7 +378,7 @@ export class CheckpointStore {
     if (!ID.test(run.id)) throw new Error("Invalid checkpoint run ID");
     const now = Date.now();
     // Queue transitions are durable metadata; elapsed time is derived on reads.
-    const state = run.state + ":" + run.tasks.map((task) => `${task.state}:${task.sessionFile ?? ""}:${task.claudeSessionId ?? ""}:${task.dshSessionId ?? ""}:${task.autoResumes?.length ?? 0}:${JSON.stringify([task.launchQueue, task.lastLaunchQueue, task.subscriptionReceipt, task.worktree])}`).join("|");
+    const state = run.state + ":" + run.tasks.map((task) => `${task.state}:${task.sessionFile ?? ""}:${task.claudeSessionId ?? ""}:${task.dshSessionId ?? ""}:${task.autoResumes?.length ?? 0}:${task.continuations ?? 0}:${JSON.stringify([task.launchQueue, task.lastLaunchQueue, task.subscriptionReceipt, task.worktree])}`).join("|");
     const previous = this.writes.get(run.id);
     const copy = structuredClone(run);
     if (this.ownerSessionId) {
@@ -713,7 +713,8 @@ export function diagnoseRun(run: RunRecord, now = Date.now(), options: DiagnoseR
       toolSuccesses: task.toolSuccesses ?? 0, toolErrors: task.toolErrors ?? 0,
       retryAttempt: task.retryAttempt ?? 0, retryDelayMs: task.retryDelayMs ?? 0, compactions: task.compactions ?? 0,
       lastProgressAgeMs: task.lastProgressAt === undefined ? null : Math.max(0, now - task.lastProgressAt),
-      checkpoint: Boolean(task.sessionFile || task.claudeSessionId || task.dshSessionId), autoResumes: task.autoResumes?.length ?? 0, truncated: task.truncated };
+      checkpoint: Boolean(task.sessionFile || task.claudeSessionId || task.dshSessionId), autoResumes: task.autoResumes?.length ?? 0,
+      ...(task.continuations ? { continuations: task.continuations, continuationReasons: [...(task.continuationReasons ?? [])] } : {}), truncated: task.truncated };
   });
 
   const unansweredRequests = (options.unansweredRequests ?? []).map((req) => ({

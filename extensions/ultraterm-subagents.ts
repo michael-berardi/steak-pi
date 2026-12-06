@@ -20,7 +20,7 @@ import { setPinnedPanel } from "../src/tui/pinned-panels.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import { SubagentCoordinator, CoordinatorWaitTimeoutError, reportBody } from "../src/subagents/coordinator.ts";
-import { normalizeDispatch, SubagentPolicyError } from "../src/subagents/policy.ts";
+import { budgetFloorNote, normalizeDispatch, SubagentPolicyError } from "../src/subagents/policy.ts";
 import { assertKnownClaudeAccount, resolveClaudeAccount } from "../src/subagents/claude-account.ts";
 import { assertActiveModelSelector } from "../src/retired-model-selection.ts";
 import { loadWorkerProfiles, resolveWorkerSelection, resolveClaudeCodeSelection, assertClaudeCodeImageAdmission, admitClaudeCodeRoute, claudeCodeModelName, claudeCodeRouteModel, claudeCodeRouteOfProfile, claudeFallbackTier, defaultClaudeCodeRoute, isClaudeCodeEffort, resolveClaudeCodeEffortDetail, CLAUDE_CODE_EFFORTS, CLAUDE_CODE_ROUTES, type ClaudeFallbackTier, type ResolvedClaudeCodeEffort, type WorkerProfile } from "../src/subagents/model-selection.ts";
@@ -3196,7 +3196,7 @@ export function createUltratermSubagentsExtension(
         return {
           content: [{
             type: "text" as const,
-            text: `${persistenceNote}${harnessNote}${routeNote}${verificationNote}Started USAP run ${run.id} · ${model} · ${resolvedSelection.source}${resolvedSelection.profile ? ` · ${resolvedSelection.profile}` : ""}: ${run.tasks.map((task) => task.id).join(", ")}\nDispatch summary: ${JSON.stringify(dispatchDetails(snapshot, persistence).summary)}`,
+            text: `${persistenceNote}${harnessNote}${routeNote}${verificationNote}${budgetFloorNote(run.budgetFloor)}Started USAP run ${run.id} · ${model} · ${resolvedSelection.source}${resolvedSelection.profile ? ` · ${resolvedSelection.profile}` : ""}: ${run.tasks.map((task) => task.id).join(", ")}\nDispatch summary: ${JSON.stringify(dispatchDetails(snapshot, persistence).summary)}`,
           }],
           details: dispatchDetails(snapshot, persistence),
         };
@@ -3210,7 +3210,7 @@ export function createUltratermSubagentsExtension(
         assertOwner(current, ctx);
         binding.usageClaimed = true;
         return {
-          content: [{ type: "text" as const, text: `${persistenceNote}${harnessNote}${routeNote}${verificationNote}Dispatch summary: ${JSON.stringify(dispatchDetails(settled, persistence).summary)}\n${renderRunResult(settled)}\n${reviewFallbackReceipt(settled, current.store?.directory)}` }],
+          content: [{ type: "text" as const, text: `${persistenceNote}${harnessNote}${routeNote}${verificationNote}${budgetFloorNote(run.budgetFloor)}Dispatch summary: ${JSON.stringify(dispatchDetails(settled, persistence).summary)}\n${renderRunResult(settled)}\n${reviewFallbackReceipt(settled, current.store?.directory)}` }],
           details: dispatchDetails(settled, persistence),
           // Nested worker usage belongs only here, never under details/results.
           usage: usageCopy(settled.usage),
@@ -3566,6 +3566,13 @@ export function createUltratermSubagentsExtension(
             ...(ensureProfile ? { profile: ensureProfile } : {}), ...(snapshot.selection?.taskClass ? { taskClass: { ...snapshot.selection.taskClass } } : {}),
             ...(snapshot.selection?.effortSource ? { effortSource: snapshot.selection.effortSource } : {}) };
           run.resumedFrom = runId;
+          // A resume never raises the original budgets: a checkpoint from before the
+          // local budget floor (or a hosted run resumed on a local override) keeps its own.
+          if (run.budgetFloor) {
+            run.maxTurns = Math.min(run.maxTurns, snapshot.maxTurns);
+            run.timeoutMs = Math.min(run.timeoutMs, snapshot.timeoutMs);
+            if (run.maxTurns === run.budgetFloor.maxTurns.asked && run.timeoutMs === run.budgetFloor.timeoutMs.asked) delete run.budgetFloor;
+          }
           if (run.maxTurns > snapshot.maxTurns || run.timeoutMs > snapshot.timeoutMs) throw new Error("Resume refused: a resume never raises the original turn or time budget");
           run.ownerSessionId = current.ownerSessionId;
           run.ownerSessionFile = current.ownerSessionFile;

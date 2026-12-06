@@ -415,6 +415,10 @@ export interface TaskRecord extends NormalizedTask {
   partialSummary?: string;
   /** Predecessor task this attempt continues; set only by an explicit bounded resume. */
   resumedFrom?: string;
+  /** Local route only: same-session continuations after a turn- or time-budget stop (see local-budget.ts). */
+  continuations?: number;
+  /** One entry per continuation: `turn_budget|time_budget after N turns`. */
+  continuationReasons?: string[];
   /** Why a `done` task is worth a second look (for example a turn budget reached with a complete final report). */
   note?: string;
 }
@@ -449,6 +453,14 @@ export interface RunRecord {
   resumedFrom?: string;
   /** Workspace isolation mode requested at dispatch (omitted when defaulted to `"auto"`). */
   workspace?: WorkspaceMode;
+  /** Set when dispatch raised the asked budgets to a route's floor (local routes). */
+  budgetFloor?: BudgetFloor;
+}
+
+export interface BudgetFloor {
+  reason: string;
+  maxTurns: { asked: number; applied: number };
+  timeoutMs: { asked: number; applied: number };
 }
 
 export interface WorkerProgress {

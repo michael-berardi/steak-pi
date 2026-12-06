@@ -135,6 +135,13 @@ are not redone; usage and turns carry across attempts and each resume is listed
 on the task (`autoResumes`). Deadlines, turn limits, content filters, route or
 policy refusals and cancellations are never resumed automatically.
 
+Local routes (provider `local`) are the one exception for budgets. Dispatch
+raises a local run to at least 96 turns and 60 minutes (larger values stay;
+`budgetFloor` on the run records asked and applied values), and a worker with
+a persisted session that reaches its turn budget or the run deadline continues
+the same session with a fresh allowance, at most twice (`continuations` and
+`continuationReasons` on the task, shown in status and `diagnose`).
+
 Persistent parent sessions retain private run and native worker checkpoints.
 Hub `diagnose` exposes bounded metadata, not worker transcripts. Explicit
 `resume` creates a new run for unfinished tasks on the original model/reasoning

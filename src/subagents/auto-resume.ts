@@ -6,7 +6,8 @@
  * ~69% more tokens than resuming the same session.
  *
  * Never resumed: deadlines, turn limits, content filters, route or policy
- * refusals, cancellations. Those need a decision, not a retry.
+ * refusals, cancellations. Those need a decision, not a retry. (Local routes
+ * continue a turn- or time-budget stop separately: see local-budget.ts.)
  */
 import { isEnsureRefusal } from "./profile-ensure.ts";
 

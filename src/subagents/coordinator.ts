@@ -27,6 +27,7 @@ import {
 } from "./types.ts";
 import { abortError, sessionScheduler, type SessionScheduler } from "./scheduler.ts";
 import { MIN_RESUME_BUDGET_MS, transientFailure } from "./auto-resume.ts";
+import { MAX_LOCAL_CONTINUATIONS, isLocalRoute } from "./local-budget.ts";
 import { classifyFailure } from "./route-evidence.ts";
 import { defaultMachineSlots, type MachineCapacitySnapshot, type MachineSlots, type NoopSlots } from "./machine-slots.ts";
 import { resolveTaskDependencies } from "./policy.ts";
@@ -168,6 +169,7 @@ function cloneTask(task: TaskRecord): TaskRecord {
     lastStep: workerJournal(task).lastStep,
     usage: cloneUsage(task.usage),
     ...(task.autoResumes ? { autoResumes: [...task.autoResumes] } : {}),
+    ...(task.continuationReasons ? { continuationReasons: [...task.continuationReasons] } : {}),
     ...(task.subscriptionReceipt ? { subscriptionReceipt: structuredClone(task.subscriptionReceipt) } : {}),
     ...(task.launchQueue ? { launchQueue: structuredClone(task.launchQueue) } : {}),
     ...(task.lastLaunchQueue ? { lastLaunchQueue: structuredClone(task.lastLaunchQueue) } : {}),
@@ -178,6 +180,7 @@ function cloneRun(run: RunRecord): RunRecord {
   return {
     ...run,
     ...(run.selection ? { selection: { ...run.selection } } : {}),
+    ...(run.budgetFloor ? { budgetFloor: structuredClone(run.budgetFloor) } : {}),
     constraints: [...run.constraints],
     tasks: run.tasks.map(cloneTask),
     usage: cloneUsage(run.usage),
@@ -714,12 +717,17 @@ export class SubagentCoordinator {
           // refusal on its next configured route at ANY point, with the worker
           // session and transcript intact. An explicit route never reroutes.
           const implicitWave = runtime.record.selection?.source !== undefined && runtime.record.selection.source !== "override";
+          // Local route only: a turn-budget stop continues the same session with a
+          // fresh allowance (see local-budget.ts). Hosted routes keep one allowance.
+          const localRoute = isLocalRoute(runtime.record.model);
+          let turnAllowance = runtime.record.maxTurns;
+          let budgetContinuations = 0;
           for (let attempt = 0; ; attempt += 1) {
             // Automatic continuation shares the original task budget. Supply
             // an attempt-local run view so neither runner replenishes it and
             // the shared record (including explicit resume's fresh budget) stays unchanged.
             const attemptRun = attempt === 0 ? runtime.record : {
-              ...runtime.record, maxTurns: runtime.record.maxTurns - prior.turns,
+              ...runtime.record, maxTurns: Math.max(1, Math.min(MAX_WORKER_TURNS, turnAllowance - prior.turns)),
             };
             result = await this.runner({
               run: attemptRun,
@@ -757,7 +765,7 @@ export class SubagentCoordinator {
             const contentFiltered = refusal === "content-filter" && (task.outputStarted !== true || implicitWave);
             const hardRefusal = refusal === "quota" || refusal === "http-5xx" || contentFiltered;
             const policy = (emptyKind || hardRefusal) && !isTerminal(task.state) && !taskRuntime.stopState && !taskRuntime.controller.signal.aborted
-              && safeTurns(result.turns, 0) < runtime.record.maxTurns && this.remainingRunBudgetMs(runtime) >= MIN_RESUME_BUDGET_MS
+              && safeTurns(result.turns, 0) < turnAllowance && this.remainingRunBudgetMs(runtime) >= MIN_RESUME_BUDGET_MS
               ? this.replyPolicy?.(runtime.record, task) : undefined;
             // Sync `currentRoute` and visited routes from any in-worker pre-output chain hops
             // (`createChainFallbackReporter`) so we never hop back onto a model that already failed.
@@ -814,13 +822,32 @@ export class SubagentCoordinator {
               this.observe(runtime);
               continue;
             }
-            const transient = result.state === "failed" ? transientFailure(result.error, attempt) : undefined;
-            if (transient && safeTurns(result.turns, 0) >= runtime.record.maxTurns) {
-              result = { ...result, error: `Child exhausted the ${runtime.record.maxTurns}-turn limit; automatic resume refused after ${result.error}` };
+            const hasSession = Boolean(task.sessionFile || task.claudeSessionId || task.dshSessionId);
+            if (localRoute && result.state === "failed" && partialReasonOf(result.state, result.error, true) === "turn_budget"
+              && (task.continuations ?? 0) < MAX_LOCAL_CONTINUATIONS && hasSession
+              && !isTerminal(task.state) && !taskRuntime.stopState && !taskRuntime.controller.signal.aborted
+              && this.remainingRunBudgetMs(runtime) >= MIN_RESUME_BUDGET_MS) {
+              await result.cleanup;
+              prior.usage = cloneUsage(result.usage);
+              prior.turns = safeTurns(result.turns, 0);
+              prior.toolErrors = safeTurns(result.toolErrors, 0);
+              prior.toolSuccesses = safeTurns(result.toolSuccesses, 0);
+              turnAllowance = prior.turns + runtime.record.maxTurns;
+              budgetContinuations += 1;
+              this.recordContinuation(task, "turn_budget", prior.turns);
+              task.usage = cloneUsage(prior.usage);
+              task.turns = prior.turns;
+              task.lastStep = `continue ${task.continuations}/${MAX_LOCAL_CONTINUATIONS} after turn budget (${prior.turns} turns)`;
+              this.observe(runtime);
+              continue;
+            }
+            const transient = result.state === "failed" ? transientFailure(result.error, attempt - budgetContinuations) : undefined;
+            if (transient && safeTurns(result.turns, 0) >= turnAllowance) {
+              result = { ...result, error: `Child exhausted the ${turnAllowance}-turn limit; automatic resume refused after ${result.error}` };
               break;
             }
             if (!transient || isTerminal(task.state) || taskRuntime.stopState || taskRuntime.controller.signal.aborted
-              || !(task.sessionFile || task.claudeSessionId || task.dshSessionId)
+              || !hasSession
               || this.remainingRunBudgetMs(runtime) < transient.delayMs + MIN_RESUME_BUDGET_MS) break;
             await result.cleanup;
             prior.usage = cloneUsage(result.usage);
@@ -830,9 +857,9 @@ export class SubagentCoordinator {
             task.autoResumes = [...(task.autoResumes ?? []), `${transient.reason}: ${String(result.error).slice(0, 200)}`];
             task.usage = cloneUsage(prior.usage);
             task.turns = prior.turns;
-            task.lastStep = `auto-resume ${attempt + 1} after ${transient.reason}`;
+            task.lastStep = `auto-resume ${attempt - budgetContinuations + 1} after ${transient.reason}`;
             task.currentTool = "retry";
-            task.retryAttempt = attempt + 1;
+            task.retryAttempt = attempt - budgetContinuations + 1;
             task.retryDelayMs = transient.delayMs;
             this.observe(runtime);
             if (!(await abortableDelay(transient.delayMs, taskRuntime.controller.signal))) break;
@@ -1008,7 +1035,7 @@ export class SubagentCoordinator {
     if (partialReason) {
       task.outcome = "partial";
       task.partialReason = partialReason;
-      task.partialSummary = partialSummary(task, partialReason, runtime.record.maxTurns, reportBody(task.output).length);
+      task.partialSummary = partialSummary(task, partialReason, runtime.record.maxTurns * (1 + (task.continuationReasons ?? []).filter((item) => item.startsWith("turn_budget")).length), reportBody(task.output).length);
     }
 
     const taskRuntime = runtime.tasks.get(task.id)!;
@@ -1063,9 +1090,43 @@ export class SubagentCoordinator {
     runtime.deadline = undefined;
     if (runtime.record.state !== "running") return;
     runtime.accepting = false;
+    // Local route only: a running worker with a persisted session is not cut off
+    // mid-edit at the deadline; its session continues with a fresh time allowance.
+    const continued = this.continueLocalAtDeadline(runtime);
     for (const task of runtime.record.tasks) {
-      if (!isTerminal(task.state)) this.stopTask(runtime, task, "timed_out", "Run deadline exceeded");
+      if (!isTerminal(task.state) && !continued.has(task)) this.stopTask(runtime, task, "timed_out", "Run deadline exceeded");
     }
+    if (continued.size > 0) this.observe(runtime);
+  }
+
+  /**
+   * At the run deadline of a local-route run, extend the deadline by a fresh
+   * allowance (the run's own timeoutMs) for each running task that has a
+   * persisted session and continuations left. The worker keeps its live session,
+   * so no finished step is redone. Returns the tasks that continue.
+   */
+  private continueLocalAtDeadline(runtime: RunRuntime): Set<TaskRecord> {
+    const continued = new Set<TaskRecord>();
+    const allowanceMs = runtime.record.timeoutMs;
+    if (!isLocalRoute(runtime.record.model) || allowanceMs < MIN_RESUME_BUDGET_MS) return continued;
+    for (const task of runtime.record.tasks) {
+      const taskRuntime = runtime.tasks.get(task.id);
+      if (!taskRuntime || isTerminal(task.state) || task.startedAt === undefined || !taskRuntime.dispatched
+        || taskRuntime.stopState || taskRuntime.controller.signal.aborted
+        || !(task.sessionFile || task.claudeSessionId || task.dshSessionId)
+        || (task.continuations ?? 0) >= MAX_LOCAL_CONTINUATIONS) continue;
+      this.recordContinuation(task, "time_budget", task.turns);
+      continued.add(task);
+    }
+    if (continued.size === 0) return continued;
+    runtime.deadlineAt = this.now() + allowanceMs;
+    runtime.deadline = setTimeout(() => this.expire(runtime), allowanceMs);
+    return continued;
+  }
+
+  private recordContinuation(task: TaskRecord, reason: PartialReason, turns: number): void {
+    task.continuations = (task.continuations ?? 0) + 1;
+    task.continuationReasons = [...(task.continuationReasons ?? []), `${reason} after ${turns} turns`];
   }
 
   private observe(runtime: RunRuntime): void {

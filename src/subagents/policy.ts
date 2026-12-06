@@ -5,6 +5,8 @@ import { claudeOwnedPathRules, printablePath } from "./claude-owned-paths.ts";
 import { normalizeReadPath } from "./read-paths.ts";
 import { claudeApiModelOf } from "./claude-api-route.ts";
 import { claudeCodeModelOf } from "./model-selection.ts";
+import { localBudgetFloor } from "./local-budget.ts";
+export { LOCAL_MIN_MAX_TURNS, LOCAL_MIN_TIMEOUT_MS, MAX_LOCAL_CONTINUATIONS, budgetFloorNote, localBudgetFloor } from "./local-budget.ts";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -398,7 +400,7 @@ export function normalizeDispatch(
     MAX_CONCURRENCY,
     "concurrency",
   );
-  const timeoutMs = integerInRange(
+  const askedTimeoutMs = integerInRange(
     input.timeoutMs,
     DEFAULT_TIMEOUT_MS,
     MIN_TIMEOUT_MS,
@@ -407,13 +409,18 @@ export function normalizeDispatch(
   );
   // Long-horizon leaves carry their own bounded turn budget; an unsized
   // dispatch still gets the 64-turn default rather than an unbounded child.
-  const maxTurns = integerInRange(
+  const askedMaxTurns = integerInRange(
     input.maxTurns,
     DEFAULT_MAX_TURNS,
     1,
     MAX_MAX_TURNS,
     "maxTurns",
   );
+  // A local route (one GPU, a few slow slots) gets budget floors so a worker is
+  // not stopped mid-edit by a budget sized for fast hosted routes.
+  const budgetFloor = localBudgetFloor(model, askedMaxTurns, askedTimeoutMs);
+  const maxTurns = budgetFloor?.maxTurns.applied ?? askedMaxTurns;
+  const timeoutMs = budgetFloor?.timeoutMs.applied ?? askedTimeoutMs;
   const background = booleanOrDefault(input.background, false, "background");
   const workspace = normalizeWorkspace(input.workspace, "workspace");
   const harness = normalizeHarness(input.harness, "harness");
@@ -560,6 +567,7 @@ export function normalizeDispatch(
     model: model.trim(),
     ...(harness === "pi" ? {} : { harness }),
     ...(workspace === undefined ? {} : { workspace }),
+    ...(budgetFloor === undefined ? {} : { budgetFloor }),
     ...(input.claudeAccount === undefined ? {} : { claudeAccount: input.claudeAccount }),
     thinkingLevel: thinking.trim(),
     concurrency,
