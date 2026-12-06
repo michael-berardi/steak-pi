@@ -1,8 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Local backend-error restarts check stop requests and record ownership before every give-up or spawn (`src/local/runtime.ts`).** `restartServer` now checks `asked()` after stopping the child, before each give-up (`RESTART_LIMIT`, `waitPortFree`, lock-busy), and after `preflight` before spawning a replacement. A displaced supervisor whose `server.json` no longer names its child never writes `gaveUp` to `restarts.json`, including when a replacement server holds the port.
+- **Local transient failures at the turn limit follow retry caps, budget checks, and backoff (`src/subagents/coordinator.ts`).** `transientAtLimit` now classifies failures with `attempt - budgetContinuations`, requires `remainingRunBudgetMs >= delayMs + MIN_RESUME_BUDGET_MS`, and awaits `abortableDelay` before continuing.
+- **Click-to-expand keeps the owed probe for a still-pending click (`src/tui/main-screen-clicks.ts`).** `expireOwed` no longer drops the owed cursor-position entry while its click is still pending.
+- **Local budget floor notes report only raised axes (`src/subagents/local-budget.ts`).** `budgetFloorNote` now includes an axis only when `applied > asked`, so a resume clamp below the asked value is never reported as a raised floor.
+- **Backend error log matching handles timestamp-only and level-only prefixes (`src/local/runtime.ts`).** `backendErrorOf` now accepts an optional timestamp and an optional single-letter level independently (rejecting non-`E` levels).
+
 ## 0.49.30 (2026-12-06)
 
-Fixes from the Opus 5.5 review of 0.49.29.
+Fixes from the review of 0.49.29.
 
 - **A backend-error restart no longer gives up while another command holds the lock, and a stop during it is a stop (`src/local/runtime.ts`).** The restart used to wait on the local lock for about 10 s and then record a false `restart refused (lock-busy)`. A `local stop` that arrived meanwhile was recorded as a backend error. The restart now polls the lock without blocking, for up to 5 minutes. It ends as a stop as soon as one is asked for, so it cannot deadlock with `local stop`, which holds the lock while it waits for the supervisor. A failure during a stop is also reported as a stop.
 - **Only llama.cpp's own diagnostic lines trigger a restart (`src/local/runtime.ts`).** The match used to apply anywhere in a log line, so a logged prompt or request dump that quoted `kIOGPUCommandBufferCallbackError`, `backend is in error state` or `decode() failed` could restart the server. Now a line counts only when its message (after the `10.52.188.338 E ` timestamp and level; at error level only) starts with a known shape: `error: … (…:kIOGPUCommandBufferCallbackError…)`, `ggml_metal_…: backend is in error state …`, or `srv|slot update_slots: … decode() failed: Compute error.`

@@ -15,6 +15,7 @@ import {
   isClickExpandEnabled,
   lineIndexForClick,
   parseSgrMouse,
+  type ClickBridge,
   type ClickTui,
 } from "../src/tui/main-screen-clicks.ts";
 import { stripAnsi } from "../src/tui/format.ts";
@@ -72,7 +73,17 @@ describe("ctrl+o hint only on the live burst", () => {
 });
 
 describe("main-screen click-to-expand bridge", () => {
-  afterEach(() => vi.useRealTimers());
+  const bridges: ClickBridge[] = [];
+  const install = (...args: Parameters<typeof installMainScreenClicks>): ClickBridge | undefined => {
+    const bridge = installMainScreenClicks(...args);
+    if (bridge) bridges.push(bridge);
+    return bridge;
+  };
+  afterEach(() => {
+    while (bridges.length) bridges.pop()?.dispose();
+    disposeMainScreenClicks();
+    vi.useRealTimers();
+  });
 
   function fakeTui(lines: number, cursorLine: number) {
     const writes: string[] = [];
@@ -115,7 +126,7 @@ describe("main-screen click-to-expand bridge", () => {
 
   it("turns a left click into a Pi click on the right line and consumes every mouse report", () => {
     const f = fakeTui(100, 80);
-    const bridge = installMainScreenClicks(f.tui as unknown as ClickTui)!;
+    const bridge = install(f.tui as unknown as ClickTui)!;
     expect(f.writes).toContain(ENABLE_CLICK_REPORTING);
     expect(f.send("\x1b[<0;7;10M")).toEqual({ consume: true });
     expect(f.send("\x1b[<0;7;10m")).toEqual({ consume: true });
@@ -144,7 +155,7 @@ describe("main-screen click-to-expand bridge", () => {
 
   it("ignores clicks outside the rendered lines", () => {
     const f = fakeTui(10, 9);
-    installMainScreenClicks(f.tui as unknown as ClickTui);
+    install(f.tui as unknown as ClickTui);
     f.send("\x1b[<0;1;1M");
     f.send("\x1b[<0;1;1m");
     f.send("\x1b[40;1R"); // line 9 - 39 < 0
@@ -153,7 +164,7 @@ describe("main-screen click-to-expand bridge", () => {
 
   it("disables reporting whenever the terminal stops and re-enables on start", () => {
     const f = fakeTui(5, 4);
-    const bridge = installMainScreenClicks(f.tui as unknown as ClickTui)!;
+    const bridge = install(f.tui as unknown as ClickTui)!;
     f.writes.length = 0;
     f.tui.terminal.stop();
     expect(f.writes).toEqual([DISABLE_CLICK_REPORTING]);
@@ -168,7 +179,7 @@ describe("main-screen click-to-expand bridge", () => {
   it("does nothing in fullscreen mode, which owns the mouse already", () => {
     const f = fakeTui(5, 4);
     f.tui.mode = "fullscreen";
-    expect(installMainScreenClicks(f.tui as unknown as ClickTui)).toBeUndefined();
+    expect(install(f.tui as unknown as ClickTui)).toBeUndefined();
     expect(f.writes).toEqual([]);
   });
 
@@ -188,7 +199,7 @@ describe("main-screen click-to-expand bridge", () => {
     const notices: string[] = [];
     const debug: string[] = [];
     const f = fakeTui(5, 4);
-    installMainScreenClicks(f.tui as unknown as ClickTui, createClickLog({ ULTRATERM_MOUSE_CLICKS: "1" }, (m) => notices.push(m), (m) => debug.push(m)));
+    install(f.tui as unknown as ClickTui, createClickLog({ ULTRATERM_MOUSE_CLICKS: "1" }, (m) => notices.push(m), (m) => debug.push(m)));
     for (let i = 0; i < 4; i++) { click(f); await expireProbe(); await expireProbe(); }
     expect(notices).toEqual([]);
     expect(debug.join("\n")).toContain("did not answer the cursor position request");
@@ -199,7 +210,7 @@ describe("main-screen click-to-expand bridge", () => {
     vi.useFakeTimers();
     const debug: string[] = [];
     const f = fakeTui(100, 80);
-    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: (m) => debug.push(m), unavailable: (m) => debug.push(m) });
+    install(f.tui as unknown as ClickTui, { debug: (m) => debug.push(m), unavailable: (m) => debug.push(m) });
     click(f, 7, 10);
     expect(f.writes.filter((w) => w === "\x1b[6n")).toHaveLength(1);
     await expireProbe();
@@ -218,7 +229,7 @@ describe("main-screen click-to-expand bridge", () => {
   it("a late reply for the first probe uses the cursor line it was written at, and the retry's reply is only consumed", async () => {
     vi.useFakeTimers();
     const f = fakeTui(100, 80);
-    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
+    install(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
     click(f, 7, 10); // probe 1 at cursor line 80
     f.tui.hardwareCursorRow = 85; // Pi rendered 5 more lines before the retry
     await expireProbe(); // probe 2 at cursor line 85
@@ -234,7 +245,7 @@ describe("main-screen click-to-expand bridge", () => {
   it("a reply owed to an earlier click never dispatches the next one", async () => {
     vi.useFakeTimers();
     const f = fakeTui(100, 80);
-    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
+    install(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
     click(f, 7, 10); // click A, probe at line 80
     f.tui.hardwareCursorRow = 90;
     click(f, 7, 20); // click B replaces A, probe at line 90
@@ -247,17 +258,29 @@ describe("main-screen click-to-expand bridge", () => {
   it("forgets owed replies after a while, so ctrl+F3 (ESC[1;5R) reaches the editor", async () => {
     vi.useFakeTimers();
     const f = fakeTui(5, 4);
-    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
+    install(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
     click(f); await expireProbe(); await expireProbe(); // two probes, never answered
     expect(f.send("\x1b[1;5R")).toEqual({ consume: true }); // within the window it still counts as a late reply
     await vi.advanceTimersByTimeAsync(OWED_REPLY_EXPIRY_MS);
     expect(f.send("\x1b[1;5R")).toBeUndefined();
   });
 
+  it("never expires the owed entry for a still-pending click when the clock jumps past expiry", async () => {
+    // Real setImmediate so the probe stays pending when timers/Date jump past OWED_REPLY_EXPIRY_MS.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const f = fakeTui(100, 80);
+    install(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
+    click(f, 7, 10);
+    vi.advanceTimersByTime(OWED_REPLY_EXPIRY_MS + 1000);
+    expect(f.send("\x1b[40;1R")).toEqual({ consume: true });
+    expect(f.mouse).toEqual([expect.objectContaining({ y: 50 })]);
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
   it("owes nothing once reporting is turned off", async () => {
     vi.useFakeTimers();
     const f = fakeTui(5, 4);
-    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
+    install(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
     click(f); await expireProbe(); await expireProbe();
     click(f); await expireProbe(); await expireProbe(); // degraded: reporting off
     expect(f.writes[f.writes.length - 1]).toBe(DISABLE_CLICK_REPORTING);
@@ -269,7 +292,7 @@ describe("main-screen click-to-expand bridge", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const debug: string[] = [];
     const f = fakeTui(100, 80);
-    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: (m) => debug.push(m), unavailable: (m) => debug.push(m) });
+    install(f.tui as unknown as ClickTui, { debug: (m) => debug.push(m), unavailable: (m) => debug.push(m) });
     click(f, 7, 10);
     // The timer fires late (loop was stalled), but the reply is read before the setImmediate check.
     vi.advanceTimersByTime(CURSOR_REPLY_TIMEOUT_MS + 10);
@@ -284,7 +307,7 @@ describe("main-screen click-to-expand bridge", () => {
     vi.useFakeTimers();
     const f = fakeTui(5, 4);
     const unavailable: string[] = [];
-    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: (m) => unavailable.push(m) });
+    install(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: (m) => unavailable.push(m) });
     click(f); await expireProbe(); await expireProbe();
     expect(unavailable).toEqual([]);
     click(f); await expireProbe(); await expireProbe();
@@ -306,7 +329,7 @@ describe("main-screen click-to-expand bridge", () => {
     const env = { STEAK_PI_CLICK_EXPAND: "1" };
     for (let n = 0; n < 2; n++) {
       const f = fakeTui(5, 4);
-      installMainScreenClicks(f.tui as unknown as ClickTui, createClickLog(env, (m) => notices.push(m), () => {}));
+      install(f.tui as unknown as ClickTui, createClickLog(env, (m) => notices.push(m), () => {}));
       for (let i = 0; i < 3; i++) { click(f); await expireProbe(); await expireProbe(); }
     }
     expect(notices).toHaveLength(1);

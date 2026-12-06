@@ -15,6 +15,7 @@ import {
 } from "../src/subagents/policy.ts";
 import { renderSubagentResult } from "../src/subagents/render.ts";
 import { clampResumeBudget } from "../src/subagents/local-budget.ts";
+import { MIN_RESUME_BUDGET_MS } from "../src/subagents/auto-resume.ts";
 import { USAP_VERSION, emptyUsage, type RunRecord, type UsageTotals, type WorkerResult } from "../src/subagents/types.ts";
 
 const LOCAL = "local/my-model";
@@ -83,6 +84,37 @@ describe("local route budget floors", () => {
     clampResumeBudget(old, { maxTurns: 16, timeoutMs: 900_000 });
     expect(old).toMatchObject({ maxTurns: 16, timeoutMs: 900_000 });
     expect(old.budgetFloor).toBeUndefined();
+  });
+
+  it("budgetFloorNote reports only axes where applied exceeds asked (mixed-axis clamp)", () => {
+    // Resume asked maxTurns=120 (clamped down to 64 < asked) and timeoutMs=600_000 (raised to 30 min > asked).
+    const turnsClamped = dispatch(LOCAL, { maxTurns: 120, timeoutMs: 600_000 });
+    clampResumeBudget(turnsClamped, { maxTurns: 64, timeoutMs: 30 * 60_000 });
+    expect(turnsClamped.budgetFloor).toMatchObject({
+      maxTurns: { asked: 120, applied: 64 },
+      timeoutMs: { asked: 600_000, applied: 30 * 60_000 },
+    });
+    const note1 = budgetFloorNote(turnsClamped.budgetFloor);
+    expect(note1).toContain("timeoutMs 600000 -> 1800000 (30 min)");
+    expect(note1).not.toContain("maxTurns");
+
+    // Symmetric: maxTurns raised above asked, timeoutMs clamped below asked.
+    const timeClamped = dispatch(LOCAL, { maxTurns: 16, timeoutMs: 90 * 60_000 });
+    clampResumeBudget(timeClamped, { maxTurns: 48, timeoutMs: 30 * 60_000 });
+    expect(timeClamped.budgetFloor).toMatchObject({
+      maxTurns: { asked: 16, applied: 48 },
+      timeoutMs: { asked: 90 * 60_000, applied: 30 * 60_000 },
+    });
+    const note2 = budgetFloorNote(timeClamped.budgetFloor);
+    expect(note2).toContain("maxTurns 16 -> 48");
+    expect(note2).not.toContain("timeoutMs");
+
+    // Neither axis raised -> empty note.
+    expect(budgetFloorNote({
+      reason: "test",
+      maxTurns: { asked: 64, applied: 48 },
+      timeoutMs: { asked: 1000, applied: 1000 },
+    })).toBe("");
   });
 
   it("leaves hosted routes untouched", () => {
@@ -162,7 +194,8 @@ describe("local route continuation after a budget stop", () => {
     await coordinator.shutdown();
   });
 
-  it("a transient failure on the turn that used the last of the allowance continues like a turn-budget stop", async () => {
+  it("a transient failure on the turn that used the last of the allowance continues after backoff like a turn-budget stop", async () => {
+    vi.useFakeTimers();
     const budgets: number[] = [];
     const coordinator = new Coordinator(async ({ run, onProgress }) => {
       const budget = workerTurnBudget(run);
@@ -172,12 +205,97 @@ describe("local route continuation after a budget stop", () => {
       return { state: "done", output: "finished", turns: 2, usage: usage(2) };
     }, { scheduler: new Scheduler(1), machineSlots: new NoopSlots() });
     coordinator.start(runRecord("local-transient-limit", LOCAL, 4, 30 * 60_000));
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(budgets).toEqual([4]); // still waiting out the 10 s network-drop backoff
+    await vi.advanceTimersByTimeAsync(1);
     const settled = await coordinator.wait("local-transient-limit", "all");
     expect(budgets).toEqual([4, 4]);
     expect(settled.tasks[0].state).toBe("done");
     expect(settled.tasks[0].continuations).toBe(1);
     expect(settled.tasks[0].continuationReasons).toEqual(["turn_budget after 4 turns"]);
     expect(settled.tasks[0].autoResumes).toBeUndefined();
+    await coordinator.shutdown();
+  });
+
+  it("transientAtLimit scales backoff with prior transient attempts and stops once MAX_AUTO_RESUMES is reached", async () => {
+    // 1) One prior transient auto-resume -> transientAtLimit uses attempt 1's 30 s delay, not attempt 0's 10 s.
+    vi.useFakeTimers();
+    const budgets: number[] = [];
+    const coordinator = new Coordinator(async ({ run, onProgress }) => {
+      const budget = workerTurnBudget(run);
+      budgets.push(budget);
+      onProgress({ sessionFile: "/tmp/local-worker.jsonl" });
+      if (budgets.length === 1) return { state: "failed", output: "partial", turns: 2, usage: usage(2), error: "Connection error." };
+      if (budgets.length === 2) return { state: "failed", output: "partial", turns: budget, usage: usage(budget), error: "Connection error." };
+      return { state: "done", output: "finished", turns: 1, usage: usage(1) };
+    }, { scheduler: new Scheduler(1), machineSlots: new NoopSlots() });
+    coordinator.start(runRecord("local-transient-backoff", LOCAL, 4, 30 * 60_000));
+    await vi.advanceTimersByTimeAsync(10_000); // first auto-resume completes, hits transientAtLimit on attempt 1
+    expect(budgets).toEqual([4, 2]);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(budgets).toEqual([4, 2]); // still waiting out attempt 1's 30 s delay
+    await vi.advanceTimersByTimeAsync(1);
+    const settled = await coordinator.wait("local-transient-backoff", "all");
+    expect(budgets).toEqual([4, 2, 4]);
+    expect(settled.tasks[0].state).toBe("done");
+    expect(settled.tasks[0].autoResumes).toHaveLength(1);
+    expect(settled.tasks[0].continuations).toBe(1);
+    await coordinator.shutdown();
+
+    // 2) Two prior transient auto-resumes -> attempt - budgetContinuations === MAX_AUTO_RESUMES, so transientAtLimit does not continue.
+    const exhaustedBudgets: number[] = [];
+    const exhausted = new Coordinator(async ({ run, onProgress }) => {
+      const budget = workerTurnBudget(run);
+      exhaustedBudgets.push(budget);
+      onProgress({ sessionFile: "/tmp/local-worker.jsonl" });
+      if (exhaustedBudgets.length < 3) return { state: "failed", output: "partial", turns: 1, usage: usage(1), error: "Connection error." };
+      return { state: "failed", output: "partial", turns: budget, usage: usage(budget), error: "Connection error." };
+    }, { scheduler: new Scheduler(1), machineSlots: new NoopSlots() });
+    exhausted.start(runRecord("local-transient-cap", LOCAL, 4, 30 * 60_000));
+    await vi.advanceTimersByTimeAsync(10_000 + 30_000);
+    const failed = await exhausted.wait("local-transient-cap", "all");
+    expect(exhaustedBudgets).toEqual([4, 3, 2]);
+    expect(failed.tasks[0].state).toBe("failed");
+    expect(failed.tasks[0].autoResumes).toHaveLength(2);
+    expect(failed.tasks[0].continuations).toBeUndefined();
+    await exhausted.shutdown();
+  });
+
+  it("transientAtLimit requires remainingRunBudgetMs >= delayMs + MIN_RESUME_BUDGET_MS", async () => {
+    const budgets: number[] = [];
+    const coordinator = new Coordinator(async ({ run, onProgress }) => {
+      const budget = workerTurnBudget(run);
+      budgets.push(budget);
+      onProgress({ sessionFile: "/tmp/local-worker.jsonl" });
+      return { state: "failed", output: "partial", turns: budget, usage: usage(budget), error: "Connection error." };
+    }, { scheduler: new Scheduler(1), machineSlots: new NoopSlots() });
+    // Enough for MIN_RESUME_BUDGET_MS alone, but short of delayMs (10 s) + MIN_RESUME_BUDGET_MS.
+    coordinator.start(runRecord("local-transient-tight", LOCAL, 4, MIN_RESUME_BUDGET_MS + 5_000));
+    const settled = await coordinator.wait("local-transient-tight", "all");
+    expect(budgets).toEqual([4]);
+    expect(settled.tasks[0].state).toBe("failed");
+    expect(settled.tasks[0].continuations).toBeUndefined();
+    expect(settled.tasks[0].error).toMatch(/exhausted the 4-turn limit; automatic resume refused after Connection error/);
+    await coordinator.shutdown();
+  });
+
+  it("cancelling during transientAtLimit backoff stops without starting the continuation", async () => {
+    vi.useFakeTimers();
+    const budgets: number[] = [];
+    const coordinator = new Coordinator(async ({ run, onProgress }) => {
+      const budget = workerTurnBudget(run);
+      budgets.push(budget);
+      onProgress({ sessionFile: "/tmp/local-worker.jsonl" });
+      return { state: "failed", output: "partial", turns: budget, usage: usage(budget), error: "Connection error." };
+    }, { scheduler: new Scheduler(1), machineSlots: new NoopSlots() });
+    coordinator.start(runRecord("local-transient-abort", LOCAL, 4, 30 * 60_000));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(budgets).toEqual([4]);
+    coordinator.cancel("local-transient-abort");
+    const settled = await coordinator.wait("local-transient-abort", "all");
+    expect(budgets).toEqual([4]);
+    expect(settled.tasks[0].state).toBe("aborted");
+    expect(settled.tasks[0].continuations).toBeUndefined();
     await coordinator.shutdown();
   });
 

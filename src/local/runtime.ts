@@ -585,15 +585,15 @@ function saveRestarts(deps: Deps, file: RestartFile): void {
  * buffer) or "backend is in error state" (llama.cpp refusing every graph after one) are fatal at once; `decode() failed:
  * Compute error` only counts when it repeats. Lines the supervisor itself wrote are never matched.
  *
- * Only llama.cpp's own diagnostic line shapes count, matched from the start of the message (after the optional
- * `10.52.188.338 E ` timestamp and level; with a level, only `E`): a request or prompt dump that merely contains one of these
- * strings (a user pasting a log, say) never restarts the server.
+ * Only llama.cpp's own diagnostic line shapes count, matched from the start of the message (after an optional
+ * `10.52.188.338 ` timestamp and/or optional single-letter level; with a level, only `E`): a request or prompt dump that merely
+ * contains one of these strings (a user pasting a log, say) never restarts the server.
  */
 export function backendErrorOf(line: string): { cause: string; fatal: boolean } | undefined {
   if (line.startsWith("supervisor:")) return undefined;
-  const prefixed = /^\d+\.\d+\.\d+\.\d+ ([A-Z]) (.*)$/.exec(line);
-  if (prefixed && prefixed[1] !== "E") return undefined;
-  const message = (prefixed ? prefixed[2] : line).trimEnd();
+  const prefixed = /^(?:\d+\.\d+\.\d+\.\d+ )?(?:([A-Z]) )?(.*)$/.exec(line)!;
+  if (prefixed[1] && prefixed[1] !== "E") return undefined;
+  const message = prefixed[2].trimEnd();
   const buffer = /^(?:error|ggml_metal_\w+: error): [^{}"]*\((?:[0-9A-Fa-f]+:)?(kIOGPUCommandBufferCallbackError\w*)\)$/.exec(message);
   if (buffer) return { cause: `Metal command buffer failed: ${buffer[1]}`, fatal: true };
   if (/^ggml_metal_\w+: backend is in error state\b[^{}"]*$/.test(message)) return { cause: "Metal backend in error state", fatal: true };
@@ -693,17 +693,30 @@ async function restartServer(deps: Deps, profile: LaunchProfile, binary: string,
   const now = deps.now();
   const file = readRestarts(deps);
   const recent = file.history.filter((entry) => now - entry.at < RESTART_WINDOW_MS);
+  const ownsRecord = (): ServerRecord | undefined => {
+    const record = readJson<ServerRecord>(serverPath(deps));
+    return record?.id === profile.id && record.serverPid === child.pid ? record : undefined;
+  };
+  const displaced = (): Restart => {
+    note(deps, `supervisor: backend error (${cause}); not restarting: server.json no longer names this server`);
+    return { stop: "signal", cause: `${cause}; not restarted: server.json no longer names this server` };
+  };
   const giveUp = (detail: string): Restart => {
+    if (asked()) return { stop: "signal" };
+    if (!ownsRecord()) return displaced();
     saveRestarts(deps, { ...file, gaveUp: { at: deps.now(), cause, detail } });
     note(deps, `supervisor: backend error (${cause}); not restarting: ${detail}`);
     return { stop: "backend-error", cause: `${cause}; ${detail}` };
   };
   if (recent.length >= RESTART_LIMIT) {
     await stopChild(deps, child);
+    if (asked()) return { stop: "signal" };
     return giveUp(`restart limit reached (${recent.length} in the last ${Math.round(RESTART_WINDOW_MS / 60_000)} min)`);
   }
   note(deps, `supervisor: backend error (${cause}); restarting`);
   await stopChild(deps, child);
+  if (asked()) return { stop: "signal" };
+  if (!ownsRecord()) return displaced();
   if (!(await waitPortFree(deps, profile.port))) return giveUp(`port ${profile.port} still held after stopping the server`);
   if (asked()) return { stop: "signal" };
   // The lock is polled without blocking, so a stop asked for meanwhile ends the restart at once: `stop` holds the lock while
@@ -719,14 +732,13 @@ async function restartServer(deps: Deps, profile: LaunchProfile, binary: string,
   try {
     if (asked()) return { stop: "signal" };
     // The record must still name this server: a stop or another start that ran while this one waited owns the slot now.
-    const record = readJson<ServerRecord>(serverPath(deps));
-    if (record?.id !== profile.id || record.serverPid !== child.pid) {
-      note(deps, `supervisor: backend error (${cause}); not restarting: server.json no longer names this server`);
-      return { stop: "signal", cause: `${cause}; not restarted: server.json no longer names this server` };
-    }
+    const record = ownsRecord();
+    if (!record) return displaced();
     const ranAt = record.ctx ?? profile.ctx;
     const askedCtx = record.askedCtx ?? profile.ctx;
     const admitted = await preflight(deps, { ...profile, ctx: Math.min(ranAt, profile.ctx) }, undefined);
+    if (asked()) return { stop: "signal" };
+    if (!ownsRecord()) return displaced();
     const next = track(deps.spawnServer(binary, serverArgs(profile, admitted.ctx), logPath(deps)));
     const restarts = recent.length + 1;
     saveRestarts(deps, { ...file, history: [...file.history, { at: deps.now(), cause, ctx: admitted.ctx, askedCtx }] });

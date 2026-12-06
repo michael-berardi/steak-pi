@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { backendErrorOf, BackendWatch, ensure, estimateStart, pidHolder, readRestarts, RESTART_LIMIT, RESTART_LOCK_WAIT_MS, RESTART_WINDOW_MS, status, stop, supervise, type Deps, type LeaseFile, type ServerRecord } from "../src/local/runtime.ts";
+import { KV_BYTES_PER_ELEMENT, KV_ELEMENT_BYTES } from "../src/local/hardware.ts";
 import { restartLines } from "../src/local/cli.ts";
 import { readJson, readProfile, tryLockSync, writeAtomic } from "../src/local/store.ts";
 import { fakeMachine, seedProfile, tempDir, type Fake } from "./helpers/local-fixture.ts";
@@ -230,6 +231,26 @@ describe("only llama.cpp's own diagnostic lines count", () => {
     expect(backendErrorOf(REAL.status)).toBeUndefined();
   });
 
+  it("matches timestamp-only and level-only prefixes independently, and still rejects non-error levels", () => {
+    const bare = {
+      buffer: REAL.buffer.slice(16),
+      errorState: REAL.errorState.slice(16),
+      decode: REAL.decode.slice(16),
+    };
+    // Timestamp only (no level).
+    expect(backendErrorOf(`10.52.188.338 ${bare.buffer}`)).toEqual({ cause: "Metal command buffer failed: kIOGPUCommandBufferCallbackErrorOutOfMemory", fatal: true });
+    expect(backendErrorOf(`10.52.200.748 ${bare.errorState}`)).toEqual({ cause: "Metal backend in error state", fatal: true });
+    expect(backendErrorOf(`10.52.204.047 ${bare.decode}`)).toEqual({ cause: "repeated decode() failed: Compute error", fatal: false });
+    // Level only (no timestamp).
+    expect(backendErrorOf(`E ${bare.buffer}`)).toEqual({ cause: "Metal command buffer failed: kIOGPUCommandBufferCallbackErrorOutOfMemory", fatal: true });
+    expect(backendErrorOf(`E ${bare.errorState}`)).toEqual({ cause: "Metal backend in error state", fatal: true });
+    expect(backendErrorOf(`E ${bare.decode}`)).toEqual({ cause: "repeated decode() failed: Compute error", fatal: false });
+    // Non-error level without a timestamp is rejected.
+    expect(backendErrorOf(`I ${bare.buffer}`)).toBeUndefined();
+    expect(backendErrorOf(`W ${bare.errorState}`)).toBeUndefined();
+    expect(backendErrorOf(`D ${bare.decode}`)).toBeUndefined();
+  });
+
   it("a prompt or request dump that quotes those strings never triggers a restart", () => {
     const prompts = [
       `10.53.001.000 I srv  log_server_r: request:  {"messages":[{"role":"user","content":"why does my log say ${REAL.buffer} and backend is in error state?"}]}`,
@@ -375,6 +396,183 @@ describe("the restart only acts on its own record", () => {
     expect(result.cause).toMatch(/server\.json no longer names this server/);
     expect(world.spawned).toHaveLength(1);
     expect(record(world)).toEqual(other);
+    expect(readRestarts(world.fake.deps).gaveUp).toBeUndefined();
+  });
+
+  it("never writes gaveUp when displaced by a replacement that holds the port (portTaken=true)", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    let other: ServerRecord | undefined;
+    // Simulate displacement arriving mid-waitPortFree while the replacement already holds the port.
+    let portChecks = 0;
+    const origPortFree = world.fake.deps.portFree;
+    world.fake.deps.portFree = async (port) => {
+      portChecks += 1;
+      if (portChecks === 2 && !other) {
+        other = { ...record(world)!, serverPid: 9999, serverStart: "start-9999", supervisorPid: 9998 };
+        writeAtomic(join(world.dir, "server.json"), `${JSON.stringify(other)}\n`);
+      }
+      return origPortFree(port);
+    };
+    onTick(world, (tick) => {
+      if (tick === 2) {
+        world.fake.state.portTaken = true;
+        world.write(REAL.errorState);
+      }
+    });
+    const result = await supervise(world.fake.deps, "model-a");
+    expect(result.reason).toBe("signal");
+    expect(result.cause).toMatch(/server\.json no longer names this server/);
+    expect(world.spawned).toHaveLength(1);
+    expect(record(world)).toEqual(other);
+    expect(readRestarts(world.fake.deps).gaveUp).toBeUndefined();
+  });
+
+  it("never writes gaveUp when displaced at the restart limit", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    writeFileSync(
+      join(world.dir, "restarts.json"),
+      JSON.stringify({ history: Array.from({ length: RESTART_LIMIT }, (_, i) => ({ at: world.fake.clock.t - (i + 1) * 1000, cause: "Metal backend in error state" })) }),
+    );
+    let other: ServerRecord | undefined;
+    onTick(world, (tick) => {
+      if (tick === 2) {
+        other = { ...record(world)!, serverPid: 9999, serverStart: "start-9999", supervisorPid: 9998 };
+        writeAtomic(join(world.dir, "server.json"), `${JSON.stringify(other)}\n`);
+        world.write(REAL.errorState);
+      }
+    });
+    const result = await supervise(world.fake.deps, "model-a");
+    expect(result.reason).toBe("signal");
+    expect(result.cause).toMatch(/server\.json no longer names this server/);
+    expect(world.spawned).toHaveLength(1);
+    expect(record(world)).toEqual(other);
+    expect(readRestarts(world.fake.deps).gaveUp).toBeUndefined();
+  });
+
+  it("a stop asked during stopChild, waitPortFree, or preflight ends as a signal without spawning or writing gaveUp", async () => {
+    // 1) Stop asked during stopChild at RESTART_LIMIT.
+    {
+      const world = setup();
+      world.fake.alive.add(301);
+      world.fake.state.healthy = true;
+      await ensure(world.fake.deps, "model-a", pidHolder(301));
+      writeFileSync(
+        join(world.dir, "restarts.json"),
+        JSON.stringify({ history: Array.from({ length: RESTART_LIMIT }, (_, i) => ({ at: world.fake.clock.t - (i + 1) * 1000, cause: "Metal backend in error state" })) }),
+      );
+      let finish!: () => void;
+      const stopRequested = new Promise<void>((resolve) => { finish = resolve; });
+      const origSignal = world.fake.deps.signal;
+      world.fake.deps.signal = (pid, name, group) => { finish(); origSignal(pid, name, group); };
+      onTick(world, (tick) => { if (tick === 2) world.write(REAL.errorState); });
+      const result = await supervise(world.fake.deps, "model-a", stopRequested);
+      expect(result).toMatchObject({ reason: "signal" });
+      expect(result.cause).toBeUndefined();
+      expect(readRestarts(world.fake.deps).gaveUp).toBeUndefined();
+    }
+
+    // 2) Stop asked during waitPortFree (portTaken=true) before giveUp.
+    {
+      const world = setup();
+      world.fake.alive.add(301);
+      world.fake.state.healthy = true;
+      await ensure(world.fake.deps, "model-a", pidHolder(301));
+      let finish!: () => void;
+      const stopRequested = new Promise<void>((resolve) => { finish = resolve; });
+      let portChecks = 0;
+      world.fake.deps.portFree = async () => {
+        portChecks += 1;
+        if (portChecks === 2) finish();
+        return false;
+      };
+      onTick(world, (tick) => { if (tick === 2) { world.fake.state.portTaken = true; world.write(REAL.errorState); } });
+      const result = await supervise(world.fake.deps, "model-a", stopRequested);
+      expect(result).toMatchObject({ reason: "signal" });
+      expect(result.cause).toBeUndefined();
+      expect(world.spawned).toHaveLength(1);
+      expect(readRestarts(world.fake.deps).gaveUp).toBeUndefined();
+    }
+
+    // 3) Stop asked during await preflight before spawnServer.
+    {
+      const world = setup();
+      world.fake.alive.add(301);
+      world.fake.state.healthy = true;
+      await ensure(world.fake.deps, "model-a", pidHolder(301));
+      let finish!: () => void;
+      const stopRequested = new Promise<void>((resolve) => { finish = resolve; });
+      // waitPortFree calls portFree first (call 1); preflight calls portFree next (call 2).
+      let portChecks = 0;
+      world.fake.deps.portFree = async () => {
+        portChecks += 1;
+        if (portChecks === 2) finish();
+        return true;
+      };
+      onTick(world, (tick) => { if (tick === 2) world.write(REAL.errorState); });
+      const result = await supervise(world.fake.deps, "model-a", stopRequested);
+      expect(result).toMatchObject({ reason: "signal" });
+      expect(result.cause).toBeUndefined();
+      expect(world.spawned).toHaveLength(1);
+      expect(readRestarts(world.fake.deps)).toEqual({ history: [] });
+    }
+
+    // 4) Stop asked during stopChild on a normal restart ends before waitPortFree/lock/spawn.
+    {
+      const world = setup();
+      world.fake.alive.add(301);
+      world.fake.state.healthy = true;
+      await ensure(world.fake.deps, "model-a", pidHolder(301));
+      let finish!: () => void;
+      const stopRequested = new Promise<void>((resolve) => { finish = resolve; });
+      let portChecksDuringRestart = 0;
+      const origSignal = world.fake.deps.signal;
+      let restartStarted = false;
+      world.fake.deps.signal = (pid, name, group) => {
+        if (restartStarted) finish();
+        origSignal(pid, name, group);
+      };
+      world.fake.deps.portFree = async () => {
+        if (restartStarted) portChecksDuringRestart += 1;
+        return false;
+      };
+      onTick(world, (tick) => { if (tick === 2) { restartStarted = true; world.fake.state.portTaken = true; world.write(REAL.errorState); } });
+      const result = await supervise(world.fake.deps, "model-a", stopRequested);
+      expect(result).toMatchObject({ reason: "signal" });
+      expect(result.cause).toBeUndefined();
+      expect(world.spawned).toHaveLength(1);
+      expect(readRestarts(world.fake.deps).gaveUp).toBeUndefined();
+      // Only supervise's final waitPortFree ran, not restartServer's (no gaveUp).
+      expect(portChecksDuringRestart).toBeGreaterThan(0);
+    }
+  });
+
+  it("never writes gaveUp when displaced while waiting on a busy lock", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    let unlock: (() => void) | undefined;
+    let other: ServerRecord | undefined;
+    onTick(world, (tick) => {
+      if (tick === 2) { world.write(REAL.errorState); unlock = tryLockSync(world.dir); }
+      if (tick === 10 && !other) {
+        other = { ...record(world)!, serverPid: 9999, serverStart: "start-9999", supervisorPid: 9998 };
+        writeAtomic(join(world.dir, "server.json"), `${JSON.stringify(other)}\n`);
+      }
+    });
+    const result = await supervise(world.fake.deps, "model-a");
+    unlock?.();
+    expect(result.reason).toBe("signal");
+    expect(result.cause).toMatch(/server\.json no longer names this server/);
+    expect(world.spawned).toHaveLength(1);
+    expect(record(world)).toEqual(other);
+    expect(readRestarts(world.fake.deps).gaveUp).toBeUndefined();
   });
 
   it("keeps the last give-up when a later restart is saved", async () => {
@@ -395,13 +593,35 @@ describe("the restart only acts on its own record", () => {
 });
 
 describe("the fallback size follows the KV cache types", () => {
-  it("an unreadable model at f16 KV needs more than at q8_0, and q4_0 less", () => {
+  it("scales an unreadable model's KV exactly for symmetric and asymmetric cache types", () => {
     const world = setup();
     const profile = readProfile(world.dir, "model-a")!;
-    const at = (type: string) => estimateStart({ ...profile, extraArgs: ["-ctk", type, "-ctv", type] }).total;
-    const q8 = estimateStart(profile).total;
-    expect(at("q8_0")).toBe(q8);
-    expect(at("f16")).toBeGreaterThan(q8);
-    expect(at("q4_0")).toBeLessThan(q8);
+    const need = (ctk: string, ctv: string) => estimateStart({ ...profile, extraArgs: ["-ctk", ctk, "-ctv", ctv] });
+    const expectedCell = (ctk: string, ctv: string) =>
+      Math.ceil(profile.kvBytesPerToken * Math.max(KV_ELEMENT_BYTES[ctk]!, KV_ELEMENT_BYTES[ctv]!) / KV_BYTES_PER_ELEMENT);
+    const q8 = estimateStart(profile);
+    expect(q8.kvCellBytes).toBe(profile.kvBytesPerToken);
+    expect(q8.kv).toBe(profile.ctx * profile.kvBytesPerToken);
+
+    for (const [ctk, ctv] of [
+      ["q8_0", "q8_0"],
+      ["f16", "f16"],
+      ["q4_0", "q4_0"],
+      ["f16", "q4_0"],
+      ["q4_0", "f16"],
+      ["q8_0", "q4_0"],
+      ["q4_0", "q8_0"],
+    ] as const) {
+      const got = need(ctk, ctv);
+      const cell = expectedCell(ctk, ctv);
+      expect(got.kvCellBytes, `${ctk}/${ctv}`).toBe(cell);
+      expect(got.kv, `${ctk}/${ctv}`).toBe(profile.ctx * cell);
+      expect(got.total - q8.total, `${ctk}/${ctv}`).toBe(got.kv - q8.kv);
+    }
+
+    expect(need("f16", "q4_0").total).toBe(need("f16", "f16").total);
+    expect(need("q4_0", "f16").total).toBe(need("f16", "f16").total);
+    expect(need("q8_0", "q4_0").total).toBe(q8.total);
+    expect(need("q4_0", "q8_0").total).toBe(q8.total);
   });
 });

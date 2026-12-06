@@ -199,7 +199,7 @@ export function installMainScreenClicks(tui: ClickTui, log?: ClickLog): ClickBri
   let owed: Array<{ click: PendingClick; cursorLine: number; at: number }> = [];
   const expireOwed = () => {
     const now = Date.now();
-    owed = owed.filter((entry) => now - entry.at < OWED_REPLY_EXPIRY_MS);
+    owed = owed.filter((entry) => entry.click === pending || now - entry.at < OWED_REPLY_EXPIRY_MS);
   };
   let unansweredClicks = 0;
 

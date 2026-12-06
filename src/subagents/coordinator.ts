@@ -823,15 +823,31 @@ export class SubagentCoordinator {
               continue;
             }
             const hasSession = Boolean(task.sessionFile || task.claudeSessionId || task.dshSessionId);
+            const transient = result.state === "failed" ? transientFailure(result.error, attempt - budgetContinuations) : undefined;
+            const isTurnBudget = result.state === "failed" && partialReasonOf(result.state, result.error, true) === "turn_budget";
             // A transient failure (a dropped connection, a 5xx) on the turn that used the last of the allowance is a turn-budget
-            // stop too: on a local route it continues the session like one instead of ending as a refused auto-resume.
-            const transientAtLimit = result.state === "failed" && safeTurns(result.turns, 0) >= turnAllowance
-              && transientFailure(result.error, 0) !== undefined;
-            if (localRoute && result.state === "failed" && (partialReasonOf(result.state, result.error, true) === "turn_budget" || transientAtLimit)
+            // stop too: on a local route it continues the session like one (after the transient backoff) instead of ending as a
+            // refused auto-resume.
+            const transientAtLimit = !isTurnBudget && safeTurns(result.turns, 0) >= turnAllowance ? transient : undefined;
+            const continueDelayMs = transientAtLimit?.delayMs ?? 0;
+            if (localRoute && result.state === "failed" && (isTurnBudget || transientAtLimit)
               && (task.continuations ?? 0) < MAX_LOCAL_CONTINUATIONS && hasSession
               && !isTerminal(task.state) && !taskRuntime.stopState && !taskRuntime.controller.signal.aborted
-              && this.remainingRunBudgetMs(runtime) >= MIN_RESUME_BUDGET_MS) {
+              && this.remainingRunBudgetMs(runtime) >= continueDelayMs + MIN_RESUME_BUDGET_MS) {
               await result.cleanup;
+              if (transientAtLimit) {
+                task.currentTool = "retry";
+                task.retryDelayMs = transientAtLimit.delayMs;
+                task.lastStep = `continue ${(task.continuations ?? 0) + 1}/${MAX_LOCAL_CONTINUATIONS} after ${transientAtLimit.reason} at turn budget`;
+                this.observe(runtime);
+                if (!(await abortableDelay(transientAtLimit.delayMs, taskRuntime.controller.signal))) {
+                  delete task.currentTool;
+                  delete task.retryDelayMs;
+                  break;
+                }
+                delete task.currentTool;
+                delete task.retryDelayMs;
+              }
               prior.usage = cloneUsage(result.usage);
               prior.turns = safeTurns(result.turns, 0);
               prior.toolErrors = safeTurns(result.toolErrors, 0);
@@ -845,7 +861,6 @@ export class SubagentCoordinator {
               this.observe(runtime);
               continue;
             }
-            const transient = result.state === "failed" ? transientFailure(result.error, attempt - budgetContinuations) : undefined;
             if (transient && safeTurns(result.turns, 0) >= turnAllowance) {
               result = { ...result, error: `Child exhausted the ${turnAllowance}-turn limit; automatic resume refused after ${result.error}` };
               break;

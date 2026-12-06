@@ -51,10 +51,11 @@ export function localBudgetFloor(model: string, maxTurns: number, timeoutMs: num
 export function budgetFloorNote(floor: BudgetFloor | undefined): string {
   if (!floor) return "";
   const parts = [
-    ...(floor.maxTurns.applied !== floor.maxTurns.asked ? [`maxTurns ${floor.maxTurns.asked} -> ${floor.maxTurns.applied}`] : []),
-    ...(floor.timeoutMs.applied !== floor.timeoutMs.asked
+    ...(floor.maxTurns.applied > floor.maxTurns.asked ? [`maxTurns ${floor.maxTurns.asked} -> ${floor.maxTurns.applied}`] : []),
+    ...(floor.timeoutMs.applied > floor.timeoutMs.asked
       ? [`timeoutMs ${floor.timeoutMs.asked} -> ${floor.timeoutMs.applied} (${Math.round(floor.timeoutMs.applied / 60_000)} min)`] : []),
   ];
+  if (parts.length === 0) return "";
   return `Budget floor: ${parts.join(", ")} (${floor.reason}); a worker stopped by its turn or time budget continues its session up to ${MAX_LOCAL_CONTINUATIONS} times.\n`;
 }
 
