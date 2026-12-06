@@ -8,7 +8,10 @@
  * Nothing is installed as a service; everything lives under `~/.pi/agent/local/`.
  *
  * Starts are refused, with a named cause, when a hold is in force (see hold.ts), llama-server is missing, the model file is gone, the disk is above 90%,
- * another model server is running, the port is taken, or free + reclaimable memory cannot hold the model.
+ * another model server is running, the port is taken, or free + reclaimable memory cannot hold the model even at its context
+ * floor. When the profile's context does not fit but a smaller one does, the start steps down by halves (ctx/2, ctx/4 ...)
+ * to the floor (`minCtx`, default 32768) and runs at the largest that fits; the chosen context is recorded in server.json,
+ * logged by the supervisor and named by `status`, `ensure` and `start`.
  * Everything that touches the machine goes through `Deps`, so the rules are testable with a fake clock and server.
  */
 import { execFileSync, spawn } from "node:child_process";
@@ -17,7 +20,7 @@ import { createServer } from "node:net";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { availableMemory, diskUsedPercent, DISK_MAX_PERCENT, gib } from "./hardware.ts";
-import { describeNeed, loadOptions, profileLayout, readDraftLayout, readModelLayout, startNeed, type StartNeed } from "./memory.ts";
+import { chooseContext, DEFAULT_MIN_CTX, describeNeed, loadOptions, profileLayout, readDraftLayout, readModelLayout, startNeed, type StartNeed } from "./memory.ts";
 import { listProfiles, LocalError, readJson, readProfile, withLock, writeAtomic } from "./store.ts";
 import { resolveServer, serverArgs, type LaunchProfile } from "./profile.ts";
 import { resolveLimits } from "./limits.ts";
@@ -38,8 +41,19 @@ const OTHER_SERVERS = /^(?:llama-server|llama-cli|llama-run|ollama|ollama_llama_
 export interface Holder { count: number; pid?: number; pidStart?: string }
 export interface LeaseFile { holders: Record<string, Holder>; idleSince?: number }
 export interface ServerRecord {
-  id: string; port: number; ctx: number; supervisorPid: number; supervisorStart?: string;
+  /** `ctx` is what the server really runs at; `askedCtx` the profile's context when the start had to step down from it. */
+  id: string; port: number; ctx: number; askedCtx?: number; availableBytes?: number; supervisorPid: number; supervisorStart?: string;
   serverPid?: number; serverStart?: string; startedAt: number; log: string;
+}
+
+/** The context a start chose: the server's `-c`, the profile's own context, and the memory the choice was made against. */
+export interface Launch { ctx: number; askedCtx: number; availableBytes: number }
+
+/** `ctx 131072 (asked 262144; memory: 18.9 GiB available)` for a reduced start, `ctx 262144` otherwise. */
+export function ctxText(launch: { ctx: number; askedCtx?: number; availableBytes?: number }): string {
+  const reduced = launch.askedCtx !== undefined && launch.askedCtx > launch.ctx;
+  if (!reduced) return `ctx ${launch.ctx}`;
+  return `ctx ${launch.ctx} (asked ${launch.askedCtx}${launch.availableBytes !== undefined ? `; memory: ${gib(launch.availableBytes)} available` : ""})`;
 }
 
 export interface Deps {
@@ -57,8 +71,11 @@ export interface Deps {
   /** Other model servers on this machine, by executable name (never their command lines). */
   otherServers(exclude: number[]): Array<{ pid: number; name: string }>;
   findServerBinary(): string | undefined;
-  /** Start a detached supervisor; with `adopt` it takes over an already-running server instead of starting one. */
-  spawnSupervisor(id: string, adopt?: { pid: number; start?: string }): number;
+  /**
+   * Start a detached supervisor; with `adopt` it takes over an already-running server instead of starting one, otherwise it
+   * starts llama-server at `launch.ctx` (the profile's own context when no launch is given).
+   */
+  spawnSupervisor(id: string, adopt?: { pid: number; start?: string }, launch?: Launch): number;
   spawnServer(binary: string, args: string[], log: string): { pid: number; exited: Promise<number | null> };
   graceMs: number;
   healthTimeoutMs: number;
@@ -206,21 +223,33 @@ const adapterBytes = (profile: LaunchProfile): number => (profile.adapters ?? []
  * on disk, so a stale profile figure (one shard's size, a KV figure without the indexer cache) cannot mislead the check; a
  * model that cannot be read is sized from the profile, every weight byte counted as resident.
  */
-export function estimateStart(profile: LaunchProfile): StartNeed {
+export function estimateStart(profile: LaunchProfile, ctx = profile.ctx): StartNeed {
   const server = resolveServer(profile);
-  const options = loadOptions(serverArgs(profile), { slots: server.slots, ubatch: server.ubatchSize });
+  const options = loadOptions(serverArgs(profile, ctx), { slots: server.slots, ubatch: server.ubatchSize });
   const measured = profile.source.kind === "file" ? readModelLayout(profile.source.path, options) : undefined;
   const layout = measured
     ? { ...measured, kvCellBytes: Math.max(measured.kvCellBytes, profile.kvBytesPerToken) }
     : profileLayout(profile.modelBytes, profile.kvBytesPerToken);
-  const draft = options.draftPath ? readDraftLayout(options.draftPath, profile.ctx, options) : undefined;
-  return startNeed({ ctx: profile.ctx, layout, ...(draft ? { draft } : {}), adapters: adapterBytes(profile), options });
+  const draft = options.draftPath ? readDraftLayout(options.draftPath, ctx, options) : undefined;
+  return startNeed({ ctx, layout, ...(draft ? { draft } : {}), adapters: adapterBytes(profile), options });
 }
 
-async function preflight(deps: Deps, profile: LaunchProfile, running: ServerRecord | undefined): Promise<{ need: number; free: number }> {
+/** The context floor of an adaptive start: the profile's `minCtx` (default 32768), never above the profile's own context. */
+export function minCtxOf(profile: LaunchProfile): number {
+  const floor = profile.minCtx;
+  if (floor !== undefined && !(typeof floor === "number" && Number.isInteger(floor) && floor >= 1024 && floor <= 4_194_304)) {
+    throw new LocalError("bad-profile", `minCtx must be a whole number of tokens from 1024 to 4194304 (got ${JSON.stringify(floor)})`);
+  }
+  return Math.min(floor ?? DEFAULT_MIN_CTX, profile.ctx);
+}
+
+interface Admission { need: number; free: number; ctx: number; askedCtx: number }
+
+async function preflight(deps: Deps, profile: LaunchProfile, running: ServerRecord | undefined): Promise<Admission> {
   // A profile whose limits or server settings do not validate is refused here, by name, before anything is started.
   resolveLimits(profile);
   resolveServer(profile);
+  const floor = minCtxOf(profile);
   if (!deps.findServerBinary()) refuse("llama-server-missing", `llama-server was not found on PATH; ${INSTALL_HINT}`);
   if (profile.source.kind === "file" && !existsSync(profile.source.path)) refuse("model-missing", `the model file is gone: ${profile.source.path}`);
   for (const adapter of profile.adapters ?? []) if (!existsSync(adapter.path)) refuse("adapter-missing", `the adapter file is gone: ${adapter.path}; add it again with: steak-pi local add <model> --lora <adapter>`);
@@ -233,13 +262,17 @@ async function preflight(deps: Deps, profile: LaunchProfile, running: ServerReco
   // so its port is not a conflict, and its weights and KV cache are memory the start gets back.
   const replacedProfile = running ? readProfile(deps.dir, running.id) : undefined;
   // Only what it holds comes back (weights, KV, buffers); its prompt cache may never have filled, and the margin was never memory.
-  const replacedBytes = replacedProfile ? estimateStart(replacedProfile).held : 0;
+  // At the context it really runs at, which may be below its profile's.
+  const replacedBytes = replacedProfile && running ? estimateStart(replacedProfile, running.ctx).held : 0;
   if (!(running && running.port === profile.port) && !(await deps.portFree(profile.port))) refuse("port-busy", `127.0.0.1:${profile.port} is held by a process Steak Pi did not start`);
-  const estimate = estimateStart(profile);
-  const need = estimate.total;
   const free = deps.availableBytes() + replacedBytes;
-  if (free < need) refuse("insufficient-memory", `starting ${profile.id} needs about ${gib(need)} at ${profile.ctx} tokens [${describeNeed(estimate)}] but only ${gib(free)} is free or reclaimable${replacedBytes ? ` (including ${gib(replacedBytes)} from stopping ${replacedProfile?.id})` : ""}; close something heavy, or lower the context, slots, --ubatch-size or --cache-ram`);
-  return { need, free };
+  // The largest context that fits, stepping down by halves to the floor; the margin and every component stay the same.
+  const choice = chooseContext(profile.ctx, floor, free, (ctx) => estimateStart(profile, ctx));
+  if (!choice.fits) {
+    const stepped = choice.floor < profile.ctx;
+    return refuse("insufficient-memory", `starting ${profile.id} needs about ${gib(choice.atFloor.total)} at ${choice.floor} tokens${stepped ? ` (its context floor; ${gib(choice.atAsked.total)} at the asked ${profile.ctx})` : ""} [${describeNeed(choice.atFloor)}] but only ${gib(free)} is free or reclaimable${replacedBytes ? ` (including ${gib(replacedBytes)} from stopping ${replacedProfile?.id})` : ""}; close something heavy, or lower the context${stepped ? " floor (minCtx)" : ""}, slots, --ubatch-size or --cache-ram`);
+  }
+  return { need: choice.need.total, free, ctx: choice.ctx, askedCtx: profile.ctx };
 }
 
 // ---- tuning ---------------------------------------------------------------------------------------------------------
@@ -301,14 +334,23 @@ export async function beginTuning(deps: Deps, id: string, owner: number): Promis
 
 export type StartPlan =
   | { kind: "attach"; running: ServerRecord }
-  | { kind: "start"; stop?: ServerRecord; need: number; free: number };
+  | ({ kind: "start"; stop?: ServerRecord } & Admission);
+
+/**
+ * Leases on the running server that are not the requester's own manual one. A server that started at a reduced context is
+ * only restarted at a larger one when this is zero: never under a user (a Pi session, a worker, another job).
+ */
+function leasesBesides(deps: Deps, holder: HolderRef): number {
+  const file = prune(deps, readLeases(deps));
+  return Object.entries(file.holders).reduce((sum, [name, entry]) => sum + (name === holder.name && name === MANUAL_HOLDER ? 0 : entry.count), 0);
+}
 
 /**
  * The one decision `ensure` and `check` both make, without changing anything: attach to the server already running for this
  * model, or start it (first stopping an orphan or an idle server of another model). Throws `Refused` with the named cause
  * when a start would not be allowed. Because `ensure` acts on this exact answer, `check` can never disagree with it.
  */
-export async function planStart(deps: Deps, profile: LaunchProfile, lockHeld = false): Promise<StartPlan> {
+export async function planStart(deps: Deps, profile: LaunchProfile, lockHeld = false, holder?: HolderRef): Promise<StartPlan> {
   // A hold comes before everything, an attach included: a server still stopping must not be joined while the model is off.
   const held = startRefusal(deps, lockHeld);
   if (held) refuse(held.code, held.detail);
@@ -318,24 +360,33 @@ export async function planStart(deps: Deps, profile: LaunchProfile, lockHeld = f
   let stop: ServerRecord | undefined;
   if (record && (supervisorUp || serverUp)) {
     // A server without its supervisor is an orphan nothing would ever stop: replace it.
-    if (supervisorUp && record.id === profile.id) return { kind: "attach", running: record };
+    if (supervisorUp && record.id === profile.id) {
+      // Started at a reduced context: with nobody else on it and the memory now there, restart it larger; otherwise keep it.
+      if (holder && record.ctx < profile.ctx && leasesBesides(deps, holder) === 0) {
+        try {
+          const grown = await preflight(deps, profile, record);
+          if (grown.ctx > record.ctx) return { kind: "start", stop: record, ...grown };
+        } catch (error) { if (!(error instanceof Refused)) throw error; }
+      }
+      return { kind: "attach", running: record };
+    }
     if (supervisorUp) {
       const { holders } = peekLeases(deps);
       if (holders > 0) refuse("other-model-running", `${record.id} is running with ${holders} user(s) attached; one model server at a time (stop it with: steak-pi local stop)`);
     }
     stop = record;
   }
-  const { need, free } = await preflight(deps, profile, stop);
-  return { kind: "start", ...(stop ? { stop } : {}), need, free };
+  const admitted = await preflight(deps, profile, stop);
+  return { kind: "start", ...(stop ? { stop } : {}), ...admitted };
 }
 
 /** Read-only: would `ensure` for this model attach, start, or be refused? Takes no lease and starts nothing. */
-export async function check(deps: Deps, id: string): Promise<{ kind: "running"; healthy: boolean } | { kind: "fits"; need: number; free: number }> {
+export async function check(deps: Deps, id: string): Promise<{ kind: "running"; healthy: boolean; ctx: number; askedCtx?: number; availableBytes?: number } | ({ kind: "fits" } & Admission)> {
   const profile = requireProfile(deps, id);
   await reconcile(deps);
   const plan = await planStart(deps, profile);
-  if (plan.kind === "attach") return { kind: "running", healthy: await deps.health(profile.port) };
-  return { kind: "fits", need: plan.need, free: plan.free };
+  if (plan.kind === "attach") return { kind: "running", healthy: await deps.health(profile.port), ctx: plan.running.ctx, ...(plan.running.askedCtx !== undefined ? { askedCtx: plan.running.askedCtx } : {}), ...(plan.running.availableBytes !== undefined ? { availableBytes: plan.running.availableBytes } : {}) };
+  return { kind: "fits", need: plan.need, free: plan.free, ctx: plan.ctx, askedCtx: plan.askedCtx };
 }
 
 function requireProfile(deps: Deps, id: string): LaunchProfile {
@@ -349,7 +400,8 @@ const logTail = (path: string): string => {
   try { return readFileSync(path, "utf8").slice(-400).replace(/\s+/g, " ").trim(); } catch { return ""; }
 };
 
-export interface EnsureResult { started: boolean; baseUrl: string }
+/** `ctx` is the context the server runs at; below `askedCtx` (the profile's) when the start had to step down for memory. */
+export interface EnsureResult { started: boolean; baseUrl: string; ctx: number; askedCtx: number; availableBytes?: number }
 
 /**
  * Take a lease for `id` and make sure its server is up and healthy. Throws `Refused` (or `LocalError`) with a named cause.
@@ -384,22 +436,28 @@ class AttachLost extends Error {
 async function ensureOnce(deps: Deps, id: string, holder: HolderRef): Promise<EnsureResult> {
   const profile = requireProfile(deps, id);
   let started = false;
+  let running: { ctx: number; askedCtx?: number; availableBytes?: number } = { ctx: profile.ctx };
   await withLock(deps.dir, async () => {
     runningServer(deps); // drop a stale record before deciding
     await reconcileLocked(deps); // an orphan is stopped (idle past the grace) or adopted by a new supervisor
-    const plan = await planStart(deps, profile, true);
+    const plan = await planStart(deps, profile, true, holder);
+    let launch: Launch | undefined;
     if (plan.kind === "start") {
+      let admitted: Admission = plan;
       if (plan.stop) {
         await stopRecord(deps, plan.stop);
-        await preflight(deps, profile, undefined); // what the stop freed is now real: the port and memory must hold without the allowance
+        // What the stop freed is now real: the port and memory must hold without the allowance, and the context is chosen again.
+        admitted = await preflight(deps, profile, undefined);
       }
+      launch = { ctx: admitted.ctx, askedCtx: admitted.askedCtx, availableBytes: admitted.free };
+      running = launch;
       started = true;
-    }
+    } else running = plan.running;
     acquireLease(deps, holder);
-    if (started) {
+    if (launch) {
       try {
-        const supervisorPid = deps.spawnSupervisor(profile.id);
-        const record: ServerRecord = { id: profile.id, port: profile.port, ctx: profile.ctx, supervisorPid, supervisorStart: deps.procStart(supervisorPid), startedAt: deps.now(), log: logPath(deps) };
+        const supervisorPid = deps.spawnSupervisor(profile.id, undefined, launch);
+        const record: ServerRecord = { id: profile.id, port: profile.port, ctx: launch.ctx, askedCtx: launch.askedCtx, availableBytes: launch.availableBytes, supervisorPid, supervisorStart: deps.procStart(supervisorPid), startedAt: deps.now(), log: logPath(deps) };
         writeAtomic(serverPath(deps), `${JSON.stringify(record)}\n`);
       } catch (error) { releaseLease(deps, holder); throw error; }
     }
@@ -408,7 +466,7 @@ async function ensureOnce(deps: Deps, id: string, holder: HolderRef): Promise<En
   const deadline = deps.now() + deps.healthTimeoutMs;
   let failure: Refused | undefined;
   while (!failure) {
-    if (await deps.health(profile.port)) return { started, baseUrl };
+    if (await deps.health(profile.port)) return { started, baseUrl, ctx: running.ctx, askedCtx: running.askedCtx ?? profile.ctx, ...(running.availableBytes !== undefined ? { availableBytes: running.availableBytes } : {}) };
     const record = readJson<ServerRecord>(serverPath(deps));
     if (!record || !deps.alive(record.supervisorPid, record.supervisorStart)) failure = new Refused("server-exited", `llama-server stopped while loading ${profile.id}${logTail(logPath(deps)) ? `; log tail: ${logTail(logPath(deps))}` : ""} (full log: ${logPath(deps)})`);
     else if (deps.now() >= deadline) failure = new Refused("health-timeout", `${profile.id} did not report healthy on port ${profile.port} within ${Math.round(deps.healthTimeoutMs / 1000)}s (the model may still be loading or downloading; see ${logPath(deps)})`);
@@ -492,11 +550,11 @@ function adoptServer(deps: Deps, adopt: { pid: number; start?: string }): { pid:
 
 /** Own the llama-server child of `id`: keep it while leases exist, stop it once idle for the grace period (or on SIGTERM),
  * confirm the port is released and remove the record. `stopRequested` resolves when the supervisor is told to stop. */
-export async function supervise(deps: Deps, id: string, stopRequested: Promise<void> = new Promise(() => {}), adopt?: { pid: number; start?: string }): Promise<SuperviseResult> {
+export async function supervise(deps: Deps, id: string, stopRequested: Promise<void> = new Promise(() => {}), adopt?: { pid: number; start?: string }, launch?: Pick<Launch, "ctx">): Promise<SuperviseResult> {
   const profile = readProfile(deps.dir, id);
   const binary = deps.findServerBinary();
   if (!profile || !binary) throw new LocalError(profile ? "llama-server-missing" : "unknown-model", profile ? `llama-server was not found on PATH; ${INSTALL_HINT}` : `no local model "${id}"`);
-  const child = adopt ? adoptServer(deps, adopt) : deps.spawnServer(binary, serverArgs(profile), logPath(deps));
+  const child = adopt ? adoptServer(deps, adopt) : deps.spawnServer(binary, serverArgs(profile, launch?.ctx ?? profile.ctx), logPath(deps));
   let exited = false;
   void child.exited.then(() => { exited = true; });
   let asked = false;
@@ -531,6 +589,20 @@ export async function supervise(deps: Deps, id: string, stopRequested: Promise<v
 }
 
 // ---- the real machine -------------------------------------------------------------------------------------------------
+
+/** How `spawnSupervisor` hands the supervisor what to do: adopt a running server, or start one at a chosen context. */
+export const ADOPT_PID_ENV = "STEAK_PI_ADOPT_PID";
+export const ADOPT_START_ENV = "STEAK_PI_ADOPT_START";
+export const LAUNCH_ENV = { ctx: "STEAK_PI_LOCAL_CTX", askedCtx: "STEAK_PI_LOCAL_ASKED_CTX", availableBytes: "STEAK_PI_LOCAL_AVAILABLE_BYTES" } as const;
+
+/** The launch a supervisor was started with, read back from its environment; undefined when none (or a malformed one). */
+export function launchFromEnv(env: NodeJS.ProcessEnv): Launch | undefined {
+  const ctx = Number(env[LAUNCH_ENV.ctx]);
+  if (!Number.isInteger(ctx) || ctx <= 0) return undefined;
+  const asked = Number(env[LAUNCH_ENV.askedCtx]);
+  const available = Number(env[LAUNCH_ENV.availableBytes]);
+  return { ctx, askedCtx: Number.isInteger(asked) && asked > 0 ? asked : ctx, availableBytes: Number.isFinite(available) && available >= 0 ? available : 0 };
+}
 
 // A referenced timer: the CLI must stay alive while it waits for /health or a stop (an unref'd timer let Node exit mid-await
 // with code 0, so `local ensure` reported success before the server was up and `local stop` left its lock behind).
@@ -621,7 +693,7 @@ export function systemDeps(dir: string): Deps {
       if (override) { try { accessSync(override, constants.X_OK); return override; } catch { return undefined; } }
       return findOnPath("llama-server");
     },
-    spawnSupervisor: (id, adopt) => {
+    spawnSupervisor: (id, adopt, launch) => {
       // Double fork: a short-lived shell starts the supervisor in the background and exits, so the supervisor belongs to
       // launchd/init, not to the Pi session that asked for it. Closing that session (UltraTerm stops a slot's whole process
       // tree) then leaves the server to its idle grace instead of stopping it on the spot (2026-11-02).
@@ -630,8 +702,13 @@ export function systemDeps(dir: string): Deps {
       const main = fileURLToPath(new URL("./main.ts", import.meta.url));
       let node: string;
       try { node = stableNodePath(); } catch (error) { throw new LocalError("supervisor-spawn", error instanceof Error ? error.message : String(error)); }
+      // Only what this spawn sets reaches the supervisor: a value inherited from the caller's environment is dropped.
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const key of [ADOPT_PID_ENV, ADOPT_START_ENV, ...Object.values(LAUNCH_ENV)]) delete env[key];
+      if (adopt) Object.assign(env, { [ADOPT_PID_ENV]: String(adopt.pid), [ADOPT_START_ENV]: adopt.start ?? "" });
+      if (launch && !adopt) Object.assign(env, { [LAUNCH_ENV.ctx]: String(launch.ctx), [LAUNCH_ENV.askedCtx]: String(launch.askedCtx), [LAUNCH_ENV.availableBytes]: String(Math.round(launch.availableBytes)) });
       const out = execFileSync("/bin/sh", ["-c", 'umask 077; "$0" --no-warnings "$1" _supervise "$2" </dev/null >>"$3" 2>&1 & echo $!', node, main, id, log],
-        { encoding: "utf8", env: { ...process.env, ...(adopt ? { STEAK_PI_ADOPT_PID: String(adopt.pid), STEAK_PI_ADOPT_START: adopt.start ?? "" } : {}) }, cwd: dir, timeout: 10_000 });
+        { encoding: "utf8", env, cwd: dir, timeout: 10_000 });
       const pid = Number(out.trim());
       if (!Number.isInteger(pid) || pid <= 0) throw new LocalError("supervisor-spawn", `could not start the local server supervisor (got ${JSON.stringify(out.trim().slice(0, 40))})`);
       return pid;

@@ -24,6 +24,11 @@ export interface LaunchProfile {
   id: string;
   source: Source;
   ctx: number;
+  /**
+   * The smallest context a start may fall back to when `ctx` does not fit in the memory free right now (it steps down by
+   * halves, ctx/2, ctx/4 ..., to this floor). Absent: 32768 (`DEFAULT_MIN_CTX`); at or above `ctx`: never reduced.
+   */
+  minCtx?: number;
   port: number;
   modelBytes: number;
   kvBytesPerToken: number;
@@ -236,7 +241,7 @@ const hasFlag = (args: readonly string[], flag: string): boolean => args.some((a
  *    defaults and marked unverified live.
  * A flag the profile already passes in its extra arguments is never emitted twice: an explicit choice wins.
  */
-export function serverArgs(profile: LaunchProfile): string[] {
+export function serverArgs(profile: LaunchProfile, ctx = profile.ctx): string[] {
   for (const adapter of profile.adapters ?? []) {
     if (adapter.path.includes(",") || adapter.path.includes(":")) throw new LocalError("bad-adapter", `the adapter path ${adapter.path} contains a comma or colon, which llama-server's --lora-scaled cannot carry; move the file`);
     if (!(Number.isFinite(adapter.scale) && adapter.scale > 0 && adapter.scale <= 4)) throw new LocalError("bad-adapter", `adapter scale ${adapter.scale} must be above 0 and at most 4`);
@@ -249,7 +254,7 @@ export function serverArgs(profile: LaunchProfile): string[] {
     ...(profile.source.kind === "file" ? ["-m", profile.source.path] : ["-hf", profile.source.spec]),
     ...(profile.adapters ?? []).flatMap((adapter) => ["--lora-scaled", `${adapter.path}:${adapter.scale}`]),
     "--host", "127.0.0.1", "--port", String(profile.port),
-    "-c", String(profile.ctx), "-np", String(server.slots), "-ngl", "999", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+    "-c", String(ctx), "-np", String(server.slots), "-ngl", "999", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
     "--jinja",
     ...(hasFlag(extra, "--cache-ram") ? [] : ["--cache-ram", String(CACHE_RAM_MIB)]), "--no-webui",
     ...(hasFlag(extra, "-b") || hasFlag(extra, "--batch-size") ? [] : ["--batch-size", String(server.batchSize)]),

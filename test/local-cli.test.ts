@@ -118,7 +118,7 @@ describe("steak-pi local ensure / release / status / start / stop", () => {
     const { out, err, options, fake, state } = await added();
     fake.alive.add(100);
     expect(await main(["ensure", "model-a"], options)).toBe(0);
-    expect(out.at(-1)).toBe("ready: local/model-a at http://127.0.0.1:18089/v1 (started)");
+    expect(out.at(-1)).toBe("ready: local/model-a at http://127.0.0.1:18089/v1 (started, ctx 32768)");
     expect(await main(["ensure", "model-a"], options)).toBe(0);
     expect(out.at(-1)).toMatch(/already running/);
     expect(await main(["release", "model-a"], options)).toBe(0);
@@ -138,7 +138,7 @@ describe("steak-pi local ensure / release / status / start / stop", () => {
     const { out, err, options, fake, state } = await added();
     fake.alive.add(100);
     expect(await main(["check", "model-a"], options)).toBe(0);
-    expect(out.at(-1)).toMatch(/^ok: local\/model-a fits \(needs \d+\.\d GiB, \d+\.\d GiB free\)$/);
+    expect(out.at(-1)).toMatch(/^ok: local\/model-a fits at ctx 32768 \(needs \d+\.\d GiB, \d+\.\d GiB free\)$/);
     expect(fake.calls).toEqual([]); // started nothing
     expect(existsSync(join(state, "server.json"))).toBe(false);
     expect(existsSync(join(state, "leases.json"))).toBe(false); // took no lease
@@ -150,7 +150,7 @@ describe("steak-pi local ensure / release / status / start / stop", () => {
     fake.state.available = 64 * GIB;
     expect(await main(["ensure", "model-a"], options)).toBe(0);
     expect(await main(["check", "model-a"], options)).toBe(0);
-    expect(out.at(-1)).toBe("ok: local/model-a is running");
+    expect(out.at(-1)).toBe("ok: local/model-a is running, ctx 32768");
     expect(await main(["check", "nope"], options)).toBe(1);
     expect(err.at(-1)).toMatch(/REFUSED \(unknown-model\)/);
     expect(await main(["check"], options)).toBe(1);
@@ -161,9 +161,9 @@ describe("steak-pi local ensure / release / status / start / stop", () => {
   it("start pins the server until stop; status shows it; stop confirms the port", async () => {
     const { out, options, fake } = await added();
     expect(await main(["start"], options)).toBe(0); // one model added: no id needed
-    expect(out.at(-1)).toMatch(/local\/model-a started at http:\/\/127\.0\.0\.1:18089\/v1; it stays up until: steak-pi local stop/);
+    expect(out.at(-1)).toMatch(/local\/model-a started at http:\/\/127\.0\.0\.1:18089\/v1, ctx 32768; it stays up until: steak-pi local stop/);
     expect(await main(["status"], options)).toBe(0);
-    expect(out.at(-1)).toMatch(/server\s+local\/model-a on port 18089.*healthy\nusers\s+1\nmodel\s+local\/model-a\s+ctx 32768, port 18089/);
+    expect(out.at(-1)).toMatch(/server\s+local\/model-a on port 18089.*healthy, ctx 32768\nusers\s+1\nmodel\s+local\/model-a\s+ctx 32768, port 18089/);
     expect(await main(["stop"], options)).toBe(0);
     expect(out.at(-1)).toBe("stopped local/model-a; port 18089 released (1 user(s) were still attached)");
     expect(await main(["stop"], options)).toBe(0);
@@ -183,7 +183,7 @@ describe("steak-pi local ensure / release / status / start / stop", () => {
     // No recorded start time: it cannot be proven to be the server, so it is reported but not touched.
     writeFileSync(path, JSON.stringify({ ...record, serverPid: 7001, serverStart: undefined }));
     expect(await main(["status"], options)).toBe(0);
-    expect(out.at(-1)).toMatch(/pid 7001\), orphaned \(supervisor gone\)\n/);
+    expect(out.at(-1)).toMatch(/pid 7001\), orphaned \(supervisor gone\), ctx 32768\n/);
     expect(out.at(-1)).not.toMatch(/healthy/);
     // With a proven start time and no holders past the grace it is stopped, and status says so.
     writeFileSync(path, JSON.stringify({ ...record, serverPid: 7001, serverStart: "start-7001" }));

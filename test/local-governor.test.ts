@@ -66,7 +66,7 @@ describe("the extension applies the local route's limits", () => {
     const notices: Array<[string, string]> = [];
     const samples: ProbeSample[] = [util(98), util(98), util(80), util(80)];
     createLocalHook({
-      ensure: async () => ({ started: false, baseUrl: "http://127.0.0.1:1/v1" }),
+      ensure: async () => ({ started: false, baseUrl: "http://127.0.0.1:1/v1", ctx: 32768, askedCtx: 32768 }),
       release: async () => undefined,
       profile: () => profile,
       probe: async () => samples.shift() ?? util(50),

@@ -16,7 +16,7 @@ import { findHarnessAdapter, trainedWithoutThinking, type HarnessAdapterResult, 
 import { gib, totalMemory } from "./hardware.ts";
 import { HF_SPEC, readHfHeader, resolveHf, type Fetch } from "./hf.ts";
 import { DEFAULT_PORT, idFromSource, planProfile, PlanError, type Source } from "./profile.ts";
-import { check, ensure, manualHolder, pidHolder, release, status, stop, supervise, systemDeps, type Deps } from "./runtime.ts";
+import { ADOPT_PID_ENV, ADOPT_START_ENV, check, ctxText, ensure, launchFromEnv, manualHolder, pidHolder, release, status, stop, supervise, systemDeps, type Deps } from "./runtime.ts";
 import { promptCapTokens, resolveLimits } from "./limits.ts";
 import { activeHold, addQuiet, clearBypass, clearHold, describeHold, markQuietToday, parseDuration, removeQuiet, setBypass, setHold } from "./hold.ts";
 import { tuneModel } from "./tune.ts";
@@ -194,7 +194,7 @@ export async function main(argv: string[], options: CliOptions = {}): Promise<nu
       case "start": {
         const id = pickId(deps.dir, rest[0]);
         const result = await ensure(deps, id, manualHolder());
-        io.out(`local/${id} ${result.started ? "started" : "already running"} at ${result.baseUrl}; it stays up until: steak-pi local stop`);
+        io.out(`local/${id} ${result.started ? "started" : "already running"} at ${result.baseUrl}, ${ctxText(result)}; it stays up until: steak-pi local stop`);
         return 0;
       }
       case "stop": {
@@ -210,7 +210,7 @@ export async function main(argv: string[], options: CliOptions = {}): Promise<nu
         if (rest[0] && !profiles.length) throw new LocalError("unknown-model", `no local model "${rest[0]}"`);
         io.out([
           ...(state.orphan ? [`server   local/${state.orphan.id} on port ${state.orphan.port} (pid ${state.orphan.pid}) was orphaned (supervisor gone): ${state.orphan.action === "stopped" ? `stopped (idle past the grace), port ${state.orphan.portReleased ? "released" : "STILL HELD, check the process list"}` : "adopted by a new supervisor"}`] : []),
-          state.running ? `server   local/${state.running.id} on port ${state.running.port} (pid ${state.running.serverPid ?? "starting"}), ${state.supervisorGone ? "orphaned (supervisor gone)" : state.healthy ? "healthy" : "not healthy yet"}` : "server   stopped",
+          state.running ? `server   local/${state.running.id} on port ${state.running.port} (pid ${state.running.serverPid ?? "starting"}), ${state.supervisorGone ? "orphaned (supervisor gone)" : state.healthy ? "healthy" : "not healthy yet"}, ${ctxText(state.running)}` : "server   stopped",
           `users    ${state.holders}${state.holders ? "" : state.running && state.idleMs !== undefined ? `, idle ${minutes(state.idleMs)} (stops after ${minutes(state.graceMs)} idle)` : ""}`,
           ...profiles.map((entry) => `model    local/${entry.id}  ctx ${entry.ctx}, port ${entry.port}, ${entry.source.kind === "file" ? entry.source.path : entry.source.spec}${(entry.adapters ?? []).map((adapter) => ` + LoRA ${adapter.origin} x${adapter.scale}`).join("")}`),
           ...(profiles.length ? [] : ["model    none added yet"]),
@@ -221,7 +221,7 @@ export async function main(argv: string[], options: CliOptions = {}): Promise<nu
       case "ensure": {
         if (!rest[0]) { io.err(USAGE); return 1; }
         const result = await ensure(deps, checkId(rest[0]), holder());
-        io.out(`ready: local/${rest[0]} at ${result.baseUrl} (${result.started ? "started" : "already running"})`);
+        io.out(`ready: local/${rest[0]} at ${result.baseUrl} (${result.started ? "started" : "already running"}, ${ctxText(result)})`);
         return 0;
       }
       case "adapter": {
@@ -269,8 +269,8 @@ export async function main(argv: string[], options: CliOptions = {}): Promise<nu
           const id = checkId(rest[0]);
           const result = await check(deps, id);
           io.out(result.kind === "running"
-            ? (result.healthy ? `ok: local/${id} is running` : `ok: local/${id} is up but not healthy yet (still loading, or wedged: see the log in \`steak-pi local status\`)`)
-            : `ok: local/${id} fits (needs ${gib(result.need)}, ${gib(result.free)} free)`);
+            ? (result.healthy ? `ok: local/${id} is running, ${ctxText(result)}` : `ok: local/${id} is up but not healthy yet (still loading, or wedged: see the log in \`steak-pi local status\`), ${ctxText(result)}`)
+            : `ok: local/${id} fits at ${result.ctx < result.askedCtx ? `ctx ${result.ctx} (asked ${result.askedCtx})` : `ctx ${result.ctx}`} (needs ${gib(result.need)}, ${gib(result.free)} free)`);
           return 0;
         } catch (error) {
           if (!(error instanceof LocalError)) throw error;
@@ -349,9 +349,14 @@ export async function main(argv: string[], options: CliOptions = {}): Promise<nu
       case "_supervise": {
         if (!rest[0] || !readProfile(deps.dir, rest[0])) return 1;
         const stopped = new Promise<void>((resolveStop) => { for (const name of ["SIGTERM", "SIGINT"] as const) process.once(name, () => resolveStop()); });
-        const adoptPid = Number(process.env.STEAK_PI_ADOPT_PID);
-        const adopt = Number.isInteger(adoptPid) && adoptPid > 0 ? { pid: adoptPid, start: process.env.STEAK_PI_ADOPT_START || undefined } : undefined;
-        const result = await supervise(deps, rest[0], stopped, adopt);
+        const adoptPid = Number(process.env[ADOPT_PID_ENV]);
+        const adopt = Number.isInteger(adoptPid) && adoptPid > 0 ? { pid: adoptPid, start: process.env[ADOPT_START_ENV] || undefined } : undefined;
+        const launch = adopt ? undefined : launchFromEnv(process.env);
+        const profile = readProfile(deps.dir, rest[0])!;
+        io.err(adopt
+          ? `supervisor: local/${rest[0]} adopting llama-server pid ${adopt.pid}`
+          : `supervisor: local/${rest[0]} starting llama-server at ${launch ? ctxText(launch) : `ctx ${profile.ctx}`}${launch && launch.ctx >= launch.askedCtx ? ` (memory: ${gib(launch.availableBytes)} available)` : ""}`);
+        const result = await supervise(deps, rest[0], stopped, adopt, launch);
         io.err(`supervisor: local/${rest[0]} stopped (${result.reason}); port ${result.portReleased ? "released" : "STILL HELD"}`);
         return 0;
       }

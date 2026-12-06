@@ -76,6 +76,9 @@ export function createLocalHook(deps: LocalHookDeps): (pi: ExtensionAPI) => void
     const profileOf = deps.profile ?? ((id: string) => readProfile(localDir(), id));
     // The local route's own limits, per model: request size, duty-cycle pacing and the GPU headroom check.
     let governed: { id: string; ctx: number; limits: LocalLimits; governor: Governor } | undefined;
+    // The context each model's server really runs at (below the profile's when its start had to step down for memory):
+    // the prompt cap follows it, so an over-long prompt is compacted instead of being sent to a server that cannot hold it.
+    const runningCtx = new Map<string, { ctx: number; askedCtx: number }>();
     let requestStartedAt: number | undefined;
     let saidClamp = false;
     const governorFor = (id: string, ctx: ExtensionContext) => {
@@ -86,7 +89,7 @@ export function createLocalHook(deps: LocalHookDeps): (pi: ExtensionAPI) => void
       try { limits = resolveLimits(profile); }
       catch (error) { report(ctx, error); return undefined; } // a bad limits block is named, never silently ignored
       const governor = createGovernor({ limits, probe, now, sleep, notice: (text) => notice(ctx, text) });
-      governed = { id, ctx: profile.ctx, limits, governor };
+      governed = { id, ctx: runningCtx.get(id)?.ctx ?? profile.ctx, limits, governor };
       return governed;
     };
     const letGo = async () => {
@@ -98,7 +101,12 @@ export function createLocalHook(deps: LocalHookDeps): (pi: ExtensionAPI) => void
     const take = async (id: string, ctx: ExtensionContext, inRun = false): Promise<boolean> => {
       try {
         const result = await deps.ensure(id);
-        if (result.started) ctx.ui.notify(`Local model ${id} is ready at ${result.baseUrl}.`, "info");
+        const reduced = typeof result.ctx === "number" && typeof result.askedCtx === "number" && result.ctx < result.askedCtx;
+        if (typeof result.ctx === "number") {
+          runningCtx.set(id, { ctx: result.ctx, askedCtx: result.askedCtx ?? result.ctx });
+          if (governed?.id === id) governed.ctx = result.ctx;
+        }
+        if (result.started) ctx.ui.notify(`Local model ${id} is ready at ${result.baseUrl}${reduced ? ` with a ${result.ctx}-token context (asked ${result.askedCtx}: not enough memory free for more)` : ""}.`, "info");
         return true;
       } catch (error) {
         if (inRun) refusal = { modelId: id, text: refusalText(error), aborted: false }; // the run's own error carries it: no second notice
@@ -190,7 +198,7 @@ export function createLocalHook(deps: LocalHookDeps): (pi: ExtensionAPI) => void
       // never refused for being over the cap (that would loop: compact, refuse, compact).
       if (verdict.kind === "compact" && !compacting) {
         // Over the prompt cap: compact through the existing path and hold this request, naming the cause.
-        const text = `steak-pi local: REFUSED (prompt-over-cap): the prompt is about ${verdict.promptTokens} tokens and the local route sends at most ${verdict.cap} (${Math.round(state.limits.promptCapRatio * 100)}% of the ${state.ctx}-token context); compacting the session, then the next request fits`;
+        const text = `steak-pi local: REFUSED (prompt-over-cap): the prompt is about ${verdict.promptTokens} tokens and the local route sends at most ${verdict.cap} (${Math.round(state.limits.promptCapRatio * 100)}% of the ${state.ctx}-token context${(runningCtx.get(id)?.askedCtx ?? state.ctx) > state.ctx ? ` the server is running at, reduced from ${runningCtx.get(id)?.askedCtx} because memory was short` : ""}); compacting the session, then the next request fits`;
         refusal = { modelId: id, text, aborted: true };
         ctx.compact();
         ctx.abort();

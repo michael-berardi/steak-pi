@@ -207,13 +207,21 @@ describe("free or reclaimable memory from vm_stat", () => {
 // ---- admission ----------------------------------------------------------------------------------------------------------
 
 describe("admission at 262144 tokens on a 36 GiB Mac", () => {
-  it("refuses the incident's 17.5 GiB: the server really wires about 21 GiB, and the message names every component", async () => {
+  it("refuses the incident's 17.5 GiB even at the 32768-token floor, and the message names every component", async () => {
     const dir = temp();
     writeProfile(dir, moeProfile(dir));
     await expect(check(machine(dir, 17.5 * GIB), "big-moe")).rejects.toMatchObject({
       code: "insufficient-memory",
-      message: expect.stringMatching(/needs about 24\.3 GiB at 262144 tokens \[weights 13\.8 GiB resident \(13\.3 GiB GPU-wired, 0\.5 GiB CPU-mapped; 10\.7 GiB streamed from disk, not counted\), KV 3\.3 GiB \(262144 cells x 13600 B, one unified pool\), recurrent state 0\.3 GiB \(4 slots\), draft 1\.2 GiB .*compute 2\.8 GiB, prompt cache 2\.0 GiB, margin 1\.0 GiB\] but only 17\.5 GiB is free or reclaimable/),
+      message: expect.stringMatching(/needs about 19\.7 GiB at 32768 tokens \(its context floor; 24\.3 GiB at the asked 262144\) \[weights 13\.8 GiB resident \(13\.3 GiB GPU-wired, 0\.5 GiB CPU-mapped; 10\.7 GiB streamed from disk, not counted\), KV 0\.4 GiB \(32768 cells x 13600 B, one unified pool\), recurrent state 0\.3 GiB \(4 slots\), draft 1\.2 GiB .*compute 1\.0 GiB, prompt cache 2\.0 GiB, margin 1\.0 GiB\] but only 17\.5 GiB is free or reclaimable/),
     });
+  });
+
+  it("steps the 262144 profile down instead of refusing: 131072 at 22 GiB, 32768 at 19.9 GiB", async () => {
+    const dir = temp();
+    writeProfile(dir, moeProfile(dir));
+    await expect(check(machine(dir, 25 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits", ctx: 262144, askedCtx: 262144 });
+    await expect(check(machine(dir, 22 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits", ctx: 131072, askedCtx: 262144 });
+    await expect(check(machine(dir, 19.9 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits", ctx: 32768 });
   });
 
   it("admits it once enough is free, without counting the 10.7 GiB streamed table", async () => {
@@ -231,7 +239,9 @@ describe("admission at 262144 tokens on a 36 GiB Mac", () => {
     writeProfile(dir, profile);
     const need = estimateStart(profile);
     expect(need.total / GIB).toBeLessThan(21.5);
-    await expect(check(machine(dir, 21.5 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits" });
+    await expect(check(machine(dir, 21.5 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits", ctx: 262144 });
+    // A busy Mac with about 19 GiB available: 262144 does not fit (21.3 GiB), 131072 does (19.2 GiB).
+    await expect(check(machine(dir, 19.3 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits", ctx: 131072, askedCtx: 262144 });
     await expect(check(machine(dir, 17.5 * GIB), "big-moe")).rejects.toMatchObject({ code: "insufficient-memory" });
   });
 

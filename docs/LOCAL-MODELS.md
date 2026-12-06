@@ -26,8 +26,8 @@ other Pi model: pick it with `--model` or `/model`.
 | `local adapter [id]` / `local adapter off [id]` | The model's harness adapter: look for it again, or stop using it. See [Harness adapters](#harness-adapters-built-into-local-mode). |
 | `local start [id]` | Start the server and keep it up until `stop` (a pinned lease). `id` is optional when only one model was added. |
 | `local stop` | Stop the server Steak Pi started (only that one) and confirm the port is released. |
-| `local status [id]` | Server state, number of users, idle time, and the added models. |
-| `local check <id>` | Read-only: runs the disk, memory and model-file checks `ensure` runs, without starting anything or taking a lease. Prints `ok: local/<id> is running` or `ok: local/<id> fits (needs X GiB, Y GiB free)` and exits 0; a start that would be refused prints the `REFUSED` line and exits 3; an unknown id exits 1. Use it before dispatching a worker onto a local model. `ensure` and `check` share one decision function, so they cannot disagree. |
+| `local status [id]` | Server state, the context it runs at, number of users, idle time, and the added models. A server started below its profile's context says so: `ctx 131072 (asked 262144; memory: 19.3 GiB available)`. |
+| `local check <id>` | Read-only: runs the disk, memory and model-file checks `ensure` runs, without starting anything or taking a lease. Prints `ok: local/<id> is running, ctx N` or `ok: local/<id> fits at ctx N [(asked M)] (needs X GiB, Y GiB free)` and exits 0; a start that would be refused prints the `REFUSED` line and exits 3; an unknown id exits 1. Use it before dispatching a worker onto a local model. `ensure` and `check` share one decision function, so they cannot disagree. |
 | `local hold <N>m\|h\|d [reason]` / `local hold off` | Switch the local model off until then (the running server is stopped at once); it comes back by itself. See [Holds](#holds-times-the-local-model-stays-off). |
 | `local bypass <N>m\|h\|d [reason]` / `local bypass off` | Run the local model anyway for that long, although a hold or the quiet-day rule says off; both apply again afterwards. |
 | `local quiet` / `quiet path <repo>` / `quiet process <name>` / `quiet remove <x>` / `quiet today [reason]` | The quiet-day rule: work the local model must not share the machine with. |
@@ -260,13 +260,42 @@ and nothing is left running or leased:
 | `other-server` | another local model server (llama-server, llama-cli, ollama, vllm, sglang, lms) is running; one model server at a time |
 | `other-model-running` | Steak Pi's server for another model has users; an idle one is replaced instead |
 | `port-busy` | the port is held by a process Steak Pi did not start |
-| `insufficient-memory` | free plus reclaimable RAM (vm_stat: free + the larger of inactive/speculative and file cache/purgeable) is below what the start holds, read from the model's own GGUF files: GPU and CPU weights (a table read lazily from disk with `--lazy-mode` is not counted; GPU weights are wired even when memory-mapped), the KV pool at the profile's context (one pool, with or without `-kvu`, plus an attention indexer's cache), recurrent state per slot, a draft model, the compute buffer (it grows with context x `--ubatch-size`), `--cache-ram`, and a 1 GiB margin. The refusal names each part (a 12 GB model at 32768 needs about 16 GiB) |
+| `insufficient-memory` | even at the context floor (see [Adaptive context](#adaptive-context-a-smaller-window-instead-of-a-refusal)), free plus reclaimable RAM (vm_stat: free + the larger of inactive/speculative and file cache/purgeable) is below what the start holds, read from the model's own GGUF files: GPU and CPU weights (a table read lazily from disk with `--lazy-mode` is not counted; GPU weights are wired even when memory-mapped), the KV pool at the profile's context (one pool, with or without `-kvu`, plus an attention indexer's cache), recurrent state per slot, a draft model, the compute buffer (it grows with context x `--ubatch-size`), `--cache-ram`, and a 1 GiB margin. The refusal names each part at the floor, and the need at the asked context (a 12 GB model at 32768 needs about 16 GiB) |
 | `health-timeout` / `server-exited` | the server never reported healthy within 180 s, or stopped while loading (the log tail is included) |
 | `unknown-model` | no such id; the message lists the added ones |
 | `bad-limit` / `bad-server` | the profile's `limits` or `server` block has a bad or unknown key; the message names it |
 | `prompt-over-cap` | a request's prompt is over the local route's prompt cap: the session is compacted and the request is held |
 
 Memory is checked at `add` against total RAM and again at every start against what is free right now.
+
+## Adaptive context: a smaller window instead of a refusal
+
+The profile's `ctx` is what a start asks for, not a hard requirement. When it does not fit in the memory free right now,
+the start steps down by halves (ctx/2, ctx/4 ...) to a floor and runs at the largest context that fits, with the same
+components and the same 1 GiB margin; only when even the floor does not fit is it refused (`insufficient-memory`). The
+floor is the profile's `minCtx` (default 32768; a profile at or below its floor is never reduced). On a 36 GiB Mac a
+262144-token 35B MoE profile needs about 24.3 GiB; with 19-22 GiB available it starts at 131072 instead.
+
+Set the floor in the profile file (`~/.pi/agent/local/profiles/<id>.json`): `"minCtx": 65536`. A malformed value is
+refused by name (`bad-profile`).
+
+The chosen context is visible everywhere a start is reported:
+
+- `server.json` records `ctx` (what the server runs at), `askedCtx` and the memory the choice was made against;
+- `local status`: `server   local/<id> on port 8089 (pid N), healthy, ctx 131072 (asked 262144; memory: 19.3 GiB available)`;
+- `local ensure` / `local start`: `ready: local/<id> at http://127.0.0.1:8089/v1 (started, ctx 131072 (asked 262144; ...))`;
+- the supervisor's line in `server.log`: `supervisor: local/<id> starting llama-server at ctx 131072 (asked 262144; ...)`;
+- a Pi session's "ready" notice names the reduced context, and its prompt cap follows the context the server really runs
+  at, so an over-long prompt is compacted (`prompt-over-cap`, naming the reduced context) instead of sent.
+
+A server that started reduced is **not** restarted under its users when memory comes back: a later `ensure` attaches to it
+as it is while any other lease holds it. Only when nothing else holds it (it is idle, or only the requester's own
+`manual` lease from `local start`) and the larger context now fits is it stopped and started again larger. To get the full
+context on a busy server, stop it (`local stop`) once its users are done.
+
+Nothing is truncated. A client that talks to the server directly (a USAP worker, a job using the OpenAI endpoint) and
+sends a prompt longer than the running context gets llama-server's own error, HTTP 400 `exceed_context_size_error`
+naming the prompt size and the context; read the context from `local status` or the `ensure` line before sizing prompts.
 
 ## Holds: times the local model stays off
 
@@ -342,7 +371,7 @@ the last reference is gone a small supervisor process waits the grace period (2 
 `local stop` stops it at once, whoever still holds a lease. A lease that lands on a server already stopping for idle
 waits for that stop to finish and starts a fresh server, instead of failing with `server-exited`.
 
-State lives in `~/.pi/agent/local/`: `profiles/`, `leases.json`, `server.json` (PIDs, port, start times: only what
+State lives in `~/.pi/agent/local/`: `profiles/`, `leases.json`, `server.json` (PIDs, port, start times, the context it runs at: only what
 is recorded there is ever stopped), `server.log`, `hold.json` (the hold rules above). Environment: `STEAK_PI_LOCAL_GRACE_S` (idle grace, default 120),
 `STEAK_PI_LOCAL_HEALTH_TIMEOUT_S` (default 180), `STEAK_PI_LLAMA_SERVER` (path to the binary).
 

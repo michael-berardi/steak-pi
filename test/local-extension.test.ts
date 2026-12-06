@@ -16,7 +16,7 @@ function harness(options: { fail?: () => string | undefined; profile?: (id: stri
       log.push(`ensure:${id}`);
       const failure = options.fail?.();
       if (failure) throw new LocalError("insufficient-memory", failure);
-      return { started: true, baseUrl: "http://127.0.0.1:1/v1" };
+      return { started: true, baseUrl: "http://127.0.0.1:1/v1", ctx: 32768, askedCtx: 32768 };
     },
     release: async () => { log.push("release"); },
     ...(options.profile ? { profile: options.profile as never } : {}),
@@ -119,7 +119,7 @@ describe("local model hook", () => {
     let finish!: () => void;
     const handlers = new Map<string, Handler>();
     createLocalHook({
-      ensure: () => new Promise((resolve) => { finish = () => resolve({ started: true, baseUrl: "u" }); }),
+      ensure: () => new Promise((resolve) => { finish = () => resolve({ started: true, baseUrl: "u", ctx: 32768, askedCtx: 32768 }); }),
       release: async () => undefined,
     })({ on: (name: string, handler: Handler) => { handlers.set(name, handler); } } as never);
     const ctx = { model: model("local", "model-a"), ui: { notify: () => undefined } };

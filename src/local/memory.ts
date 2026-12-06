@@ -210,6 +210,41 @@ export function startNeed(input: { ctx: number; layout: ModelLayout; draft?: Dra
   };
 }
 
+/** The smallest context an adaptive start steps down to when the profile sets no `minCtx`. */
+export const DEFAULT_MIN_CTX = 32768;
+
+/**
+ * The contexts an adaptive start tries, largest first: the profile's own, then halves of it (ctx/2, ctx/4 ...) down to the
+ * floor, and the floor itself when halving steps over it. A profile at or below its floor only ever tries its own context.
+ */
+export function contextSteps(asked: number, floor: number): number[] {
+  const steps = [asked];
+  for (let next = Math.floor(asked / 2); next >= floor && next >= 1; next = Math.floor(next / 2)) steps.push(next);
+  if (asked > floor && steps[steps.length - 1] > floor) steps.push(floor);
+  return steps;
+}
+
+export type ContextChoice =
+  | { fits: true; ctx: number; asked: number; need: StartNeed }
+  | { fits: false; asked: number; floor: number; atAsked: StartNeed; atFloor: StartNeed };
+
+/**
+ * The largest step of `contextSteps` whose whole need (same margin, same components) fits in `free`. When none fits, the
+ * answer carries the need at the asked context and at the floor, so the refusal can name both.
+ */
+export function chooseContext(asked: number, floor: number, free: number, needAt: (ctx: number) => StartNeed): ContextChoice {
+  const steps = contextSteps(asked, floor);
+  let atAsked: StartNeed | undefined;
+  let last: StartNeed | undefined;
+  for (const ctx of steps) {
+    const need = needAt(ctx);
+    atAsked ??= need;
+    last = need;
+    if (need.total <= free) return { fits: true, ctx, asked, need };
+  }
+  return { fits: false, asked, floor: steps[steps.length - 1], atAsked: atAsked!, atFloor: last! };
+}
+
 /** One line naming every component, for the refusal message and `local check`. */
 export function describeNeed(need: StartNeed): string {
   const w = need.weights;
