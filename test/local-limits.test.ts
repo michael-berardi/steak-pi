@@ -182,6 +182,14 @@ describe("server launch defaults", () => {
     }
   });
 
+  it("never emits --cache-ram twice when the profile sets it", () => {
+    for (const extra of [["--cache-ram", "4096"], ["--cache-ram=4096"]]) {
+      const args = serverArgs(profileFor({ extraArgs: extra }));
+      const defaults = args.slice(0, args.length - extra.length);
+      expect(defaults.filter((arg) => arg.startsWith("--cache-ram")), extra.join(" ")).toHaveLength(0);
+    }
+  });
+
   it("refuses a physical batch larger than the logical one", () => {
     const error = (() => { try { resolveServer({ extraArgs: [], server: { batchSize: 128, ubatchSize: 512 } }); } catch (caught) { return caught as LocalError; } })();
     expect(error).toMatchObject({ code: "bad-server" });

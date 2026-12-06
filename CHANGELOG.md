@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.49.26 (2026-12-06)
+
+- **Faster local model cold-boot detection (`src/local/runtime.ts`).** `steak-pi local ensure` now polls `/health` every 150 ms instead of 1,000 ms while waiting for `llama-server` to finish loading, cutting up to ~0.85 s of idle polling delay on every cold start.
+- **No duplicate `--cache-ram` flag (`src/local/profile.ts`).** `serverArgs()` omits the default `--cache-ram` when a local profile already passes `--cache-ram` in `extraArgs`.
+
 ## 0.49.25 (2026-12-05)
 
 - **AGY provider startup no longer exits with "Model not found" on a cold or throttled probe cache (`extensions/agy/provider.ts`, `models.ts`, `probe-cache.ts`).** The `agy` provider previously registered an empty synchronous model list before its background `agy models` refresh ran, so starting Pi with `--model agy/<id>` could fail immediately with exit code 1 whenever the shared probe cache was absent, expired, or throttled. The provider now seeds its synchronous list from the last known cached models (`lastModels` persisted across TTL expiry and transient probe failures) plus any explicitly requested CLI `agy/<id>` (keeping zero built-in model IDs in source), and reconciles against the live `agy models` list on refresh.

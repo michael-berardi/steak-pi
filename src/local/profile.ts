@@ -251,7 +251,7 @@ export function serverArgs(profile: LaunchProfile): string[] {
     "--host", "127.0.0.1", "--port", String(profile.port),
     "-c", String(profile.ctx), "-np", String(server.slots), "-ngl", "999", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
     "--jinja",
-    "--cache-ram", String(CACHE_RAM_MIB), "--no-webui",
+    ...(hasFlag(extra, "--cache-ram") ? [] : ["--cache-ram", String(CACHE_RAM_MIB)]), "--no-webui",
     ...(hasFlag(extra, "-b") || hasFlag(extra, "--batch-size") ? [] : ["--batch-size", String(server.batchSize)]),
     ...(hasFlag(extra, "-ub") || hasFlag(extra, "--ubatch-size") ? [] : ["--ubatch-size", String(server.ubatchSize)]),
     ...(specOn && !specDepthSet ? ["--spec-draft-n-max", String(server.specDraftMax)] : []),

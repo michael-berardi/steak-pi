@@ -25,6 +25,7 @@ import { stableNodePath } from "../../extensions/claude-code/stable-node-path.ts
 
 export const DEFAULT_GRACE_MS = 2 * 60_000; // 2 minutes: an idle model gives its memory back quickly
 export const DEFAULT_HEALTH_TIMEOUT_MS = 180_000;
+export const HEALTH_POLL_MS = 150;
 export const MANUAL_HOLDER = "manual";
 const POLL_MS = 2000;
 // How often a running server re-reads the hold rules (a process list and a few file times, so not on every poll).
@@ -392,7 +393,7 @@ async function ensureOnce(deps: Deps, id: string, holder: HolderRef): Promise<En
     const record = readJson<ServerRecord>(serverPath(deps));
     if (!record || !deps.alive(record.supervisorPid, record.supervisorStart)) failure = new Refused("server-exited", `llama-server stopped while loading ${profile.id}${logTail(logPath(deps)) ? `; log tail: ${logTail(logPath(deps))}` : ""} (full log: ${logPath(deps)})`);
     else if (deps.now() >= deadline) failure = new Refused("health-timeout", `${profile.id} did not report healthy on port ${profile.port} within ${Math.round(deps.healthTimeoutMs / 1000)}s (the model may still be loading or downloading; see ${logPath(deps)})`);
-    else await deps.sleep(1000);
+    else await deps.sleep(HEALTH_POLL_MS);
   }
   // A start that did not come up must not keep a lease, nor a server nobody uses.
   await withLock(deps.dir, async () => {

@@ -225,6 +225,20 @@ describe("refusals", () => {
     expect(error.code).toBe("server-exited");
     expect(count(dir)).toBe(0);
   });
+
+  it("polls /health at 150ms while loading so cold starts are detected without a 1s tail", async () => {
+    const { fake } = setup();
+    const sleeps: number[] = [];
+    const sleep = fake.deps.sleep;
+    fake.deps.sleep = async (ms) => {
+      sleeps.push(ms);
+      await sleep(ms);
+      if (sleeps.length === 2) fake.state.healthy = true;
+    };
+    const res = await ensure(fake.deps, "model-a", pidHolder(100));
+    expect(res.started).toBe(true);
+    expect(sleeps).toEqual([150, 150]);
+  });
 });
 
 describe("stop and status", () => {
