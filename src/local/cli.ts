@@ -16,7 +16,7 @@ import { findHarnessAdapter, trainedWithoutThinking, type HarnessAdapterResult, 
 import { gib, totalMemory } from "./hardware.ts";
 import { HF_SPEC, readHfHeader, resolveHf, type Fetch } from "./hf.ts";
 import { DEFAULT_PORT, idFromSource, planProfile, PlanError, type Source } from "./profile.ts";
-import { ADOPT_PID_ENV, ADOPT_START_ENV, check, ctxText, ensure, launchFromEnv, manualHolder, pidHolder, release, status, stop, supervise, systemDeps, type Deps } from "./runtime.ts";
+import { ADOPT_PID_ENV, ADOPT_START_ENV, check, ctxText, RESTART_LIMIT, RESTART_WINDOW_MS, type Status, ensure, launchFromEnv, manualHolder, pidHolder, release, status, stop, supervise, systemDeps, type Deps } from "./runtime.ts";
 import { promptCapTokens, resolveLimits } from "./limits.ts";
 import { activeHold, addQuiet, clearBypass, clearHold, describeHold, markQuietToday, parseDuration, removeQuiet, setBypass, setHold } from "./hold.ts";
 import { tuneModel } from "./tune.ts";
@@ -211,6 +211,7 @@ export async function main(argv: string[], options: CliOptions = {}): Promise<nu
         io.out([
           ...(state.orphan ? [`server   local/${state.orphan.id} on port ${state.orphan.port} (pid ${state.orphan.pid}) was orphaned (supervisor gone): ${state.orphan.action === "stopped" ? `stopped (idle past the grace), port ${state.orphan.portReleased ? "released" : "STILL HELD, check the process list"}` : "adopted by a new supervisor"}`] : []),
           state.running ? `server   local/${state.running.id} on port ${state.running.port} (pid ${state.running.serverPid ?? "starting"}), ${state.supervisorGone ? "orphaned (supervisor gone)" : state.healthy ? "healthy" : "not healthy yet"}, ${ctxText(state.running)}` : "server   stopped",
+          ...restartLines(state),
           `users    ${state.holders}${state.holders ? "" : state.running && state.idleMs !== undefined ? `, idle ${minutes(state.idleMs)} (stops after ${minutes(state.graceMs)} idle)` : ""}`,
           ...profiles.map((entry) => `model    local/${entry.id}  ctx ${entry.ctx}, port ${entry.port}, ${entry.source.kind === "file" ? entry.source.path : entry.source.spec}${(entry.adapters ?? []).map((adapter) => ` + LoRA ${adapter.origin} x${adapter.scale}`).join("")}`),
           ...(profiles.length ? [] : ["model    none added yet"]),
@@ -357,7 +358,7 @@ export async function main(argv: string[], options: CliOptions = {}): Promise<nu
           ? `supervisor: local/${rest[0]} adopting llama-server pid ${adopt.pid}`
           : `supervisor: local/${rest[0]} starting llama-server at ${launch ? ctxText(launch) : `ctx ${profile.ctx}`}${launch && launch.ctx >= launch.askedCtx ? ` (memory: ${gib(launch.availableBytes)} available)` : ""}`);
         const result = await supervise(deps, rest[0], stopped, adopt, launch);
-        io.err(`supervisor: local/${rest[0]} stopped (${result.reason}); port ${result.portReleased ? "released" : "STILL HELD"}`);
+        io.err(`supervisor: local/${rest[0]} stopped (${result.reason}${result.cause ? `: ${result.cause}` : ""}); port ${result.portReleased ? "released" : "STILL HELD"}`);
         return 0;
       }
       default:
@@ -371,3 +372,16 @@ export async function main(argv: string[], options: CliOptions = {}): Promise<nu
   }
 }
 
+const utc = (ms: number): string => new Date(ms).toISOString().replace("T", " ").replace(/\..*$/, "") + " UTC";
+
+/** The backend-error restarts `status` names: the last restart and its cause, and a stop after the restart limit. */
+export function restartLines(state: Pick<Status, "restarts" | "running">): string[] {
+  const restarts = state.restarts;
+  if (!restarts) return [];
+  const lines: string[] = [];
+  if (restarts.last) lines.push(`restart  last ${utc(restarts.last.at)} after backend error (${restarts.last.cause})${restarts.last.ctx !== undefined ? `, ctx ${restarts.last.ctx}` : ""}; ${restarts.recent} of ${RESTART_LIMIT} in the last ${Math.round(RESTART_WINDOW_MS / 60_000)} min`);
+  // A give-up matters until a newer server runs: once one is up again, it is history.
+  const gaveUp = restarts.gaveUp;
+  if (gaveUp && (!state.running || state.running.startedAt <= gaveUp.at)) lines.push(`stopped  ${utc(gaveUp.at)} after backend error (${gaveUp.cause}): ${gaveUp.detail}`);
+  return lines;
+}

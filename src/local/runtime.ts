@@ -12,10 +12,13 @@
  * floor. When the profile's context does not fit but a smaller one does, the start steps down by halves (ctx/2, ctx/4 ...)
  * to the floor (`minCtx`, default 32768) and runs at the largest that fits; the chosen context is recorded in server.json,
  * logged by the supervisor and named by `status`, `ensure` and `start`.
+ * A server whose GPU backend is poisoned (a failed Metal command buffer, after which every request is a 500 "Compute error"
+ * while /health stays green) is restarted in place by its supervisor, at most RESTART_LIMIT times per RESTART_WINDOW_MS;
+ * past that it is stopped and the cause recorded in restarts.json, which `status` names.
  * Everything that touches the machine goes through `Deps`, so the rules are testable with a fake clock and server.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { accessSync, closeSync, constants, existsSync, openSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants, existsSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,6 +47,8 @@ export interface ServerRecord {
   /** `ctx` is what the server really runs at; `askedCtx` the profile's context when the start had to step down from it. */
   id: string; port: number; ctx: number; askedCtx?: number; availableBytes?: number; supervisorPid: number; supervisorStart?: string;
   serverPid?: number; serverStart?: string; startedAt: number; log: string;
+  /** Set when the supervisor restarted the server after a backend error: when, why, and how many times so far. */
+  restartedAt?: number; restartCause?: string; restarts?: number;
 }
 
 /** The context a start chose: the server's `-c`, the profile's own context, and the memory the choice was made against. */
@@ -530,17 +535,118 @@ export async function stop(deps: Deps): Promise<StopResult> {
   });
 }
 
-export interface Status { orphan?: Orphan; supervisorGone?: boolean; running?: ServerRecord; healthy: boolean; holders: number; idleMs?: number; graceMs: number }
+/** Backend-error restarts: how many in the current window, the last one, and the last time the supervisor gave up. */
+export interface RestartStatus { recent: number; last?: RestartEntry; gaveUp?: RestartFile["gaveUp"] }
+export interface Status { orphan?: Orphan; supervisorGone?: boolean; running?: ServerRecord; healthy: boolean; holders: number; idleMs?: number; graceMs: number; restarts?: RestartStatus }
 export async function status(deps: Deps): Promise<Status> {
   const orphan = await reconcile(deps);
   const running = runningServer(deps);
   const { holders, idleSince } = peekLeases(deps);
-  return { ...(orphan ? { orphan } : {}), ...(running && !deps.alive(running.supervisorPid, running.supervisorStart) ? { supervisorGone: true } : {}), ...(running ? { running } : {}), healthy: running ? await deps.health(running.port) : false, holders, ...(idleSince !== undefined ? { idleMs: deps.now() - idleSince } : {}), graceMs: deps.graceMs };
+  const file = readRestarts(deps);
+  const last = file.history.at(-1);
+  const restarts: RestartStatus | undefined = last || file.gaveUp
+    ? { recent: file.history.filter((entry) => deps.now() - entry.at < RESTART_WINDOW_MS).length, ...(last ? { last } : {}), ...(file.gaveUp ? { gaveUp: file.gaveUp } : {}) }
+    : undefined;
+  return { ...(restarts ? { restarts } : {}), ...(orphan ? { orphan } : {}), ...(running && !deps.alive(running.supervisorPid, running.supervisorStart) ? { supervisorGone: true } : {}), ...(running ? { running } : {}), healthy: running ? await deps.health(running.port) : false, holders, ...(idleSince !== undefined ? { idleMs: deps.now() - idleSince } : {}), graceMs: deps.graceMs };
+}
+
+// ---- backend errors ---------------------------------------------------------------------------------------------------
+
+/** At most this many in-place restarts after a backend error within RESTART_WINDOW_MS; one more and the server is stopped. */
+export const RESTART_LIMIT = 3;
+export const RESTART_WINDOW_MS = 30 * 60_000;
+/** `decode() failed: Compute error` this many times within DECODE_WINDOW_MS counts as a poisoned backend on its own. */
+export const DECODE_FAILURE_LIMIT = 3;
+export const DECODE_WINDOW_MS = 5 * 60_000;
+/** The most of a log the watch reads in one poll (a runaway log must not stall the supervisor). */
+const WATCH_READ_MAX = 1024 * 1024;
+
+export interface RestartEntry { at: number; cause: string; ctx?: number; askedCtx?: number }
+/** restarts.json: the recent backend-error restarts, and the last time the supervisor gave up (stopped instead of restarting). */
+export interface RestartFile { history: RestartEntry[]; gaveUp?: { at: number; cause: string; detail: string } }
+const restartPath = (deps: Deps): string => join(deps.dir, "restarts.json");
+
+export function readRestarts(deps: Deps): RestartFile {
+  const file = readJson<RestartFile>(restartPath(deps));
+  return file && Array.isArray(file.history) ? file : { history: [] };
+}
+function saveRestarts(deps: Deps, file: RestartFile): void {
+  writeAtomic(restartPath(deps), `${JSON.stringify({ ...file, history: file.history.slice(-20) })}\n`);
+}
+
+/**
+ * A llama-server log line that shows a poisoned GPU backend: "kIOGPUCommandBufferCallbackError..." (a failed Metal command
+ * buffer) or "backend is in error state" (llama.cpp refusing every graph after one) are fatal at once; `decode() failed:
+ * Compute error` only counts when it repeats. Lines the supervisor itself wrote are never matched.
+ */
+export function backendErrorOf(line: string): { cause: string; fatal: boolean } | undefined {
+  if (line.startsWith("supervisor:")) return undefined;
+  const buffer = /kIOGPUCommandBufferCallbackError\w*/.exec(line);
+  if (buffer) return { cause: `Metal command buffer failed: ${buffer[0]}`, fatal: true };
+  if (/backend is in error state/.test(line)) return { cause: "Metal backend in error state", fatal: true };
+  if (/decode\(\) failed: Compute error/.test(line)) return { cause: "repeated decode() failed: Compute error", fatal: false };
+  return undefined;
+}
+
+/** Follows server.log from where it stood when the server started, and names the first sign of a poisoned backend. */
+export class BackendWatch {
+  private offset = 0;
+  private partial = "";
+  private decodeFailures: number[] = [];
+  private readonly path: string;
+  private readonly now: () => number;
+  constructor(path: string, now: () => number) { this.path = path; this.now = now; this.reset(); }
+
+  /** Forget everything before now (a fresh server). */
+  reset(): void {
+    this.offset = sizeOf(this.path);
+    this.partial = "";
+    this.decodeFailures = [];
+  }
+
+  /** The cause, once the log shows the backend is poisoned; undefined while it looks fine. */
+  poll(): string | undefined {
+    const size = sizeOf(this.path);
+    if (size < this.offset) { this.offset = 0; this.partial = ""; } // rotated or truncated: read the new file from the top
+    if (size === this.offset) return undefined;
+    const from = Math.max(this.offset, size - WATCH_READ_MAX);
+    let text = "";
+    try {
+      const fd = openSync(this.path, "r");
+      try {
+        const buffer = Buffer.alloc(size - from);
+        const read = readSync(fd, buffer, 0, buffer.length, from);
+        text = buffer.subarray(0, read).toString("utf8");
+        this.offset = from + read;
+      } finally { closeSync(fd); }
+    } catch { return undefined; }
+    const lines = (this.partial + text).split("\n");
+    this.partial = lines.pop() ?? "";
+    if (this.partial.length > 64 * 1024) this.partial = this.partial.slice(-64 * 1024);
+    for (const line of lines) {
+      const found = backendErrorOf(line);
+      if (!found) continue;
+      if (found.fatal) return found.cause;
+      const now = this.now();
+      this.decodeFailures = [...this.decodeFailures.filter((at) => now - at < DECODE_WINDOW_MS), now];
+      if (this.decodeFailures.length >= DECODE_FAILURE_LIMIT) return found.cause;
+    }
+    return undefined;
+  }
+}
+
+function sizeOf(path: string): number {
+  try { return statSync(path).size; } catch { return 0; }
+}
+
+/** A named line in server.log (the supervisor's own stderr goes there too; written directly so it is there in every mode). */
+function note(deps: Deps, line: string): void {
+  try { appendFileSync(logPath(deps), `${line}\n`, { mode: 0o600 }); } catch { /* the log is advisory */ }
 }
 
 // ---- the supervisor ---------------------------------------------------------------------------------------------------
 
-export interface SuperviseResult { reason: "idle" | "server-exited" | "signal" | "hold"; portReleased: boolean }
+export interface SuperviseResult { reason: "idle" | "server-exited" | "signal" | "hold" | "backend-error"; portReleased: boolean; cause?: string }
 
 /** An already-running server (recorded PID and start time) as a supervised child: it "exits" when that process is gone. */
 function adoptServer(deps: Deps, adopt: { pid: number; start?: string }): { pid: number; exited: Promise<number | null> } {
@@ -548,15 +654,79 @@ function adoptServer(deps: Deps, adopt: { pid: number; start?: string }): { pid:
   return { pid: adopt.pid, exited };
 }
 
+interface Child { pid: number; exited: Promise<number | null>; done: boolean }
+function track(child: { pid: number; exited: Promise<number | null> }): Child {
+  const tracked: Child = { ...child, done: false };
+  void child.exited.then(() => { tracked.done = true; });
+  return tracked;
+}
+
+/** One SIGTERM to the server's group, SIGKILL if it is still there after 15 s. */
+async function stopChild(deps: Deps, child: Child): Promise<void> {
+  if (child.done) return;
+  deps.signal(child.pid, "SIGTERM", true);
+  await Promise.race([child.exited, deps.sleep(15_000)]);
+  if (!child.done) { deps.signal(child.pid, "SIGKILL", true); await Promise.race([child.exited, deps.sleep(5_000)]); }
+}
+
+type Restart = { child: Child } | { stop: SuperviseResult["reason"]; cause?: string };
+
+/**
+ * Replace a server whose backend is poisoned: stop it, wait for its port, run the memory admission again (it may step the
+ * context down; it never grows past what the server ran at), start a new one with the same arguments and update the record.
+ * Leases are untouched. Past the restart limit, or when the new start is refused, it stops instead and records why.
+ */
+async function restartServer(deps: Deps, profile: LaunchProfile, binary: string, child: Child, cause: string, asked: () => boolean): Promise<Restart> {
+  const now = deps.now();
+  const file = readRestarts(deps);
+  const recent = file.history.filter((entry) => now - entry.at < RESTART_WINDOW_MS);
+  const giveUp = (detail: string): Restart => {
+    saveRestarts(deps, { ...file, gaveUp: { at: deps.now(), cause, detail } });
+    note(deps, `supervisor: backend error (${cause}); not restarting: ${detail}`);
+    return { stop: "backend-error", cause: `${cause}; ${detail}` };
+  };
+  if (recent.length >= RESTART_LIMIT) {
+    await stopChild(deps, child);
+    return giveUp(`restart limit reached (${recent.length} in the last ${Math.round(RESTART_WINDOW_MS / 60_000)} min)`);
+  }
+  note(deps, `supervisor: backend error (${cause}); restarting`);
+  await stopChild(deps, child);
+  if (!(await waitPortFree(deps, profile.port))) return giveUp(`port ${profile.port} still held after stopping the server`);
+  if (asked()) return { stop: "signal" };
+  try {
+    return await withLock(deps.dir, async () => {
+      if (asked()) return { stop: "signal" } as Restart;
+      const record = readJson<ServerRecord>(serverPath(deps));
+      const ranAt = record?.ctx ?? profile.ctx;
+      const askedCtx = record?.askedCtx ?? profile.ctx;
+      const admitted = await preflight(deps, { ...profile, ctx: Math.min(ranAt, profile.ctx) }, undefined);
+      const next = track(deps.spawnServer(binary, serverArgs(profile, admitted.ctx), logPath(deps)));
+      const restarts = recent.length + 1;
+      saveRestarts(deps, { history: [...file.history, { at: deps.now(), cause, ctx: admitted.ctx, askedCtx }] });
+      if (record) {
+        writeAtomic(serverPath(deps), `${JSON.stringify({
+          ...record, serverPid: next.pid, serverStart: deps.procStart(next.pid), ctx: admitted.ctx, askedCtx, availableBytes: admitted.free,
+          restartedAt: deps.now(), restartCause: cause, restarts: (record.restarts ?? 0) + 1,
+        })}\n`);
+      }
+      note(deps, `supervisor: local/${profile.id} restarted llama-server at ${ctxText({ ctx: admitted.ctx, askedCtx, availableBytes: admitted.free })} (restart ${restarts} of ${RESTART_LIMIT} in ${Math.round(RESTART_WINDOW_MS / 60_000)} min)`);
+      return { child: next };
+    });
+  } catch (error) {
+    if (!(error instanceof LocalError)) throw error;
+    return giveUp(`restart refused (${error.code}): ${error.message}`);
+  }
+}
+
 /** Own the llama-server child of `id`: keep it while leases exist, stop it once idle for the grace period (or on SIGTERM),
- * confirm the port is released and remove the record. `stopRequested` resolves when the supervisor is told to stop. */
+ * confirm the port is released and remove the record. `stopRequested` resolves when the supervisor is told to stop.
+ * A poisoned backend (see BackendWatch) is restarted in place, within the restart limit. */
 export async function supervise(deps: Deps, id: string, stopRequested: Promise<void> = new Promise(() => {}), adopt?: { pid: number; start?: string }, launch?: Pick<Launch, "ctx">): Promise<SuperviseResult> {
   const profile = readProfile(deps.dir, id);
   const binary = deps.findServerBinary();
   if (!profile || !binary) throw new LocalError(profile ? "llama-server-missing" : "unknown-model", profile ? `llama-server was not found on PATH; ${INSTALL_HINT}` : `no local model "${id}"`);
-  const child = adopt ? adoptServer(deps, adopt) : deps.spawnServer(binary, serverArgs(profile, launch?.ctx ?? profile.ctx), logPath(deps));
-  let exited = false;
-  void child.exited.then(() => { exited = true; });
+  const watch = new BackendWatch(logPath(deps), deps.now);
+  let child = track(adopt ? adoptServer(deps, adopt) : deps.spawnServer(binary, serverArgs(profile, launch?.ctx ?? profile.ctx), logPath(deps)));
   let asked = false;
   void stopRequested.then(() => { asked = true; });
   const record = readJson<ServerRecord>(serverPath(deps));
@@ -564,28 +734,33 @@ export async function supervise(deps: Deps, id: string, stopRequested: Promise<v
   // The loop only reads the leases (no lock): a stop in progress holds the lock while it waits for this process.
   let idleSince: number | undefined;
   let reason: SuperviseResult["reason"] = "idle";
+  let cause: string | undefined;
   let holdCheckedAt = -Infinity;
   for (;;) {
-    if (exited) { reason = "server-exited"; break; }
+    if (child.done) { reason = "server-exited"; break; }
     if (asked) { reason = "signal"; break; }
     // A hold that begins while the server runs (a timed hold set, or the quiet rule firing) stops it, leases or not.
     if (deps.now() - holdCheckedAt >= HOLD_POLL_MS) {
       holdCheckedAt = deps.now();
       if (activeHold(deps.dir, deps.now(), deps.holdProbe)) { reason = "hold"; break; }
     }
+    const poisoned = watch.poll();
+    if (poisoned) {
+      const outcome = await restartServer(deps, profile, binary, child, poisoned, () => asked);
+      if ("stop" in outcome) { reason = outcome.stop; cause = outcome.cause; break; }
+      child = outcome.child;
+      watch.reset();
+      continue;
+    }
     const state = peekLeases(deps);
     idleSince = state.holders > 0 ? undefined : state.idleSince ?? idleSince ?? deps.now();
     if (idleSince !== undefined && deps.now() - idleSince >= deps.graceMs) break;
     await Promise.race([deps.sleep(POLL_MS), stopRequested]);
   }
-  if (!exited) {
-    deps.signal(child.pid, "SIGTERM", true);
-    await Promise.race([child.exited, deps.sleep(15_000)]);
-    if (!exited) { deps.signal(child.pid, "SIGKILL", true); await Promise.race([child.exited, deps.sleep(5_000)]); }
-  }
+  await stopChild(deps, child);
   const portReleased = await waitPortFree(deps, profile.port);
   rmSync(serverPath(deps), { force: true });
-  return { reason, portReleased };
+  return { reason, portReleased, ...(cause ? { cause } : {}) };
 }
 
 // ---- the real machine -------------------------------------------------------------------------------------------------
