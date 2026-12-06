@@ -141,11 +141,24 @@ function answer(entry: ProbeEntry, reason: Reason, now: number, warning?: string
 
 // ---- the shared file ----
 
-interface CacheFile { version: 1; entries: Record<string, ProbeEntry>; contextWindows?: Record<string, Record<string, number>> }
+interface CacheFile {
+  version: 1;
+  entries: Record<string, ProbeEntry>;
+  contextWindows?: Record<string, Record<string, number>>;
+  lastModels?: Record<string, ProbeModel[]>;
+}
 
 const KINDS = new Set<AgyErrorKind>(["missing", "signed-out", "model-unavailable", "timeout", "cancelled", "interrupted", "failed", "protocol", "throttled"]);
 const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const MAX_CONTEXT_WINDOW = 100_000_000;
+
+function validModels(raw: unknown): ProbeModel[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const models = raw.slice(0, MAX_MODELS)
+    .filter((m): m is ProbeModel => !!m && typeof (m as ProbeModel).id === "string" && typeof (m as ProbeModel).name === "string" && (m as ProbeModel).id.trim().length > 0)
+    .map((m) => ({ id: m.id.slice(0, 128), name: cleanAgyText(m.name, 200) }));
+  return models.length ? models : undefined;
+}
 
 function validContextWindows(raw: unknown): Record<string, number> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
@@ -185,7 +198,7 @@ function readCacheFile(file: string): CacheFile {
     const stat = lstatSync(file);
     const uid = process.getuid?.();
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES || (uid !== undefined && stat.uid !== uid)) return { version: 1, entries: {} };
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { entries?: unknown; contextWindows?: unknown };
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as { entries?: unknown; contextWindows?: unknown; lastModels?: unknown };
     const entries = parsed && typeof parsed.entries === "object" && parsed.entries && !Array.isArray(parsed.entries) ? parsed.entries as Record<string, unknown> : {};
     const rawWindows = parsed && typeof parsed.contextWindows === "object" && parsed.contextWindows && !Array.isArray(parsed.contextWindows)
       ? parsed.contextWindows as Record<string, unknown>
@@ -201,7 +214,26 @@ function readCacheFile(file: string): CacheFile {
       }
       if (keyCount > 0) contextWindows = cleaned;
     }
-    return { version: 1, entries: entries as Record<string, ProbeEntry>, ...(contextWindows ? { contextWindows } : {}) };
+    const rawLastModels = parsed && typeof parsed.lastModels === "object" && parsed.lastModels && !Array.isArray(parsed.lastModels)
+      ? parsed.lastModels as Record<string, unknown>
+      : undefined;
+    let lastModels: Record<string, ProbeModel[]> | undefined;
+    if (rawLastModels) {
+      const cleaned: Record<string, ProbeModel[]> = {};
+      let keyCount = 0;
+      for (const [k, v] of Object.entries(rawLastModels)) {
+        if (keyCount >= MAX_ENTRIES) break;
+        const valid = validModels(v);
+        if (valid) { cleaned[k] = valid; keyCount++; }
+      }
+      if (keyCount > 0) lastModels = cleaned;
+    }
+    return {
+      version: 1,
+      entries: entries as Record<string, ProbeEntry>,
+      ...(contextWindows ? { contextWindows } : {}),
+      ...(lastModels ? { lastModels } : {}),
+    };
   } catch { return { version: 1, entries: {} }; }
 }
 
@@ -238,7 +270,20 @@ function writeEntry(file: string, key: string, entry: ProbeEntry, now: number): 
   const mergedWindows = { ...(data.contextWindows ?? {}) };
   if (entry.contextWindows) mergedWindows[key] = { ...(mergedWindows[key] ?? {}), ...entry.contextWindows };
   const hasWindows = Object.keys(mergedWindows).length > 0;
-  const payload: CacheFile = { version: 1, entries: Object.fromEntries(kept), ...(hasWindows ? { contextWindows: mergedWindows } : {}) };
+  const mergedLastModels = { ...(data.lastModels ?? {}) };
+  if (entry.ok && entry.models?.length) mergedLastModels[key] = entry.models;
+  else if (!mergedLastModels[key]) {
+    const prev = validEntry(data.entries[key], now);
+    if (prev?.ok && prev.models?.length) mergedLastModels[key] = prev.models;
+  }
+  const keptLastModels = Object.fromEntries(Object.entries(mergedLastModels).slice(-MAX_ENTRIES));
+  const hasLastModels = Object.keys(keptLastModels).length > 0;
+  const payload: CacheFile = {
+    version: 1,
+    entries: Object.fromEntries(kept),
+    ...(hasWindows ? { contextWindows: mergedWindows } : {}),
+    ...(hasLastModels ? { lastModels: keptLastModels } : {}),
+  };
   const text = `${JSON.stringify(payload)}\n`;
   const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
@@ -398,6 +443,17 @@ export function sharedModelsProbe(key: string, run: () => Promise<ProbeOutcome>,
   });
 }
 
+/** Last known model list cached on disk or in memory for this binary (synchronous, no probe).
+ * Survives TTL expiry and transient probe failures/throttles so CLI `--model agy/<id>` resolves at startup. */
+export function readCachedModels(key: string, env: Record<string, string | undefined> = process.env): ProbeModel[] {
+  const now = Date.now();
+  const file = modelsCachePath(env);
+  const data = readCacheFile(file);
+  const entry = newest(memory.get(key), validEntry(data.entries[key], now));
+  if (entry?.ok && entry.models?.length) return entry.models;
+  return data.lastModels?.[key] ?? [];
+}
+
 /** Context windows previously learned from ACP server updates for this binary (best-effort, no probe). */
 export function readCachedContextWindows(key: string, env: Record<string, string | undefined> = process.env): Record<string, number> {
   const now = Date.now();
@@ -446,7 +502,7 @@ export function recordLearnedContextWindow(
     for (const [k, v] of Object.entries(data.entries)) { const valid = validEntry(v, now); if (valid) entries[k] = valid; }
     const allWindows = { ...(data.contextWindows ?? {}), [key]: nextWindows };
     const keptWindows = Object.fromEntries(Object.entries(allWindows).slice(-MAX_ENTRIES));
-    const text = `${JSON.stringify({ version: 1, entries, contextWindows: keptWindows })}\n`;
+    const text = `${JSON.stringify({ version: 1, entries, contextWindows: keptWindows, ...(data.lastModels ? { lastModels: data.lastModels } : {}) })}\n`;
     const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     try {
       const fd = openSync(temp, openNewFlags(), 0o600);

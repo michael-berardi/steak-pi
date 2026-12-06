@@ -1,7 +1,7 @@
 import { createProvider, type Model } from "@earendil-works/pi-ai";
 import { streamAgyAcp } from "./acp/stream.ts";
 import { AgyError } from "./errors.ts";
-import { API_ID, listAgyModels, probeAgyModels, PROVIDER_ID, toPiModel } from "./models.ts";
+import { API_ID, listAgyModels, probeAgyModels, PROVIDER_ID, seedAgyModels, toPiModel } from "./models.ts";
 import { streamAgy } from "./stream.ts";
 
 export const MARKER_KEY = "agy-external";
@@ -50,9 +50,9 @@ export function createAgyProvider(options: AgyProviderOptions = {}) {
         },
       },
     },
-    models: initialModels ? [...initialModels] : [],
+    models: initialModels ? [...initialModels] : seedAgyModels(),
     async fetchModels({ signal }) {
-      return (await listAgyModels(process.env, signal)).map(toPiModel);
+      return (await listAgyModels(process.env, signal)).map((m) => toPiModel(m));
     },
     // streamSimple honours STEAK_PI_AGY_TRANSPORT / STEAK_DSH_AGY_TRANSPORT (acp | headless | auto).
     // stream (non-simple) keeps the original headless behaviour.

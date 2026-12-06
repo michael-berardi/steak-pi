@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.25 (2026-12-05)
+
+- **AGY provider startup no longer exits with "Model not found" on a cold or throttled probe cache (`extensions/agy/provider.ts`, `models.ts`, `probe-cache.ts`).** The `agy` provider previously registered an empty synchronous model list before its background `agy models` refresh ran, so starting Pi with `--model agy/<id>` could fail immediately with exit code 1 whenever the shared probe cache was absent, expired, or throttled. The provider now seeds its synchronous list from the last known cached models (`lastModels` persisted across TTL expiry and transient probe failures) plus any explicitly requested CLI `agy/<id>` (keeping zero built-in model IDs in source), and reconciles against the live `agy models` list on refresh.
+
 ## 0.49.24 (2026-12-05)
 
 - **An idle local model gives its memory back after 2 minutes, not 10 (`src/local/runtime.ts`).** Once no session is running a prompt on a `local/...` model, the supervisor now stops `llama-server` after 2 minutes, freeing the 15-20 GB its weights and KV cache hold; the next prompt loads it again. A pane left open at its prompt already holds no lease, so this applies to it too. `STEAK_PI_LOCAL_GRACE_S` still overrides the default (now 120).

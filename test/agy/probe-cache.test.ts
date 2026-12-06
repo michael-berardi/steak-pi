@@ -310,4 +310,17 @@ describe("the cross-process claim", () => {
     expect(!status.ok && status.error.message).toContain(MODELS_CACHE_ENV);
     expect(spawns()).toBe(0);
   });
+
+  it("preserves lastModels across transient probe failures and reads them synchronously", async () => {
+    const { readCachedModels, resolveAgyBinary } = await import("../../extensions/agy/probe-cache.ts");
+    const key = resolveAgyBinary(FAKE, process.env);
+    await listAgyModels();
+    expect(readCachedModels(key, process.env).map((m) => m.id)).toEqual(["gemini-x-high", "gemini-x-low", "other-model"]);
+    advance(SUCCESS_TTL_MS + 1);
+    forgetInProcessProbes();
+    process.env.FAKE_AGY_SCENARIO = "throttled";
+    await expect(listAgyModels()).rejects.toThrow();
+    forgetInProcessProbes();
+    expect(readCachedModels(key, process.env).map((m) => m.id)).toEqual(["gemini-x-high", "gemini-x-low", "other-model"]);
+  });
 });

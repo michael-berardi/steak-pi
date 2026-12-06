@@ -4,7 +4,7 @@ import type { Model } from "@earendil-works/pi-ai";
 import { learnedContextWindows, learnedEfforts } from "./acp/options.ts";
 import { AgyError, cleanAgyText, errorFromResult } from "./errors.ts";
 import { agyBin, runAgy } from "./process.ts";
-import { clearProbeCache, readCachedContextWindows, resolveAgyBinary, sharedModelsProbe, THROTTLE_FLOOR_MS, THROTTLED, type ProbeOutcome, type ProbeResult } from "./probe-cache.ts";
+import { clearProbeCache, readCachedContextWindows, readCachedModels, resolveAgyBinary, sharedModelsProbe, THROTTLE_FLOOR_MS, THROTTLED, type ProbeOutcome, type ProbeResult } from "./probe-cache.ts";
 
 export const PROVIDER_ID = "agy";
 export const API_ID = "agy-stream-json";
@@ -60,8 +60,67 @@ export async function listAgyModels(env: Record<string, string | undefined> = pr
   return (await probeAgyModels(env, { signal })).models;
 }
 
-export function toPiModel(m: AgyModel): Model<typeof API_ID> {
-  const cachedWindow = readCachedContextWindows(resolveAgyBinary(agyBin(process.env), process.env), process.env)[m.id];
+const THINKING_SUFFIX = /:(off|minimal|low|medium|high|xhigh)$/i;
+const VALID_MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+
+/**
+ * Extract explicit `agy/<id>` (or `--provider agy --model <id>`) model IDs from CLI argv.
+ * Keeps Steak Pi provider-neutral (zero built-in model IDs) while preventing fresh-startup
+ * `Model "agy/..." not found` exits before the background `agy models` refresh runs.
+ */
+export function requestedAgyModelIds(argv: readonly string[] = process.argv.slice(2)): string[] {
+  let explicitProvider: string | undefined;
+  const rawModels: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") break;
+    if (arg === "--provider" && i + 1 < argv.length) {
+      explicitProvider = argv[++i];
+    } else if (arg.startsWith("--provider=")) {
+      explicitProvider = arg.slice("--provider=".length);
+    } else if ((arg === "--model" || arg === "-m") && i + 1 < argv.length) {
+      rawModels.push(argv[++i]);
+    } else if (arg.startsWith("--model=")) {
+      rawModels.push(arg.slice("--model=".length));
+    }
+  }
+  const out: string[] = [];
+  const providerIsAgy = explicitProvider?.trim().toLowerCase() === PROVIDER_ID;
+  for (const raw of rawModels) {
+    const trimmed = raw.trim();
+    let id: string | undefined;
+    if (trimmed.toLowerCase().startsWith(`${PROVIDER_ID}/`)) {
+      id = trimmed.slice(PROVIDER_ID.length + 1);
+    } else if (providerIsAgy && !trimmed.includes("/")) {
+      id = trimmed;
+    }
+    if (!id) continue;
+    id = id.replace(THINKING_SUFFIX, "").trim();
+    if (VALID_MODEL_ID.test(id) && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+/**
+ * Synchronous startup models for the `agy` provider: uses the shared probe cache first, and
+ * includes any explicitly requested CLI `agy/<id>` so startup never crashes before `fetchModels` runs.
+ */
+export function seedAgyModels(
+  env: Record<string, string | undefined> = process.env,
+  argv: readonly string[] = process.argv.slice(2),
+): Model<typeof API_ID>[] {
+  const key = resolveAgyBinary(agyBin(env), env);
+  const models: AgyModel[] = [...readCachedModels(key, env)];
+  for (const id of requestedAgyModelIds(argv)) {
+    if (!models.some((m) => m.id.toLowerCase() === id.toLowerCase())) {
+      models.push({ id, name: id });
+    }
+  }
+  return models.map((m) => toPiModel(m, env));
+}
+
+export function toPiModel(m: AgyModel, env: Record<string, string | undefined> = process.env): Model<typeof API_ID> {
+  const cachedWindow = readCachedContextWindows(resolveAgyBinary(agyBin(env), env), env)[m.id];
   return {
     id: m.id,
     name: m.name,

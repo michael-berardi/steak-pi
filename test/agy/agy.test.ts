@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { clearModelCache, listAgyModels, parseModels } from "../../extensions/agy/models.ts";
+import { clearModelCache, listAgyModels, parseModels, requestedAgyModelIds, seedAgyModels } from "../../extensions/agy/models.ts";
 import { agyStatus, createAgyProvider } from "../../extensions/agy/provider.ts";
 import { buildArgs, effortFor, promptInput, streamAgy } from "../../extensions/agy/stream.ts";
 import { buildPrompt, knownConversations, PROMPT_MAX_BYTES, tailBytes } from "../../extensions/agy/prompt.ts";
@@ -52,6 +52,20 @@ describe("models", () => {
     let persisted: { models: { id: string; provider: string; api: string }[] } | undefined;
     await provider.refreshModels?.({ credential: undefined, allowNetwork: true, signal: new AbortController().signal, publish: async (p: { persist?: typeof persisted }) => { persisted = p.persist; return true; } } as never);
     expect(persisted?.models.map((m) => [m.id, m.provider, m.api])).toContainEqual(["other-model", "agy", "agy-stream-json"]);
+  });
+
+  it("seeds startup models synchronously from the shared probe cache and CLI --model agy/<id> without spawning agy", async () => {
+    expect(requestedAgyModelIds(["--model", "agy/example-a:high", "--thinking", "high"])).toEqual(["example-a"]);
+    expect(requestedAgyModelIds(["--provider", "agy", "-m", "example-b"])).toEqual(["example-b"]);
+    expect(requestedAgyModelIds(["--model", "other/example-c"])).toEqual([]);
+    const seededFresh = seedAgyModels(process.env, ["--model", "agy/example-a"]);
+    expect(seededFresh.map((m) => [m.provider, m.id])).toEqual([["agy", "example-a"]]);
+    expect(calls()).toHaveLength(0);
+
+    await listAgyModels();
+    const provider = createAgyProvider();
+    expect(provider.getModels().map((m) => m.id)).toEqual(["gemini-x-high", "gemini-x-low", "other-model"]);
+    expect(calls().filter((c) => c[0] === "models")).toHaveLength(1);
   });
 });
 
