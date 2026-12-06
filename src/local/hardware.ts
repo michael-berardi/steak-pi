@@ -18,8 +18,19 @@ export const GIB = 1024 ** 3;
 export const HEADROOM_BYTES = 6 * GIB;
 export const DEFAULT_CTX_CAP = 32768;
 export const MIN_CTX = 8192;
+/** Bytes per KV element for every cache type llama-server accepts, block scales included (q8_0 stores 32 values in 34 bytes). */
+export const KV_ELEMENT_BYTES: Record<string, number> = {
+  f32: 4, f16: 2, bf16: 2, f8_e4m3: 1, q8_0: 34 / 32, q4_0: 18 / 32, q4_1: 20 / 32, iq4_nl: 18 / 32, q5_0: 22 / 32, q5_1: 24 / 32,
+};
 /** q8_0 stores 32 values in 34 bytes. */
-export const KV_BYTES_PER_ELEMENT = 34 / 32;
+export const KV_BYTES_PER_ELEMENT = KV_ELEMENT_BYTES.q8_0;
+/** llama-server's own default for `-ctk`/`-ctv` when neither is given. */
+export const KV_DEFAULT_TYPE = "f16";
+/** Bytes one KV element takes for a `-ctk`/`-ctv` type name; an unknown name counts like f16. */
+export const kvElementBytes = (type: string | undefined): number => KV_ELEMENT_BYTES[type ?? KV_DEFAULT_TYPE] ?? 2;
+/** K and V can be cached at different types (`-ctk`, `-ctv`), so each side carries its own bytes per element. */
+export interface KvTypes { k: number; v: number }
+export const Q8_0_KV_TYPES: KvTypes = { k: KV_BYTES_PER_ELEMENT, v: KV_BYTES_PER_ELEMENT };
 export const CACHE_RAM_MIB = 2048;
 /** Compute buffers (about 1 GiB) plus the bounded prompt cache. */
 export const SERVER_OVERHEAD_BYTES = GIB + CACHE_RAM_MIB * 1024 * 1024;
@@ -30,17 +41,18 @@ export const DISK_MAX_PERCENT = 90;
 export interface KvEstimate { bytesPerToken: number; estimated: boolean }
 
 /**
- * KV-cache bytes per token at q8_0, from the attention shape in the metadata. A model with an attention indexer keeps a
- * second, K-only cache of 2 x indexer.key_length per attention layer (llama-server's own log, 2026-12-06: 680 MiB at 262144
- * cells for 10 layers of key_length 128, next to the 2720 MiB main cache).
+ * KV-cache bytes per token from the attention shape in the metadata and the cache types in use (q8_0 unless the caller says
+ * otherwise). A model with an attention indexer keeps a second, K-only cache of 2 x indexer.key_length per attention layer,
+ * and llama.cpp caches it at the K type: measured with `-lv 4` on 2026-12-06 at 8192 cells (10 layers, key_length 128),
+ * 21.25 MiB at q8_0 and 40.00 MiB at f16 for the indexer, next to 85.00 and 160.00 MiB for the main cache.
  */
-export function kvBytesPerToken(info: Pick<GgufInfo, "kvHeadsPerLayer" | "keyLength" | "valueLength" | "embeddingLength" | "headCount" | "indexerKeyLength">): KvEstimate {
+export function kvBytesPerToken(info: Pick<GgufInfo, "kvHeadsPerLayer" | "keyLength" | "valueLength" | "embeddingLength" | "headCount" | "indexerKeyLength">, types: KvTypes = Q8_0_KV_TYPES): KvEstimate {
   const keyLength = info.keyLength ?? (info.embeddingLength && info.headCount ? info.embeddingLength / info.headCount : undefined);
   if (!info.kvHeadsPerLayer?.length || !keyLength) return { bytesPerToken: FALLBACK_KV_BYTES_PER_TOKEN, estimated: true };
   const valueLength = info.valueLength ?? keyLength;
-  const elements = info.kvHeadsPerLayer.reduce((sum, heads) => sum + heads, 0) * (keyLength + valueLength);
-  const indexer = info.indexerKeyLength ? info.kvHeadsPerLayer.filter((heads) => heads > 0).length * 2 * info.indexerKeyLength : 0;
-  return { bytesPerToken: Math.ceil((elements + indexer) * KV_BYTES_PER_ELEMENT), estimated: false };
+  const heads = info.kvHeadsPerLayer.reduce((sum, count) => sum + count, 0);
+  const indexer = info.indexerKeyLength ? info.kvHeadsPerLayer.filter((count) => count > 0).length * 2 * info.indexerKeyLength : 0;
+  return { bytesPerToken: Math.ceil(heads * keyLength * types.k + heads * valueLength * types.v + indexer * types.k), estimated: false };
 }
 
 export const floorPow2 = (n: number): number => n >= 1 ? 2 ** Math.floor(Math.log2(n)) : 0;

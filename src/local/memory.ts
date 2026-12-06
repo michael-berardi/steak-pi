@@ -11,16 +11,18 @@
  *  - weights kept on the CPU (token_embd, `-ot ...=CPU`) are mapped file pages and count in full (they are touched every token);
  *  - the KV cache is one pool of `ctx` cells whether or not `-kvu` is set (without it the same cells are split per slot);
  *    hybrid models keep it only on their attention layers, and an attention indexer adds its own K cache
- *    (2 x indexer.key_length per attention layer at q8_0: 680 MiB at 262144 cells);
+ *    (2 x indexer.key_length per attention layer, at the K type: 680 MiB at 262144 cells at q8_0, 1360 MiB at f16);
+ *    the type comes from `-ctk`/`-ctv` (`-ctk q4_0` measured 7200 B/token against 13600 at q8_0 and 25600 at f16);
  *  - recurrent (Gated DeltaNet / Mamba) state is per slot, f32 (299 MiB for 4 slots);
  *  - a draft model costs its weights, its KV cache (a sliding-window draft only keeps window x slots + ubatch cells) and two
  *    small compute buffers;
- *  - the compute buffer grows with ctx x ubatch (2193 + 567 MiB at 262144 x 1024, 815 MiB at 65536 x 1024): an f16 mask of
- *    2 bytes per ubatch token per cell, plus 8 more for an indexer's scores.
+ *  - the compute buffer grows with ctx x ubatch and with ctx (measured at 262144 and 131072 cells, 4 slots, -kvu, q8_0, with
+ *    the indexer: 1682 MiB at 262144 x 512, 2761 at 262144 x 1024, 897 at 131072 x 512, 1463 at 131072 x 1024): about 8 bytes
+ *    per ubatch token per cell plus 2 KiB per cell, the f16 mask and the indexer's scores over the cells it keeps.
  */
 import { existsSync, statSync } from "node:fs";
 import { readGguf, type GgufInfo } from "./gguf.ts";
-import { CACHE_RAM_MIB, GIB, gib, kvBytesPerToken } from "./hardware.ts";
+import { CACHE_RAM_MIB, GIB, gib, KV_BYTES_PER_ELEMENT, kvBytesPerToken, kvElementBytes, Q8_0_KV_TYPES, type KvTypes } from "./hardware.ts";
 
 const MIB = 1024 ** 2;
 /** Kept free on top of everything counted: allocator slack, Metal residency rounding, the server's own heap. */
@@ -28,9 +30,12 @@ export const SAFETY_MARGIN_BYTES = GIB;
 /** The smallest compute buffer budgeted (the old flat figure; ordinary models at ordinary contexts stay under it). */
 export const COMPUTE_FLOOR_BYTES = GIB;
 const COMPUTE_BASE_BYTES = 256 * MIB;
-/** Compute bytes per (ubatch token x context cell): the f16 attention mask, and an indexer's f32 scores on top. */
+/** Compute bytes per (ubatch token x context cell): the f16 attention mask. */
 const COMPUTE_MASK_BYTES = 2;
-const COMPUTE_INDEXER_BYTES = 8;
+/** An indexer's scores over the cells make the per-cell part wider, and add a share that grows with the context alone. */
+const COMPUTE_INDEXER_BYTES = 6;
+const COMPUTE_INDEXER_BASE_BYTES = 224 * MIB;
+const COMPUTE_INDEXER_CELL_BYTES = 2048;
 /** A draft model's two compute buffers (measured 2 x 174 MiB). */
 export const DRAFT_COMPUTE_BYTES = 384 * MIB;
 /** llama.cpp keeps extra recurrent cells for replay (`rs_seq replay`); measured 299 MiB vs 263 MB of bare state. */
@@ -39,10 +44,6 @@ const RECURRENT_REPLAY_FACTOR = 1.2;
 const LAZY_AUTO_MIN_BYTES = 4 * GIB;
 /** `--cache-ram -1` sets no limit; budget this much for it. */
 const UNLIMITED_CACHE_RAM_BYTES = 8 * GIB;
-
-const CACHE_TYPE_BYTES: Record<string, number> = {
-  f32: 4, f16: 2, bf16: 2, f8_e4m3: 1, q8_0: 34 / 32, q4_0: 18 / 32, q4_1: 20 / 32, iq4_nl: 18 / 32, q5_0: 22 / 32, q5_1: 24 / 32,
-};
 
 export interface LoadOptions {
   /** Weights are memory-mapped (llama.cpp's default); required for lazy reads. */
@@ -53,6 +54,8 @@ export interface LoadOptions {
   slots: number;
   unified: boolean;
   ubatch: number;
+  /** Bytes per element of the K and V caches, from `-ctk`/`-ctv` (llama-server defaults to f16). */
+  kvTypes: KvTypes;
   cacheRamBytes: number;
   draftPath?: string;
   draftCtx?: number;
@@ -97,6 +100,8 @@ export function loadOptions(args: readonly string[], defaults: { slots: number; 
   const cacheRam = Number(lastValue(args, ["--cache-ram", "-cram"]) ?? CACHE_RAM_MIB);
   const draftType = lastValue(args, ["--cache-type-k-draft", "-ctkd", "--spec-draft-type-k"]) ?? "f16";
   const draftTypeV = lastValue(args, ["--cache-type-v-draft", "-ctvd", "--spec-draft-type-v"]) ?? draftType;
+  // The last -ctk/-ctv wins, as on llama-server's own command line; without one, llama.cpp's f16 default applies.
+  const kvTypes: KvTypes = { k: kvElementBytes(lastValue(args, ["-ctk", "--cache-type-k"])), v: kvElementBytes(lastValue(args, ["-ctv", "--cache-type-v"])) };
   const draftCtx = Number(lastValue(args, ["--ctx-size-draft", "-cd"]));
   const draftPath = lastValue(args, ["--model-draft", "-md"]);
   const specType = lastValue(args, ["--spec-type"]);
@@ -105,10 +110,11 @@ export function loadOptions(args: readonly string[], defaults: { slots: number; 
     slots: whole(["-np", "--parallel"], defaults.slots),
     unified: hasAny(args, ["-kvu", "--kv-unified"]),
     ubatch: whole(["-ub", "--ubatch-size"], defaults.ubatch),
+    kvTypes,
     cacheRamBytes: !Number.isFinite(cacheRam) ? CACHE_RAM_MIB * MIB : cacheRam < 0 ? UNLIMITED_CACHE_RAM_BYTES : cacheRam * MIB,
     ...(draftPath ? { draftPath } : {}),
     ...(Number.isInteger(draftCtx) && draftCtx > 0 ? { draftCtx } : {}),
-    draftKvBytesPerElement: ((CACHE_TYPE_BYTES[draftType] ?? 2) + (CACHE_TYPE_BYTES[draftTypeV] ?? 2)) / 2,
+    draftKvBytesPerElement: (kvElementBytes(draftType) + kvElementBytes(draftTypeV)) / 2,
     ...(specType ? { specType } : {}),
   };
 }
@@ -137,8 +143,15 @@ export function splitWeights(tensorBytes: ReadonlyMap<string, number>, info: Pic
   return split;
 }
 
-/** KV bytes per context cell at q8_0: the attention layers, plus an attention indexer's own K cache (see `kvBytesPerToken`). */
-export const kvCellBytes = (info: Pick<GgufInfo, "kvHeadsPerLayer" | "keyLength" | "valueLength" | "embeddingLength" | "headCount" | "indexerKeyLength">): number => kvBytesPerToken(info).bytesPerToken;
+/** KV bytes per context cell at the cache types in use: the attention layers, plus an indexer's own K cache (see `kvBytesPerToken`). */
+export const kvCellBytes = (info: Pick<GgufInfo, "kvHeadsPerLayer" | "keyLength" | "valueLength" | "embeddingLength" | "headCount" | "indexerKeyLength">, types: KvTypes = Q8_0_KV_TYPES): number => kvBytesPerToken(info, types).bytesPerToken;
+
+/**
+ * The profile's stored KV figure as a floor under the measured one. It was computed at q8_0, so it guards against a GGUF that
+ * under-reports, but it must never override a KV type the operator asked for that is smaller than q8_0 (q4_0, iq4_nl).
+ */
+export const kvFloorBytes = (profileKvBytesPerToken: number, types: KvTypes): number =>
+  types.k >= KV_BYTES_PER_ELEMENT && types.v >= KV_BYTES_PER_ELEMENT ? profileKvBytesPerToken : 0;
 
 /** Recurrent (SSM / Gated DeltaNet) state for one sequence, f32: the conv window and the state matrix of every recurrent layer. */
 export function recurrentBytesPerSeq(info: Pick<GgufInfo, "ssm" | "recurrentLayers">): number {
@@ -160,7 +173,9 @@ export function draftKvBytes(info: Pick<GgufInfo, "kvHeadsPerLayer" | "keyLength
 }
 
 export function computeBytes(ctx: number, ubatch: number, indexer: boolean): number {
-  return Math.max(COMPUTE_FLOOR_BYTES, COMPUTE_BASE_BYTES + ctx * ubatch * (COMPUTE_MASK_BYTES + (indexer ? COMPUTE_INDEXER_BYTES : 0)));
+  const base = indexer ? COMPUTE_INDEXER_BASE_BYTES : COMPUTE_BASE_BYTES;
+  const perCell = indexer ? COMPUTE_INDEXER_CELL_BYTES : 0;
+  return Math.max(COMPUTE_FLOOR_BYTES, base + ctx * perCell + ctx * ubatch * (COMPUTE_MASK_BYTES + (indexer ? COMPUTE_INDEXER_BYTES : 0)));
 }
 
 export interface ModelLayout {
@@ -280,7 +295,7 @@ export function readModelLayout(path: string, options: LoadOptions): ModelLayout
     if (!tensorBytes.size) return undefined;
     return {
       weights: splitWeights(tensorBytes, head, options),
-      kvCellBytes: kvCellBytes(head),
+      kvCellBytes: kvCellBytes(head, options.kvTypes),
       recurrentBytesPerSeq: recurrentBytesPerSeq(head),
       indexer: !!head.indexerKeyLength,
       measured: true,

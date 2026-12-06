@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { readGguf } from "../src/local/gguf.ts";
 import { availableFromVmStat, kvBytesPerToken } from "../src/local/hardware.ts";
-import { computeBytes, describeNeed, draftKvBytes, loadOptions, profileLayout, readModelLayout, recurrentBytesPerSeq, splitWeights, startNeed, type LoadOptions } from "../src/local/memory.ts";
+import { computeBytes, describeNeed, draftKvBytes, kvFloorBytes, loadOptions, profileLayout, readModelLayout, recurrentBytesPerSeq, splitWeights, startNeed, type LoadOptions } from "../src/local/memory.ts";
 import { check, estimateStart, type Deps } from "../src/local/runtime.ts";
 import { writeProfile } from "../src/local/store.ts";
 import { fakeMachine, GIB, profileFor, tempDir } from "./helpers/local-fixture.ts";
@@ -135,6 +135,20 @@ describe("the start estimate, component by component", () => {
     expect(need.total / GIB).toBeCloseTo(24.3, 1);
   });
 
+  it("estimates a smaller KV type end to end, and a larger one in full", () => {
+    const dir = temp();
+    const q4 = estimateStart(moeProfile(dir, ["-ctk", "q4_0", "-ctv", "q4_0"]));
+    expect(q4.kvCellBytes).toBe(7200); // 13600 x 18/34: the profile's q8_0 floor does not override it
+    expect(q4.kv / MIB).toBe(1800);
+    const f16 = estimateStart(moeProfile(dir, ["-ctk", "f16", "-ctv", "f16"]));
+    expect(f16.kvCellBytes).toBe(25600);
+    expect(f16.kv / MIB).toBe(6400);
+    const q8 = estimateStart(moeProfile(dir));
+    expect(q8.kvCellBytes).toBe(13600);
+    expect(q4.total).toBeLessThan(q8.total);
+    expect(f16.total).toBeGreaterThan(q8.total);
+  });
+
   it("counts the KV pool once (ctx cells) whether or not -kvu is set; only recurrent state is per slot", () => {
     const layout = { weights: { gpu: 10 * GIB, cpu: 0, streamed: 0, unused: 0 }, kvCellBytes: 13600, recurrentBytesPerSeq: 79 * MIB, indexer: true, measured: true };
     const base = loadOptions(["-np", "4", "-ub", "1024"], { slots: 1, ubatch: 512 });
@@ -167,6 +181,33 @@ describe("the start estimate, component by component", () => {
     expect(kvBytesPerToken({ ...hybrid, indexerKeyLength: 128 }).bytesPerToken).toBe((2 * 2 * 512 + 2 * 2 * 128) * 34 / 32);
   });
 
+  it("sizes the KV cache at the cache type in use, the indexer's K cache included", () => {
+    // llama-server's own log at 8192 cells, 10 layers, key_length 128 (2026-12-06): main K/V 85.00 MiB and indexer 21.25 MiB
+    // at q8_0, 160.00 and 40.00 MiB at f16, so the indexer follows -ctk (q8_0 2720 B/token, f16 5120).
+    const hybrid = { kvHeadsPerLayer: [0, 0, 0, 2, 0, 0, 0, 2], keyLength: 256, valueLength: 256, indexerKeyLength: 128 };
+    const q8 = kvBytesPerToken(hybrid).bytesPerToken;
+    expect(kvBytesPerToken(hybrid, { k: 2, v: 2 }).bytesPerToken).toBe(5120); // f16 both sides
+    expect(kvBytesPerToken(hybrid, { k: 2, v: 2 }).bytesPerToken / q8).toBeCloseTo(2 / (34 / 32), 5);
+    expect(kvBytesPerToken(hybrid, { k: 18 / 32, v: 18 / 32 }).bytesPerToken).toBe(1440); // q4_0
+    expect(kvBytesPerToken(hybrid, { k: 2, v: 34 / 32 }).bytesPerToken).toBe(1024 * 2 + 1024 * 34 / 32 + 512 * 2); // mixed
+  });
+
+  it("reads -ctk/-ctv from the server arguments, the last occurrence winning, f16 when neither is given", () => {
+    const opts = (args: string[]): LoadOptions => loadOptions(args, { slots: 1, ubatch: 512 });
+    expect(opts([]).kvTypes).toEqual({ k: 2, v: 2 }); // llama-server's default
+    expect(opts(["-ctk", "q8_0", "-ctv", "q8_0"]).kvTypes).toEqual({ k: 34 / 32, v: 34 / 32 });
+    expect(opts(["-ctk", "q8_0", "--cache-type-k=q4_0"]).kvTypes).toEqual({ k: 18 / 32, v: 2 });
+    expect(opts(["-ctk", "q4_0", "-ctv", "q8_0"]).kvTypes).toEqual({ k: 18 / 32, v: 34 / 32 });
+    expect(opts(["-ctk", "nonsense"]).kvTypes.k).toBe(2); // an unknown name counts like f16, as on llama.cpp
+  });
+
+  it("keeps the profile's q8_0 KV figure as a floor, but not over a smaller KV type the operator asked for", () => {
+    expect(kvFloorBytes(10880, { k: 34 / 32, v: 34 / 32 })).toBe(10880);
+    expect(kvFloorBytes(10880, { k: 2, v: 2 })).toBe(10880);
+    expect(kvFloorBytes(10880, { k: 18 / 32, v: 18 / 32 })).toBe(0);
+    expect(kvFloorBytes(10880, { k: 18 / 32, v: 34 / 32 })).toBe(0);
+  });
+
   it("sizes recurrent state, a sliding-window draft cache and the compute buffer from the shape", () => {
     expect(recurrentBytesPerSeq({})).toBe(0);
     expect(recurrentBytesPerSeq({ recurrentLayers: 30, ssm: { innerSize: 4096, stateSize: 128, convKernel: 4, groupCount: 16 } }) / MIB).toBeCloseTo(75.4, 0);
@@ -176,6 +217,15 @@ describe("the start estimate, component by component", () => {
     expect(draftKvBytes(draft, 262144, options)).toBe(262144 * 5 * 2 * 256 * 2); // no window: the whole context
     expect(computeBytes(32768, 512, false)).toBe(GIB); // ordinary models keep the old 1 GiB floor
     expect(computeBytes(262144, 512, true)).toBeLessThan(computeBytes(262144, 1024, true));
+  });
+
+  it("budgets the measured compute buffers of an indexed model at 262144 and 131072 cells", () => {
+    // Measured with -lv 4 (4 slots, -kvu, q8_0, indexer): 1682 MiB at 262144 x 512, 2761 at 262144 x 1024,
+    // 897 at 131072 x 512, 1463 at 131072 x 1024. The budget never falls below a measurement.
+    for (const [ctx, ub, measured] of [[262144, 512, 1682], [262144, 1024, 2761], [131072, 512, 897], [131072, 1024, 1463]]) {
+      expect(computeBytes(ctx, ub, true) / MIB, `${ctx} x ${ub}`).toBeGreaterThanOrEqual(measured);
+      expect(computeBytes(ctx, ub, true) / MIB, `${ctx} x ${ub}`).toBeLessThan(measured * 1.15);
+    }
   });
 
   it("falls back to the profile's figures when the model file cannot be read", () => {
@@ -233,13 +283,13 @@ describe("admission at 262144 tokens on a 36 GiB Mac", () => {
     expect((result as { need: number }).need).toBeLessThan(25 * GIB);
   });
 
-  it("admits the leaner 256K profile (1 slot, -ub 512, --cache-ram 512) in the 21.5 GiB a busy Mac can still give", async () => {
+  it("admits the leaner 256K profile (1 slot, -ub 512, --cache-ram 512) in the 21.6 GiB a busy Mac can still give", async () => {
     const dir = temp();
     const profile = moeProfile(dir, ["-np", "1", "-ub", "512", "--cache-ram", "512"]);
     writeProfile(dir, profile);
     const need = estimateStart(profile);
-    expect(need.total / GIB).toBeLessThan(21.5);
-    await expect(check(machine(dir, 21.5 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits", ctx: 262144 });
+    expect(need.total / GIB).toBeLessThan(21.6);
+    await expect(check(machine(dir, 21.6 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits", ctx: 262144 });
     // A busy Mac with about 19 GiB available: 262144 does not fit (21.3 GiB), 131072 does (19.2 GiB).
     await expect(check(machine(dir, 19.3 * GIB), "big-moe")).resolves.toMatchObject({ kind: "fits", ctx: 131072, askedCtx: 262144 });
     await expect(check(machine(dir, 17.5 * GIB), "big-moe")).rejects.toMatchObject({ code: "insufficient-memory" });

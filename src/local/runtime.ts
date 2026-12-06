@@ -20,7 +20,7 @@ import { createServer } from "node:net";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { availableMemory, diskUsedPercent, DISK_MAX_PERCENT, gib } from "./hardware.ts";
-import { chooseContext, DEFAULT_MIN_CTX, describeNeed, loadOptions, profileLayout, readDraftLayout, readModelLayout, startNeed, type StartNeed } from "./memory.ts";
+import { chooseContext, DEFAULT_MIN_CTX, describeNeed, kvFloorBytes, loadOptions, profileLayout, readDraftLayout, readModelLayout, startNeed, type StartNeed } from "./memory.ts";
 import { listProfiles, LocalError, readJson, readProfile, withLock, writeAtomic } from "./store.ts";
 import { resolveServer, serverArgs, type LaunchProfile } from "./profile.ts";
 import { resolveLimits } from "./limits.ts";
@@ -228,7 +228,7 @@ export function estimateStart(profile: LaunchProfile, ctx = profile.ctx): StartN
   const options = loadOptions(serverArgs(profile, ctx), { slots: server.slots, ubatch: server.ubatchSize });
   const measured = profile.source.kind === "file" ? readModelLayout(profile.source.path, options) : undefined;
   const layout = measured
-    ? { ...measured, kvCellBytes: Math.max(measured.kvCellBytes, profile.kvBytesPerToken) }
+    ? { ...measured, kvCellBytes: Math.max(measured.kvCellBytes, kvFloorBytes(profile.kvBytesPerToken, options.kvTypes)) }
     : profileLayout(profile.modelBytes, profile.kvBytesPerToken);
   const draft = options.draftPath ? readDraftLayout(options.draftPath, ctx, options) : undefined;
   return startNeed({ ctx, layout, ...(draft ? { draft } : {}), adapters: adapterBytes(profile), options });
