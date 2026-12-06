@@ -137,7 +137,12 @@ collapse into one outcome-focused block (1–3 lines) using Pi's native
   (press and release only) when UltraTerm sets `ULTRATERM_MOUSE_CLICKS=1`,
   which it does once plain drag still selects text in the pane. Force it on or
   off with `STEAK_PI_CLICK_EXPAND=1` or `0`. Reporting is switched off whenever
-  Pi stops or suspends, so the shell never receives mouse codes.
+  Pi stops or suspends, so the shell never receives mouse codes. Each click asks
+  the terminal for the cursor position (`ESC[6n`); a slow reply is retried once,
+  and problems go only to `~/.cache/steak-pi/click-expand.log` (override with
+  `STEAK_PI_CLICK_EXPAND_LOG`, `0` disables). If the terminal never answers,
+  click reporting turns itself off. Pi shows one notice per session about it, and
+  only when you forced the feature on with `STEAK_PI_CLICK_EXPAND=1`.
 - **Toggle / opt-out:** run `/tools verbose` or `/tools compact` in-session, or
   launch with `STEAK_PI_COMPACT_TOOLS=0` to keep stock Pi tool boxes.
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **No more "click-to-expand: terminal did not answer the cursor position request" warnings (`src/tui/main-screen-clicks.ts`).** Each click sends a cursor position query (`ESC[6n`) with a 500 ms limit. While Pi was busy (startup, session resume, rendering an error), Node ran the timeout before it read the reply that was already waiting on stdin. The probe was counted as unanswered, a yellow warning appeared, and the late reply then went to the editor as input. The limit is now 1.5 s and only counts after stdin has been read; an unanswered probe is retried once; late replies are always consumed. Probe problems go to a debug log (`~/.cache/steak-pi/click-expand.log`, `STEAK_PI_CLICK_EXPAND_LOG`). After two clicks in a row get no answer, click reporting turns itself off so plain terminal selection works. Pi shows one notice per session about this, and only when `STEAK_PI_CLICK_EXPAND=1` was set explicitly.
+
 ## 0.49.27 (2026-12-06)
 
 - **A busy machine no longer drops an AGY session to headless mode (`extensions/agy/acp/transport.ts`, `acp/stream.ts`).** Before each turn, `auto` transport ran `agy acp --help` with an 8 s limit; under heavy load (many panes, local model, builds) that check timed out and the pane silently switched to headless `agy`, showing "agy acp --help failed or reported no ACP support" and raw `› agy read_file:` lines instead of Pi's guarded tools. The probe now retries once with 20 s after a timeout, remembers a confirmed ACP binary per path, mtime and size (an agy upgrade re-checks), and treats a cancelled probe as a cancellation instead of a fallback. When it does fall back, the message names the real cause (`ACP unavailable (<reason>); falling back to headless agy`).

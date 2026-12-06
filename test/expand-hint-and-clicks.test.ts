@@ -1,9 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ToolBurstStore } from "../src/tui/tool-collapse.ts";
 import {
+  CURSOR_REPLY_TIMEOUT_MS,
   DISABLE_CLICK_REPORTING,
   ENABLE_CLICK_REPORTING,
+  clickExpandLogPath,
+  createClickLog,
+  disposeMainScreenClicks,
+  ensureMainScreenClicks,
   installMainScreenClicks,
+  isClickExpandExplicit,
+  resetClickExpandNotice,
   isClickExpandEnabled,
   lineIndexForClick,
   parseSgrMouse,
@@ -164,14 +171,113 @@ describe("main-screen click-to-expand bridge", () => {
     expect(f.writes).toEqual([]);
   });
 
-  it("names the cause when the terminal never answers the position request", () => {
+  // Advance past one probe timeout and let the post-poll setImmediate check run.
+  async function expireProbe() {
+    await vi.advanceTimersByTimeAsync(CURSOR_REPLY_TIMEOUT_MS + 10);
+  }
+
+  function click(f: ReturnType<typeof fakeTui>, col = 1, row = 1) {
+    f.send(`\x1b[<0;${col};${row}M`);
+    f.send(`\x1b[<0;${col};${row}m`);
+  }
+
+  it("records an unanswered probe at debug level only and never notifies by default (UltraTerm)", async () => {
+    vi.useFakeTimers();
+    resetClickExpandNotice();
+    const notices: string[] = [];
+    const debug: string[] = [];
+    const f = fakeTui(5, 4);
+    installMainScreenClicks(f.tui as unknown as ClickTui, createClickLog({ ULTRATERM_MOUSE_CLICKS: "1" }, (m) => notices.push(m), (m) => debug.push(m)));
+    for (let i = 0; i < 4; i++) { click(f); await expireProbe(); await expireProbe(); }
+    expect(notices).toEqual([]);
+    expect(debug.join("\n")).toContain("did not answer the cursor position request");
+    expect(debug.join("\n")).toContain("cursor position requests (ESC[6n)");
+  });
+
+  it("retries an unanswered probe once and dispatches on the retry's reply", async () => {
+    vi.useFakeTimers();
+    const debug: string[] = [];
+    const f = fakeTui(100, 80);
+    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: (m) => debug.push(m), unavailable: (m) => debug.push(m) });
+    click(f, 7, 10);
+    expect(f.writes.filter((w) => w === "\x1b[6n")).toHaveLength(1);
+    await expireProbe();
+    expect(f.writes.filter((w) => w === "\x1b[6n")).toHaveLength(2);
+    expect(f.send("\x1b[40;1R")).toEqual({ consume: true });
+    expect(f.mouse).toHaveLength(1);
+    expect(f.mouse[0]).toMatchObject({ y: 50 });
+    // The first probe's late reply is still consumed instead of leaking into the editor.
+    expect(f.send("\x1b[40;1R")).toEqual({ consume: true });
+    expect(f.mouse).toHaveLength(1);
+    // Nothing owed any more: an unrelated reply passes through.
+    expect(f.send("\x1b[40;1R")).toBeUndefined();
+    expect(debug.join("\n")).not.toContain("did not answer");
+  });
+
+  it("does not time out when the reply is already queued behind a stalled event loop", async () => {
+    // Real setImmediate: the post-poll check must see input that arrived in the same loop turn.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const debug: string[] = [];
+    const f = fakeTui(100, 80);
+    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: (m) => debug.push(m), unavailable: (m) => debug.push(m) });
+    click(f, 7, 10);
+    // The timer fires late (loop was stalled), but the reply is read before the setImmediate check.
+    vi.advanceTimersByTime(CURSOR_REPLY_TIMEOUT_MS + 10);
+    f.send("\x1b[40;1R");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(f.mouse).toHaveLength(1);
+    expect(f.writes.filter((w) => w === "\x1b[6n")).toHaveLength(1);
+    expect(debug).toEqual([]);
+  });
+
+  it("degrades silently to plain terminal behaviour after repeated unanswered clicks", async () => {
     vi.useFakeTimers();
     const f = fakeTui(5, 4);
-    const errors: string[] = [];
-    installMainScreenClicks(f.tui as unknown as ClickTui, (m) => errors.push(m));
-    f.send("\x1b[<0;1;1M");
-    f.send("\x1b[<0;1;1m");
-    vi.advanceTimersByTime(600);
-    expect(errors.join("\n")).toContain("did not answer the cursor position request");
+    const unavailable: string[] = [];
+    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: (m) => unavailable.push(m) });
+    click(f); await expireProbe(); await expireProbe();
+    expect(unavailable).toEqual([]);
+    click(f); await expireProbe(); await expireProbe();
+    expect(unavailable).toHaveLength(1);
+    expect(f.writes[f.writes.length - 1]).toBe(DISABLE_CLICK_REPORTING);
+    // No further probes once degraded, and a later terminal restart does not re-enable reporting.
+    const probes = f.writes.filter((w) => w === "\x1b[6n").length;
+    click(f);
+    expect(f.writes.filter((w) => w === "\x1b[6n")).toHaveLength(probes);
+    f.writes.length = 0;
+    f.tui.terminal.start();
+    expect(f.writes).toEqual([]);
+  });
+
+  it("shows at most one concise notice per session when the user explicitly enabled it", async () => {
+    vi.useFakeTimers();
+    resetClickExpandNotice();
+    const notices: string[] = [];
+    const env = { STEAK_PI_CLICK_EXPAND: "1" };
+    for (let n = 0; n < 2; n++) {
+      const f = fakeTui(5, 4);
+      installMainScreenClicks(f.tui as unknown as ClickTui, createClickLog(env, (m) => notices.push(m), () => {}));
+      for (let i = 0; i < 3; i++) { click(f); await expireProbe(); await expireProbe(); }
+    }
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("does not answer cursor position requests");
+  });
+
+  it("does not notify about missing TUI support unless explicitly enabled", () => {
+    resetClickExpandNotice();
+    const notices: string[] = [];
+    const tui = { mode: "regular", terminal: { columns: 80, write() {} }, addInputListener: () => () => {}, requestRender() {} };
+    ensureMainScreenClicks(tui, { ULTRATERM_MOUSE_CLICKS: "1", STEAK_PI_CLICK_EXPAND_LOG: "" }, (m) => notices.push(m));
+    expect(notices).toEqual([]);
+    ensureMainScreenClicks({ ...tui }, { STEAK_PI_CLICK_EXPAND: "1", STEAK_PI_CLICK_EXPAND_LOG: "" }, (m) => notices.push(m));
+    expect(notices).toEqual(["click-to-expand off: this Pi TUI has no main-screen cursor bookkeeping"]);
+    disposeMainScreenClicks();
+  });
+
+  it("knows explicit opt-in from the UltraTerm default and where the debug log goes", () => {
+    expect(isClickExpandExplicit({ ULTRATERM_MOUSE_CLICKS: "1" })).toBe(false);
+    expect(isClickExpandExplicit({ STEAK_PI_CLICK_EXPAND: "on" })).toBe(true);
+    expect(clickExpandLogPath({ XDG_CACHE_HOME: "/tmp/x" })).toBe("/tmp/x/steak-pi/click-expand.log");
+    expect(clickExpandLogPath({ STEAK_PI_CLICK_EXPAND_LOG: "0" })).toBeUndefined();
   });
 });
