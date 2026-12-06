@@ -21,6 +21,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type, type TSchema } from "typebox";
 import { SubagentCoordinator, CoordinatorWaitTimeoutError, reportBody } from "../src/subagents/coordinator.ts";
 import { budgetFloorNote, normalizeDispatch, SubagentPolicyError } from "../src/subagents/policy.ts";
+import { clampResumeBudget } from "../src/subagents/local-budget.ts";
 import { assertKnownClaudeAccount, resolveClaudeAccount } from "../src/subagents/claude-account.ts";
 import { assertActiveModelSelector } from "../src/retired-model-selection.ts";
 import { loadWorkerProfiles, resolveWorkerSelection, resolveClaudeCodeSelection, assertClaudeCodeImageAdmission, admitClaudeCodeRoute, claudeCodeModelName, claudeCodeRouteModel, claudeCodeRouteOfProfile, claudeFallbackTier, defaultClaudeCodeRoute, isClaudeCodeEffort, resolveClaudeCodeEffortDetail, CLAUDE_CODE_EFFORTS, CLAUDE_CODE_ROUTES, type ClaudeFallbackTier, type ResolvedClaudeCodeEffort, type WorkerProfile } from "../src/subagents/model-selection.ts";
@@ -3568,11 +3569,7 @@ export function createUltratermSubagentsExtension(
           run.resumedFrom = runId;
           // A resume never raises the original budgets: a checkpoint from before the
           // local budget floor (or a hosted run resumed on a local override) keeps its own.
-          if (run.budgetFloor) {
-            run.maxTurns = Math.min(run.maxTurns, snapshot.maxTurns);
-            run.timeoutMs = Math.min(run.timeoutMs, snapshot.timeoutMs);
-            if (run.maxTurns === run.budgetFloor.maxTurns.asked && run.timeoutMs === run.budgetFloor.timeoutMs.asked) delete run.budgetFloor;
-          }
+          clampResumeBudget(run, snapshot);
           if (run.maxTurns > snapshot.maxTurns || run.timeoutMs > snapshot.timeoutMs) throw new Error("Resume refused: a resume never raises the original turn or time budget");
           run.ownerSessionId = current.ownerSessionId;
           run.ownerSessionFile = current.ownerSessionFile;

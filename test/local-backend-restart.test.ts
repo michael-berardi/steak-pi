@@ -3,9 +3,9 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { backendErrorOf, BackendWatch, ensure, estimateStart, pidHolder, readRestarts, RESTART_LIMIT, RESTART_WINDOW_MS, status, supervise, type Deps, type LeaseFile, type ServerRecord } from "../src/local/runtime.ts";
+import { backendErrorOf, BackendWatch, ensure, estimateStart, pidHolder, readRestarts, RESTART_LIMIT, RESTART_LOCK_WAIT_MS, RESTART_WINDOW_MS, status, stop, supervise, type Deps, type LeaseFile, type ServerRecord } from "../src/local/runtime.ts";
 import { restartLines } from "../src/local/cli.ts";
-import { readJson, readProfile } from "../src/local/store.ts";
+import { readJson, readProfile, tryLockSync, writeAtomic } from "../src/local/store.ts";
 import { fakeMachine, seedProfile, tempDir, type Fake } from "./helpers/local-fixture.ts";
 
 const dirs: Array<{ cleanup(): void }> = [];
@@ -211,5 +211,197 @@ describe("the supervisor restarts a poisoned server in place", () => {
     await supervise(world.fake.deps, "model-a", stopRequested);
     expect(world.spawned).toHaveLength(1);
     expect(existsSync(join(world.dir, "restarts.json"))).toBe(false);
+  });
+});
+
+// Real lines from a poisoned server's server.log (llama.cpp with timestamps and levels).
+const REAL = {
+  status: "10.52.188.314 E ggml_metal_synchronize: error: command buffer 2 failed with status 5",
+  buffer: "10.52.188.338 E error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)",
+  errorState: "10.52.200.748 E ggml_metal_graph_compute: backend is in error state from a previous command buffer failure - recreate the backend to recover",
+  decode: "10.52.204.047 E srv  update_slots: decode() failed: Compute error.",
+};
+
+describe("only llama.cpp's own diagnostic lines count", () => {
+  it("matches the real log lines", () => {
+    expect(backendErrorOf(REAL.buffer)).toEqual({ cause: "Metal command buffer failed: kIOGPUCommandBufferCallbackErrorOutOfMemory", fatal: true });
+    expect(backendErrorOf(REAL.errorState)).toEqual({ cause: "Metal backend in error state", fatal: true });
+    expect(backendErrorOf(REAL.decode)).toEqual({ cause: "repeated decode() failed: Compute error", fatal: false });
+    expect(backendErrorOf(REAL.status)).toBeUndefined();
+  });
+
+  it("a prompt or request dump that quotes those strings never triggers a restart", () => {
+    const prompts = [
+      `10.53.001.000 I srv  log_server_r: request:  {"messages":[{"role":"user","content":"why does my log say ${REAL.buffer} and backend is in error state?"}]}`,
+      `10.53.001.001 D srv  params_from_: prompt: "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"`,
+      `10.53.001.002 I slot launch_slot_: id  0 | task 5 | prompt: ggml_metal_graph_compute: backend is in error state from a previous command buffer failure`,
+      `10.53.001.003 E srv  log_server_r: request:  {"prompt":"srv  update_slots: decode() failed: Compute error."}`,
+      `10.53.001.004 I ${REAL.errorState.slice(16)}`, // the right shape, but not at error level
+      `user pasted: ${REAL.buffer}`,
+      `{"content":"ggml_metal_graph_compute: backend is in error state"}`,
+      `  "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)",`,
+      `srv  update_slots: decode() failed: Compute error. and also "{json}"`,
+    ];
+    for (const line of prompts) expect(backendErrorOf(line), line).toBeUndefined();
+  });
+
+  it("a server whose log only quotes the strings in requests keeps running", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    let finish!: () => void;
+    const stopRequested = new Promise<void>((resolve) => { finish = resolve; });
+    onTick(world, (tick) => {
+      world.write(`10.53.0${tick % 10}.000 I srv  log_server_r: request:  {"content":"${REAL.buffer} / backend is in error state / decode() failed: Compute error"}`);
+      if (tick === 30) finish();
+    });
+    await supervise(world.fake.deps, "model-a", stopRequested);
+    expect(world.spawned).toHaveLength(1);
+    expect(existsSync(join(world.dir, "restarts.json"))).toBe(false);
+  });
+});
+
+describe("a restart racing the lock", () => {
+  it("waits for a lock held past ten seconds (an ensure) instead of giving up, and the ensure attaches to the new server", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    let unlock: (() => void) | undefined;
+    let lockedAt = 0;
+    let finish!: () => void;
+    const stopRequested = new Promise<void>((resolve) => { finish = resolve; });
+    let attached: Promise<unknown> | undefined;
+    const spawn = world.fake.deps.spawnServer;
+    world.fake.deps.spawnServer = (binary, args, log) => { const child = spawn(binary, args, log); world.fake.state.healthy = true; return child; };
+    onTick(world, (tick) => {
+      if (tick === 2) { world.fake.state.healthy = false; world.write(REAL.errorState); unlock = tryLockSync(world.dir); lockedAt = world.fake.clock.t; }
+      if (unlock && world.fake.clock.t - lockedAt > 20_000) {
+        unlock(); unlock = undefined;
+        attached = ensure(world.fake.deps, "model-a", pidHolder(302));
+      }
+      if (tick === 2000) finish();
+    });
+    const result = await supervise(world.fake.deps, "model-a", stopRequested);
+    expect(await attached).toMatchObject({ started: false });
+    expect(result.reason).toBe("signal");
+    expect(world.spawned.map((entry) => entry.pid)).toEqual([7000, 7001]);
+    expect(readRestarts(world.fake.deps).gaveUp).toBeUndefined();
+    expect(readFileSync(world.log, "utf8")).not.toContain("lock-busy");
+    expect(leases(world)).toMatchObject({ "pid:301": { count: 1 }, "pid:302": { count: 1 } });
+  });
+
+  it("a stop asked for while the restart waits for the lock ends it as a stop, at once, not as a backend error", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    let unlock: (() => void) | undefined;
+    let finish!: () => void;
+    const stopRequested = new Promise<void>((resolve) => { finish = resolve; });
+    onTick(world, (tick) => {
+      if (tick === 2) { world.write(REAL.errorState); unlock = tryLockSync(world.dir); }
+      if (tick === 50) finish();
+    });
+    const result = await supervise(world.fake.deps, "model-a", stopRequested);
+    // The lock is still held (by whoever asked for the stop): the supervisor did not wait for it.
+    expect(existsSync(join(world.dir, "lock"))).toBe(true);
+    unlock?.();
+    expect(result).toMatchObject({ reason: "signal" });
+    expect(result.cause).toBeUndefined();
+    expect(world.spawned).toHaveLength(1);
+    expect(readRestarts(world.fake.deps)).toEqual({ history: [] });
+  });
+
+  it("a real `local stop` racing the restart: the stop finishes, the supervisor ends as a stop and nothing is restarted", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    const supervisorPid = record(world)!.supervisorPid;
+    let finish!: () => void;
+    const stopRequested = new Promise<void>((resolve) => { finish = resolve; });
+    // SIGTERM to the supervisor is its stop request; it is alive until supervise returns.
+    const signal = world.fake.deps.signal;
+    world.fake.deps.signal = (pid, name, group) => { if (pid === supervisorPid) { finish(); return; } signal(pid, name, group); };
+    let stopping: Promise<unknown> | undefined;
+    let unlock: (() => void) | undefined;
+    onTick(world, (tick) => {
+      if (tick === 2) { world.write(REAL.errorState); unlock = tryLockSync(world.dir); }
+      if (tick === 40) { unlock?.(); unlock = undefined; stopping = stop(world.fake.deps); }
+    });
+    const result = await supervise(world.fake.deps, "model-a", stopRequested);
+    world.fake.alive.delete(supervisorPid);
+    expect(await stopping).toMatchObject({ stopped: true, id: "model-a" });
+    expect(result.reason).toBe("signal");
+    expect(world.spawned).toHaveLength(1);
+    expect(readRestarts(world.fake.deps)).toEqual({ history: [] });
+    expect(existsSync(join(world.dir, "server.json"))).toBe(false);
+  });
+
+  it("a lock that stays busy past the bound gives up by name", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    let unlock: (() => void) | undefined;
+    onTick(world, (tick) => { if (tick === 2) { world.write(REAL.errorState); unlock = tryLockSync(world.dir); } });
+    const started = world.fake.clock.t;
+    const result = await supervise(world.fake.deps, "model-a");
+    unlock?.();
+    expect(world.fake.clock.t - started).toBeGreaterThanOrEqual(RESTART_LOCK_WAIT_MS);
+    expect(result).toMatchObject({ reason: "backend-error" });
+    expect(result.cause).toMatch(/restart refused \(lock-busy\)/);
+  });
+});
+
+describe("the restart only acts on its own record", () => {
+  it("does not start a server when server.json names another one, and leaves that record in place", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    let other: ServerRecord | undefined;
+    onTick(world, (tick) => {
+      if (tick === 2) {
+        other = { ...record(world)!, serverPid: 9999, serverStart: "start-9999", supervisorPid: 9998 };
+        writeAtomic(join(world.dir, "server.json"), `${JSON.stringify(other)}\n`);
+        world.write(REAL.errorState);
+      }
+    });
+    const result = await supervise(world.fake.deps, "model-a");
+    expect(result.reason).toBe("signal");
+    expect(result.cause).toMatch(/server\.json no longer names this server/);
+    expect(world.spawned).toHaveLength(1);
+    expect(record(world)).toEqual(other);
+  });
+
+  it("keeps the last give-up when a later restart is saved", async () => {
+    const world = setup();
+    world.fake.alive.add(301);
+    world.fake.state.healthy = true;
+    await ensure(world.fake.deps, "model-a", pidHolder(301));
+    const gaveUp = { at: world.fake.clock.t - 1000, cause: "Metal backend in error state", detail: "restart limit reached" };
+    writeFileSync(join(world.dir, "restarts.json"), JSON.stringify({ history: [], gaveUp }));
+    let finish!: () => void;
+    const stopRequested = new Promise<void>((resolve) => { finish = resolve; });
+    onTick(world, (tick) => { if (tick === 2) world.write(REAL.errorState); if (tick === 20) finish(); });
+    await supervise(world.fake.deps, "model-a", stopRequested);
+    const file = readRestarts(world.fake.deps);
+    expect(file.history).toHaveLength(1);
+    expect(file.gaveUp).toEqual(gaveUp);
+  });
+});
+
+describe("the fallback size follows the KV cache types", () => {
+  it("an unreadable model at f16 KV needs more than at q8_0, and q4_0 less", () => {
+    const world = setup();
+    const profile = readProfile(world.dir, "model-a")!;
+    const at = (type: string) => estimateStart({ ...profile, extraArgs: ["-ctk", type, "-ctv", type] }).total;
+    const q8 = estimateStart(profile).total;
+    expect(at("q8_0")).toBe(q8);
+    expect(at("f16")).toBeGreaterThan(q8);
+    expect(at("q4_0")).toBeLessThan(q8);
   });
 });

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Fixes from the Opus 5.5 review of 0.49.29.
+
+- **A backend-error restart no longer gives up while another command holds the lock, and a stop during it is a stop (`src/local/runtime.ts`).** The restart used to wait on the local lock for about 10 s and then record a false `restart refused (lock-busy)`. A `local stop` that arrived meanwhile was recorded as a backend error. The restart now polls the lock without blocking, for up to 5 minutes. It ends as a stop as soon as one is asked for, so it cannot deadlock with `local stop`, which holds the lock while it waits for the supervisor. A failure during a stop is also reported as a stop.
+- **Only llama.cpp's own diagnostic lines trigger a restart (`src/local/runtime.ts`).** The match used to apply anywhere in a log line, so a logged prompt or request dump that quoted `kIOGPUCommandBufferCallbackError`, `backend is in error state` or `decode() failed` could restart the server. Now a line counts only when its message (after the `10.52.188.338 E ` timestamp and level; at error level only) starts with a known shape: `error: … (…:kIOGPUCommandBufferCallbackError…)`, `ggml_metal_…: backend is in error state …`, or `srv|slot update_slots: … decode() failed: Compute error.`
+- **A restart acts only on its own server (`src/local/runtime.ts`).** Under the lock, it now starts a new llama-server only if `server.json` still names this model and this supervisor's server. When the supervisor exits, it removes `server.json` only if the file still names its own server. Saving a restart keeps the last give-up in `restarts.json`.
+- **The fallback memory estimate follows the KV cache types (`src/local/memory.ts`, `runtime.ts`).** When a model's GGUF cannot be read, the profile's KV figure (computed at q8_0) is now scaled to the larger of the `-ctk`/`-ctv` types.
+- **The prompt cap follows a mid-run restart (`extensions/local/index.ts`).** Before each request, the session reads the server's running context from `server.json`. A restart that lowered the context therefore lowers the prompt cap too.
+- **Click-to-expand pairs each cursor reply with its own probe (`src/tui/main-screen-clicks.ts`).** A retry used to overwrite the click's cursor line, so a late first reply was mapped to the wrong row. The owed replies are now a queue of probes, each with its own cursor line. A reply is dispatched only if it belongs to the pending click. Owed replies expire after 10 s and are cleared when reporting turns off or the bridge is disposed, so ctrl+F3 (`ESC[1;5R`) is no longer swallowed.
+- **A resumed local run records the budgets it really has (`extensions/ultraterm-subagents.ts`, `src/subagents/local-budget.ts`).** After the resume clamps the budgets to the checkpoint's, `budgetFloor.*.applied` now holds the clamped values.
+- **A transient failure at the turn limit continues a local worker (`src/subagents/coordinator.ts`).** On a local route with a saved session and continuations left, a dropped connection or 5xx on the turn that used the last of the allowance now continues the session, like a turn-budget stop, instead of ending the worker.
+
 ## 0.49.29 (2026-12-06)
 
 - **The local start check sizes the KV cache at the cache type in use (`src/local/memory.ts`, `hardware.ts`).** `-ctk`/`-ctv` now set the bytes per KV element (q8_0 about 0.53x f16, q4_0 about 0.28x) for K and V separately, and the attention indexer cache follows `-ctk`. The compute buffer budget is recalibrated from measured `-lv 4` runs at 262144 and 131072 cells (1682 MiB at 262144 x 512, 2761 MiB at 262144 x 1024). A profile can therefore trade `-ub` and `--cache-ram` for a larger context and see the real need.

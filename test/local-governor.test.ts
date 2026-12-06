@@ -60,7 +60,7 @@ describe("governor with a fake probe and a fake clock", () => {
 
 describe("the extension applies the local route's limits", () => {
   type Handler = (event: unknown, ctx: unknown) => unknown;
-  function harness(profile = profileFor({ ctx: 32768 })) {
+  function harness(profile = profileFor({ ctx: 32768 }), running?: (id: string) => { ctx: number; askedCtx?: number } | undefined) {
     const handlers = new Map<string, Handler>();
     const clock = fakeClock();
     const notices: Array<[string, string]> = [];
@@ -72,6 +72,7 @@ describe("the extension applies the local route's limits", () => {
       probe: async () => samples.shift() ?? util(50),
       now: clock.now,
       sleep: clock.sleep,
+      ...(running ? { running } : {}),
     })({ on: (name: string, handler: Handler) => { handlers.set(name, handler); } } as never);
     const aborts: string[] = [];
     const compacts: string[] = [];
@@ -128,6 +129,20 @@ describe("the extension applies the local route's limits", () => {
     const rewritten = await h.fire("message_end", { message: { role: "assistant", stopReason: "aborted" } }) as { message: { stopReason: string; errorMessage: string } };
     expect(rewritten.message.stopReason).toBe("error");
     expect(rewritten.message.errorMessage).toMatch(/REFUSED \(prompt-over-cap\): the prompt is about 30001 tokens and the local route sends at most 24576 \(75% of the 32768-token context\)/);
+  });
+
+  it("the prompt cap follows a restart that stepped the server's context down mid-run", async () => {
+    let live: { ctx: number; askedCtx?: number } | undefined = { ctx: 32768, askedCtx: 32768 };
+    const h = harness(profileFor({ ctx: 32768, limits: { duty: "off" } }), (id) => (id === "model-a" ? live : undefined));
+    const payload = () => ({ messages: [{ role: "user", content: "x".repeat(4 * 20_000) }], max_tokens: 4096 });
+    await h.fire("before_provider_request", { payload: payload() });
+    expect(h.aborts).toEqual([]); // 20001 tokens fit under 75% of 32768
+    live = { ctx: 16384, askedCtx: 32768 }; // the supervisor restarted the server at a smaller context
+    await h.fire("before_provider_request", { payload: payload() });
+    expect(h.compacts).toEqual(["compact"]);
+    expect(h.aborts).toEqual(["abort"]);
+    const rewritten = await h.fire("message_end", { message: { role: "assistant", stopReason: "aborted" } }) as { message: { errorMessage: string } };
+    expect(rewritten.message.errorMessage).toMatch(/sends at most 12288 \(75% of the 16384-token context the server is running at, reduced from 32768 because memory was short\)/);
   });
 
   it("never refuses the compaction request itself: that is the way out of an over-cap prompt", async () => {

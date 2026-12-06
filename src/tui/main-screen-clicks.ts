@@ -36,6 +36,11 @@ export const DISABLE_CLICK_REPORTING = "\x1b[?1006l\x1b[?1000l";
 const CURSOR_POSITION_REQUEST = "\x1b[6n";
 /** Per-attempt wait for the DSR 6n reply. tmux answers DSR itself, so a real reply is fast; this covers load. */
 export const CURSOR_REPLY_TIMEOUT_MS = 1500;
+/**
+ * An owed DSR reply is forgotten after this long, so a key that looks like one (ESC[1;5R is ctrl+F3) is not swallowed forever
+ * after a terminal dropped a probe.
+ */
+export const OWED_REPLY_EXPIRY_MS = 10_000;
 /** Clicks in a row whose probe (and its retry) went unanswered before the bridge gives up. */
 export const MAX_UNANSWERED_CLICKS = 2;
 
@@ -157,8 +162,6 @@ interface PendingClick {
   shift: boolean;
   alt: boolean;
   ctrl: boolean;
-  /** Pi's cursor line when the position request was written; output after it cannot affect the reply. */
-  cursorLine: number;
   /** Probes written for this click (1, or 2 after the retry). */
   attempts: number;
   timer?: ReturnType<typeof setTimeout>;
@@ -188,8 +191,16 @@ export function installMainScreenClicks(tui: ClickTui, log?: ClickLog): ClickBri
   let disposed = false;
   let press: { col: number; row: number } | undefined;
   let pending: PendingClick | undefined;
-  /** DSR replies still owed by the terminal; each one is consumed even when it arrives late. */
-  let outstandingReplies = 0;
+  /**
+   * DSR replies still owed by the terminal, oldest first, one per probe written: the click it was for and Pi's cursor line
+   * when it was written (output after it cannot affect the reply). Terminals answer in order, so each reply belongs to the
+   * oldest entry; it is consumed even when late, but only dispatched when its click is still the pending one.
+   */
+  let owed: Array<{ click: PendingClick; cursorLine: number; at: number }> = [];
+  const expireOwed = () => {
+    const now = Date.now();
+    owed = owed.filter((entry) => now - entry.at < OWED_REPLY_EXPIRY_MS);
+  };
   let unansweredClicks = 0;
 
   const write = (data: string) => {
@@ -223,9 +234,9 @@ export function installMainScreenClicks(tui: ClickTui, log?: ClickLog): ClickBri
   const onExit = () => { if (state.active) { try { process.stdout.write(DISABLE_CLICK_REPORTING); } catch { /* exiting */ } } };
   process.once("exit", onExit);
 
-  const dispatch = (click: PendingClick, cursorRow: number) => {
+  const dispatch = (click: PendingClick, cursorRow: number, cursorLine: number) => {
     const lines = bookkeeping.previousLines as unknown[];
-    const line = lineIndexForClick(click.row, cursorRow, click.cursorLine);
+    const line = lineIndexForClick(click.row, cursorRow, cursorLine);
     if (line < 0 || line >= lines.length) return;
     const result = tui.handleMouse!({
       type: "click",
@@ -246,8 +257,8 @@ export function installMainScreenClicks(tui: ClickTui, log?: ClickLog): ClickBri
 
   const probe = (click: PendingClick) => {
     click.attempts += 1;
-    click.cursorLine = bookkeeping.hardwareCursorRow as number;
-    outstandingReplies += 1;
+    expireOwed();
+    owed.push({ click, cursorLine: bookkeeping.hardwareCursorRow as number, at: Date.now() });
     click.timer = setTimeout(() => {
       // A stalled event loop runs timers before it reads stdin, so a reply may already be waiting.
       // setImmediate runs after the next poll phase: only then is the probe really unanswered.
@@ -270,6 +281,7 @@ export function installMainScreenClicks(tui: ClickTui, log?: ClickLog): ClickBri
     if (unansweredClicks >= MAX_UNANSWERED_CLICKS && state.active) {
       // Degrade to the plain terminal: no reporting, so drag-select and native clicks work as before.
       state.active = false;
+      owed = [];
       write(DISABLE_CLICK_REPORTING);
       log?.unavailable("click-to-expand off: this terminal does not answer cursor position requests (ESC[6n)");
     }
@@ -277,15 +289,16 @@ export function installMainScreenClicks(tui: ClickTui, log?: ClickLog): ClickBri
 
   const unsubscribe = tui.addInputListener((data) => {
     if (disposed) return undefined;
-    const reply = outstandingReplies > 0 ? CURSOR_REPLY.exec(data) : null;
+    if (owed.length) expireOwed();
+    const reply = owed.length > 0 ? CURSOR_REPLY.exec(data) : null;
     if (reply) {
-      outstandingReplies -= 1;
+      const entry = owed.shift()!;
       unansweredClicks = 0;
-      if (pending) {
+      if (pending && entry.click === pending) {
         const click = pending;
         if (click.timer) clearTimeout(click.timer);
         pending = undefined;
-        try { dispatch(click, Number(reply[1])); } catch (error) { log?.debug(`click-to-expand dispatch failed: ${String(error)}`); }
+        try { dispatch(click, Number(reply[1]), entry.cursorLine); } catch (error) { log?.debug(`click-to-expand dispatch failed: ${String(error)}`); }
       }
       return { consume: true };
     }
@@ -311,7 +324,6 @@ export function installMainScreenClicks(tui: ClickTui, log?: ClickLog): ClickBri
       shift: (mouse.button & 4) !== 0,
       alt: (mouse.button & 8) !== 0,
       ctrl: (mouse.button & 16) !== 0,
-      cursorLine: bookkeeping.hardwareCursorRow as number,
       attempts: 0,
     };
     pending = click;
@@ -328,6 +340,7 @@ export function installMainScreenClicks(tui: ClickTui, log?: ClickLog): ClickBri
       disposed = true;
       if (pending?.timer) clearTimeout(pending.timer);
       pending = undefined;
+      owed = [];
       unsubscribe();
       process.removeListener("exit", onExit);
       if (state.active) {

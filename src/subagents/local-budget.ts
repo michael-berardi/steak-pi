@@ -57,3 +57,20 @@ export function budgetFloorNote(floor: BudgetFloor | undefined): string {
   ];
   return `Budget floor: ${parts.join(", ")} (${floor.reason}); a worker stopped by its turn or time budget continues its session up to ${MAX_LOCAL_CONTINUATIONS} times.\n`;
 }
+
+/**
+ * A resume never raises the original budgets: clamp the run's turn and time budgets to the checkpoint's, and make the floor
+ * record say what was really applied (a floor that no longer raises anything is dropped), so the note and the status never
+ * name a budget the run does not have.
+ */
+export function clampResumeBudget(
+  run: { maxTurns: number; timeoutMs: number; budgetFloor?: BudgetFloor },
+  original: { maxTurns: number; timeoutMs: number },
+): void {
+  const floor = run.budgetFloor;
+  if (!floor) return;
+  run.maxTurns = Math.min(run.maxTurns, original.maxTurns);
+  run.timeoutMs = Math.min(run.timeoutMs, original.timeoutMs);
+  if (run.maxTurns <= floor.maxTurns.asked && run.timeoutMs <= floor.timeoutMs.asked) { delete run.budgetFloor; return; }
+  run.budgetFloor = { ...floor, maxTurns: { ...floor.maxTurns, applied: run.maxTurns }, timeoutMs: { ...floor.timeoutMs, applied: run.timeoutMs } };
+}

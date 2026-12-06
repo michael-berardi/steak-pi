@@ -14,6 +14,7 @@ import {
   normalizeDispatch,
 } from "../src/subagents/policy.ts";
 import { renderSubagentResult } from "../src/subagents/render.ts";
+import { clampResumeBudget } from "../src/subagents/local-budget.ts";
 import { USAP_VERSION, emptyUsage, type RunRecord, type UsageTotals, type WorkerResult } from "../src/subagents/types.ts";
 
 const LOCAL = "local/my-model";
@@ -66,6 +67,22 @@ describe("local route budget floors", () => {
     expect(run.timeoutMs).toBe(LOCAL_MIN_TIMEOUT_MS);
     expect(run.budgetFloor).toMatchObject({ maxTurns: { asked: 300, applied: 300 }, timeoutMs: { asked: 600_000, applied: LOCAL_MIN_TIMEOUT_MS } });
     expect(budgetFloorNote(run.budgetFloor)).not.toContain("maxTurns");
+  });
+
+  it("a resume clamps to the checkpoint's budgets and records the clamped values as applied", () => {
+    const run = dispatch(LOCAL, { maxTurns: 16, timeoutMs: 900_000 }); // floor: 96 turns, 60 min
+    clampResumeBudget(run, { maxTurns: 48, timeoutMs: 30 * 60_000 });
+    expect(run.maxTurns).toBe(48);
+    expect(run.timeoutMs).toBe(30 * 60_000);
+    expect(run.budgetFloor).toMatchObject({ maxTurns: { asked: 16, applied: 48 }, timeoutMs: { asked: 900_000, applied: 30 * 60_000 } });
+    expect(budgetFloorNote(run.budgetFloor)).toContain("maxTurns 16 -> 48");
+    expect(budgetFloorNote(run.budgetFloor)).toContain("timeoutMs 900000 -> 1800000 (30 min)");
+
+    // A checkpoint from before the floor: nothing is raised any more, so no floor is recorded.
+    const old = dispatch(LOCAL, { maxTurns: 16, timeoutMs: 900_000 });
+    clampResumeBudget(old, { maxTurns: 16, timeoutMs: 900_000 });
+    expect(old).toMatchObject({ maxTurns: 16, timeoutMs: 900_000 });
+    expect(old.budgetFloor).toBeUndefined();
   });
 
   it("leaves hosted routes untouched", () => {
@@ -142,6 +159,39 @@ describe("local route continuation after a budget stop", () => {
     expect(settled.tasks[0].turns).toBe(7);
     const rendered = renderSubagentResult({ details: { run: { ...settled, runId: settled.id } } }, { expanded: true }).render(160).join("\n");
     expect(rendered).toContain("continued 1x (turn_budget after 4 turns)");
+    await coordinator.shutdown();
+  });
+
+  it("a transient failure on the turn that used the last of the allowance continues like a turn-budget stop", async () => {
+    const budgets: number[] = [];
+    const coordinator = new Coordinator(async ({ run, onProgress }) => {
+      const budget = workerTurnBudget(run);
+      budgets.push(budget);
+      onProgress({ sessionFile: "/tmp/local-worker.jsonl" });
+      if (budgets.length === 1) return { state: "failed", output: "partial", turns: budget, usage: usage(budget), error: "Connection error." };
+      return { state: "done", output: "finished", turns: 2, usage: usage(2) };
+    }, { scheduler: new Scheduler(1), machineSlots: new NoopSlots() });
+    coordinator.start(runRecord("local-transient-limit", LOCAL, 4, 30 * 60_000));
+    const settled = await coordinator.wait("local-transient-limit", "all");
+    expect(budgets).toEqual([4, 4]);
+    expect(settled.tasks[0].state).toBe("done");
+    expect(settled.tasks[0].continuations).toBe(1);
+    expect(settled.tasks[0].continuationReasons).toEqual(["turn_budget after 4 turns"]);
+    expect(settled.tasks[0].autoResumes).toBeUndefined();
+    await coordinator.shutdown();
+  });
+
+  it("a hosted transient failure at the turn limit still ends with the refused auto-resume", async () => {
+    const coordinator = new Coordinator(async ({ run, onProgress }) => {
+      onProgress({ sessionFile: "/tmp/hosted-worker.jsonl" });
+      const budget = workerTurnBudget(run);
+      return { state: "failed", output: "partial", turns: budget, usage: usage(budget), error: "Connection error." };
+    }, { scheduler: new Scheduler(1), machineSlots: new NoopSlots() });
+    coordinator.start(runRecord("hosted-transient-limit", HOSTED, 4, 30 * 60_000));
+    const settled = await coordinator.wait("hosted-transient-limit", "all");
+    expect(settled.tasks[0].state).toBe("failed");
+    expect(settled.tasks[0].continuations).toBeUndefined();
+    expect(settled.tasks[0].error).toMatch(/exhausted the 4-turn limit; automatic resume refused after Connection error/);
     await coordinator.shutdown();
   });
 

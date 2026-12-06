@@ -305,9 +305,13 @@ export function readModelLayout(path: string, options: LoadOptions): ModelLayout
   }
 }
 
-/** The fallback: every weight byte resident, the profile's KV figure, no recurrent state known. */
-export function profileLayout(modelBytes: number, kvPerToken: number): ModelLayout {
-  return { weights: { gpu: modelBytes, cpu: 0, streamed: 0, unused: 0 }, kvCellBytes: kvPerToken, recurrentBytesPerSeq: 0, indexer: false, measured: false };
+/**
+ * The fallback: every weight byte resident, the profile's KV figure, no recurrent state known. The profile's figure was computed
+ * at q8_0, so it is scaled to the larger of the K and V cache types in use (f16 about doubles it, q4_0 about halves it).
+ */
+export function profileLayout(modelBytes: number, kvPerToken: number, types: KvTypes = Q8_0_KV_TYPES): ModelLayout {
+  const kvCellBytes = Math.ceil(kvPerToken * Math.max(types.k, types.v) / KV_BYTES_PER_ELEMENT);
+  return { weights: { gpu: modelBytes, cpu: 0, streamed: 0, unused: 0 }, kvCellBytes, recurrentBytesPerSeq: 0, indexer: false, measured: false };
 }
 
 /** The draft model's weights and KV cache; a draft whose header cannot be read counts its file size and no KV. */

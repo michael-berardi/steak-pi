@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { ensure, pidHolder, release, systemDeps, type EnsureResult } from "../../src/local/runtime.ts";
-import { LocalError, localDir, readProfile } from "../../src/local/store.ts";
+import { join } from "node:path";
+import { ensure, pidHolder, release, systemDeps, type EnsureResult, type ServerRecord } from "../../src/local/runtime.ts";
+import { LocalError, localDir, readJson, readProfile } from "../../src/local/store.ts";
 import type { LaunchProfile } from "../../src/local/profile.ts";
 import { systemGpuProbe, type GpuProbe } from "../../src/local/gpu-probe.ts";
 import { checkRequest, createGovernor, estimatePromptTokens, requestedOutputTokens, resolveLimits, type Governor, type LocalLimits } from "../../src/local/limits.ts";
@@ -17,6 +18,11 @@ export interface LocalHookDeps {
   release(): Promise<unknown>;
   /** The launch profile of a local model (read-only), for its limits. Defaults to the profile file on disk. */
   profile?(id: string): LaunchProfile | undefined;
+  /**
+   * The context the server for `id` runs at right now (server.json), read before every request so the prompt cap follows a
+   * restart that stepped the context down mid-run. Undefined (or absent) keeps the context the last start reported.
+   */
+  running?(id: string): { ctx: number; askedCtx?: number } | undefined;
   /** GPU utilisation probe. Defaults to the unprivileged `ioreg` read; injected in tests. */
   probe?: GpuProbe;
   now?(): number;
@@ -185,6 +191,11 @@ export function createLocalHook(deps: LocalHookDeps): (pi: ExtensionAPI) => void
       if (!id) return undefined;
       const state = governorFor(id, ctx);
       if (!state) return undefined;
+      const live = deps.running?.(id);
+      if (live && Number.isInteger(live.ctx) && live.ctx > 0) {
+        runningCtx.set(id, { ctx: live.ctx, askedCtx: live.askedCtx ?? runningCtx.get(id)?.askedCtx ?? live.ctx });
+        state.ctx = live.ctx;
+      }
       // Everything stable first, everything that changes per turn last. A local server reuses its prompt cache only for
       // an identical prefix, and the per-turn blocks Steak Pi appends (route availability, todo guidance) sat at the end
       // of the fixed prompt — in front of the whole conversation. Moving them behind the conversation is the local
@@ -244,5 +255,9 @@ export function createLocalHook(deps: LocalHookDeps): (pi: ExtensionAPI) => void
 export default function localModels(pi: ExtensionAPI): void {
   const holder = pidHolder(process.pid);
   const system = () => systemDeps(localDir());
-  createLocalHook({ ensure: (id) => ensure(system(), id, holder), release: () => release(system(), holder) })(pi);
+  const running = (id: string) => {
+    const record = readJson<ServerRecord>(join(localDir(), "server.json"));
+    return record?.id === id && typeof record.ctx === "number" ? { ctx: record.ctx, ...(typeof record.askedCtx === "number" ? { askedCtx: record.askedCtx } : {}) } : undefined;
+  };
+  createLocalHook({ ensure: (id) => ensure(system(), id, holder), release: () => release(system(), holder), running })(pi);
 }

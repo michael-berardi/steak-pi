@@ -823,7 +823,11 @@ export class SubagentCoordinator {
               continue;
             }
             const hasSession = Boolean(task.sessionFile || task.claudeSessionId || task.dshSessionId);
-            if (localRoute && result.state === "failed" && partialReasonOf(result.state, result.error, true) === "turn_budget"
+            // A transient failure (a dropped connection, a 5xx) on the turn that used the last of the allowance is a turn-budget
+            // stop too: on a local route it continues the session like one instead of ending as a refused auto-resume.
+            const transientAtLimit = result.state === "failed" && safeTurns(result.turns, 0) >= turnAllowance
+              && transientFailure(result.error, 0) !== undefined;
+            if (localRoute && result.state === "failed" && (partialReasonOf(result.state, result.error, true) === "turn_budget" || transientAtLimit)
               && (task.continuations ?? 0) < MAX_LOCAL_CONTINUATIONS && hasSession
               && !isTerminal(task.state) && !taskRuntime.stopState && !taskRuntime.controller.signal.aborted
               && this.remainingRunBudgetMs(runtime) >= MIN_RESUME_BUDGET_MS) {

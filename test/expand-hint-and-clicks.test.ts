@@ -4,6 +4,7 @@ import {
   CURSOR_REPLY_TIMEOUT_MS,
   DISABLE_CLICK_REPORTING,
   ENABLE_CLICK_REPORTING,
+  OWED_REPLY_EXPIRY_MS,
   clickExpandLogPath,
   createClickLog,
   disposeMainScreenClicks,
@@ -212,6 +213,55 @@ describe("main-screen click-to-expand bridge", () => {
     // Nothing owed any more: an unrelated reply passes through.
     expect(f.send("\x1b[40;1R")).toBeUndefined();
     expect(debug.join("\n")).not.toContain("did not answer");
+  });
+
+  it("a late reply for the first probe uses the cursor line it was written at, and the retry's reply is only consumed", async () => {
+    vi.useFakeTimers();
+    const f = fakeTui(100, 80);
+    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
+    click(f, 7, 10); // probe 1 at cursor line 80
+    f.tui.hardwareCursorRow = 85; // Pi rendered 5 more lines before the retry
+    await expireProbe(); // probe 2 at cursor line 85
+    expect(f.writes.filter((w) => w === "\x1b[6n")).toHaveLength(2);
+    // The first reply is probe 1's: cursor on screen row 40 when the cursor line was 80.
+    expect(f.send("\x1b[40;1R")).toEqual({ consume: true });
+    expect(f.mouse).toEqual([expect.objectContaining({ y: 50 })]);
+    // The retry's reply comes next: consumed, never dispatched again.
+    expect(f.send("\x1b[45;1R")).toEqual({ consume: true });
+    expect(f.mouse).toHaveLength(1);
+  });
+
+  it("a reply owed to an earlier click never dispatches the next one", async () => {
+    vi.useFakeTimers();
+    const f = fakeTui(100, 80);
+    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
+    click(f, 7, 10); // click A, probe at line 80
+    f.tui.hardwareCursorRow = 90;
+    click(f, 7, 20); // click B replaces A, probe at line 90
+    expect(f.send("\x1b[40;1R")).toEqual({ consume: true }); // A's reply
+    expect(f.mouse).toHaveLength(0);
+    expect(f.send("\x1b[50;1R")).toEqual({ consume: true }); // B's reply: line 90 + (20 - 50) = 60
+    expect(f.mouse).toEqual([expect.objectContaining({ y: 60 })]);
+  });
+
+  it("forgets owed replies after a while, so ctrl+F3 (ESC[1;5R) reaches the editor", async () => {
+    vi.useFakeTimers();
+    const f = fakeTui(5, 4);
+    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
+    click(f); await expireProbe(); await expireProbe(); // two probes, never answered
+    expect(f.send("\x1b[1;5R")).toEqual({ consume: true }); // within the window it still counts as a late reply
+    await vi.advanceTimersByTimeAsync(OWED_REPLY_EXPIRY_MS);
+    expect(f.send("\x1b[1;5R")).toBeUndefined();
+  });
+
+  it("owes nothing once reporting is turned off", async () => {
+    vi.useFakeTimers();
+    const f = fakeTui(5, 4);
+    installMainScreenClicks(f.tui as unknown as ClickTui, { debug: () => {}, unavailable: () => {} });
+    click(f); await expireProbe(); await expireProbe();
+    click(f); await expireProbe(); await expireProbe(); // degraded: reporting off
+    expect(f.writes[f.writes.length - 1]).toBe(DISABLE_CLICK_REPORTING);
+    expect(f.send("\x1b[1;5R")).toBeUndefined();
   });
 
   it("does not time out when the reply is already queued behind a stalled event loop", async () => {

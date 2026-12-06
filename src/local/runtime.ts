@@ -24,7 +24,7 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { availableMemory, diskUsedPercent, DISK_MAX_PERCENT, gib } from "./hardware.ts";
 import { chooseContext, DEFAULT_MIN_CTX, describeNeed, kvFloorBytes, loadOptions, profileLayout, readDraftLayout, readModelLayout, startNeed, type StartNeed } from "./memory.ts";
-import { listProfiles, LocalError, readJson, readProfile, withLock, writeAtomic } from "./store.ts";
+import { listProfiles, LocalError, readJson, readProfile, tryLockSync, withLock, writeAtomic } from "./store.ts";
 import { resolveServer, serverArgs, type LaunchProfile } from "./profile.ts";
 import { resolveLimits } from "./limits.ts";
 import { activeHold, type HoldProbe } from "./hold.ts";
@@ -234,7 +234,7 @@ export function estimateStart(profile: LaunchProfile, ctx = profile.ctx): StartN
   const measured = profile.source.kind === "file" ? readModelLayout(profile.source.path, options) : undefined;
   const layout = measured
     ? { ...measured, kvCellBytes: Math.max(measured.kvCellBytes, kvFloorBytes(profile.kvBytesPerToken, options.kvTypes)) }
-    : profileLayout(profile.modelBytes, profile.kvBytesPerToken);
+    : profileLayout(profile.modelBytes, profile.kvBytesPerToken, options.kvTypes);
   const draft = options.draftPath ? readDraftLayout(options.draftPath, ctx, options) : undefined;
   return startNeed({ ctx, layout, ...(draft ? { draft } : {}), adapters: adapterBytes(profile), options });
 }
@@ -558,6 +558,12 @@ export const RESTART_WINDOW_MS = 30 * 60_000;
 /** `decode() failed: Compute error` this many times within DECODE_WINDOW_MS counts as a poisoned backend on its own. */
 export const DECODE_FAILURE_LIMIT = 3;
 export const DECODE_WINDOW_MS = 5 * 60_000;
+/**
+ * How long a restart waits for the directory lock before it gives up (lock-busy), and how often it tries. Well past the two
+ * minutes after which a lock counts as abandoned, so only a lock that keeps being taken by live commands can exhaust it.
+ */
+export const RESTART_LOCK_WAIT_MS = 5 * 60_000;
+const RESTART_LOCK_POLL_MS = 100;
 /** The most of a log the watch reads in one poll (a runaway log must not stall the supervisor). */
 const WATCH_READ_MAX = 1024 * 1024;
 
@@ -578,13 +584,20 @@ function saveRestarts(deps: Deps, file: RestartFile): void {
  * A llama-server log line that shows a poisoned GPU backend: "kIOGPUCommandBufferCallbackError..." (a failed Metal command
  * buffer) or "backend is in error state" (llama.cpp refusing every graph after one) are fatal at once; `decode() failed:
  * Compute error` only counts when it repeats. Lines the supervisor itself wrote are never matched.
+ *
+ * Only llama.cpp's own diagnostic line shapes count, matched from the start of the message (after the optional
+ * `10.52.188.338 E ` timestamp and level; with a level, only `E`): a request or prompt dump that merely contains one of these
+ * strings (a user pasting a log, say) never restarts the server.
  */
 export function backendErrorOf(line: string): { cause: string; fatal: boolean } | undefined {
   if (line.startsWith("supervisor:")) return undefined;
-  const buffer = /kIOGPUCommandBufferCallbackError\w*/.exec(line);
-  if (buffer) return { cause: `Metal command buffer failed: ${buffer[0]}`, fatal: true };
-  if (/backend is in error state/.test(line)) return { cause: "Metal backend in error state", fatal: true };
-  if (/decode\(\) failed: Compute error/.test(line)) return { cause: "repeated decode() failed: Compute error", fatal: false };
+  const prefixed = /^\d+\.\d+\.\d+\.\d+ ([A-Z]) (.*)$/.exec(line);
+  if (prefixed && prefixed[1] !== "E") return undefined;
+  const message = (prefixed ? prefixed[2] : line).trimEnd();
+  const buffer = /^(?:error|ggml_metal_\w+: error): [^{}"]*\((?:[0-9A-Fa-f]+:)?(kIOGPUCommandBufferCallbackError\w*)\)$/.exec(message);
+  if (buffer) return { cause: `Metal command buffer failed: ${buffer[1]}`, fatal: true };
+  if (/^ggml_metal_\w+: backend is in error state\b[^{}"]*$/.test(message)) return { cause: "Metal backend in error state", fatal: true };
+  if (/^(?:srv|slot)\s+\w+: (?:id\s+\d+\s*\|\s*task\s+-?\d+\s*\|\s*)?decode\(\) failed: Compute error\.?$/.test(message)) return { cause: "repeated decode() failed: Compute error", fatal: false };
   return undefined;
 }
 
@@ -693,28 +706,42 @@ async function restartServer(deps: Deps, profile: LaunchProfile, binary: string,
   await stopChild(deps, child);
   if (!(await waitPortFree(deps, profile.port))) return giveUp(`port ${profile.port} still held after stopping the server`);
   if (asked()) return { stop: "signal" };
+  // The lock is polled without blocking, so a stop asked for meanwhile ends the restart at once: `stop` holds the lock while
+  // it waits (up to 30 s) for this supervisor, and a blocking wait here would deadlock with it until one side gave up.
+  let unlock: (() => void) | undefined;
+  for (const deadline = deps.now() + RESTART_LOCK_WAIT_MS; ;) {
+    if (asked()) return { stop: "signal" };
+    unlock = tryLockSync(deps.dir);
+    if (unlock) break;
+    if (deps.now() >= deadline) return giveUp(`restart refused (lock-busy): another steak-pi local command held the lock for ${Math.round(RESTART_LOCK_WAIT_MS / 1000)}s`);
+    await deps.sleep(RESTART_LOCK_POLL_MS);
+  }
   try {
-    return await withLock(deps.dir, async () => {
-      if (asked()) return { stop: "signal" } as Restart;
-      const record = readJson<ServerRecord>(serverPath(deps));
-      const ranAt = record?.ctx ?? profile.ctx;
-      const askedCtx = record?.askedCtx ?? profile.ctx;
-      const admitted = await preflight(deps, { ...profile, ctx: Math.min(ranAt, profile.ctx) }, undefined);
-      const next = track(deps.spawnServer(binary, serverArgs(profile, admitted.ctx), logPath(deps)));
-      const restarts = recent.length + 1;
-      saveRestarts(deps, { history: [...file.history, { at: deps.now(), cause, ctx: admitted.ctx, askedCtx }] });
-      if (record) {
-        writeAtomic(serverPath(deps), `${JSON.stringify({
-          ...record, serverPid: next.pid, serverStart: deps.procStart(next.pid), ctx: admitted.ctx, askedCtx, availableBytes: admitted.free,
-          restartedAt: deps.now(), restartCause: cause, restarts: (record.restarts ?? 0) + 1,
-        })}\n`);
-      }
-      note(deps, `supervisor: local/${profile.id} restarted llama-server at ${ctxText({ ctx: admitted.ctx, askedCtx, availableBytes: admitted.free })} (restart ${restarts} of ${RESTART_LIMIT} in ${Math.round(RESTART_WINDOW_MS / 60_000)} min)`);
-      return { child: next };
-    });
+    if (asked()) return { stop: "signal" };
+    // The record must still name this server: a stop or another start that ran while this one waited owns the slot now.
+    const record = readJson<ServerRecord>(serverPath(deps));
+    if (record?.id !== profile.id || record.serverPid !== child.pid) {
+      note(deps, `supervisor: backend error (${cause}); not restarting: server.json no longer names this server`);
+      return { stop: "signal", cause: `${cause}; not restarted: server.json no longer names this server` };
+    }
+    const ranAt = record.ctx ?? profile.ctx;
+    const askedCtx = record.askedCtx ?? profile.ctx;
+    const admitted = await preflight(deps, { ...profile, ctx: Math.min(ranAt, profile.ctx) }, undefined);
+    const next = track(deps.spawnServer(binary, serverArgs(profile, admitted.ctx), logPath(deps)));
+    const restarts = recent.length + 1;
+    saveRestarts(deps, { ...file, history: [...file.history, { at: deps.now(), cause, ctx: admitted.ctx, askedCtx }] });
+    writeAtomic(serverPath(deps), `${JSON.stringify({
+      ...record, serverPid: next.pid, serverStart: deps.procStart(next.pid), ctx: admitted.ctx, askedCtx, availableBytes: admitted.free,
+      restartedAt: deps.now(), restartCause: cause, restarts: (record.restarts ?? 0) + 1,
+    })}\n`);
+    note(deps, `supervisor: local/${profile.id} restarted llama-server at ${ctxText({ ctx: admitted.ctx, askedCtx, availableBytes: admitted.free })} (restart ${restarts} of ${RESTART_LIMIT} in ${Math.round(RESTART_WINDOW_MS / 60_000)} min)`);
+    return { child: next };
   } catch (error) {
+    if (asked()) return { stop: "signal" };
     if (!(error instanceof LocalError)) throw error;
     return giveUp(`restart refused (${error.code}): ${error.message}`);
+  } finally {
+    unlock?.();
   }
 }
 
@@ -759,7 +786,9 @@ export async function supervise(deps: Deps, id: string, stopRequested: Promise<v
   }
   await stopChild(deps, child);
   const portReleased = await waitPortFree(deps, profile.port);
-  rmSync(serverPath(deps), { force: true });
+  // Only this supervisor's own record goes: one that names another server (a newer start) is not ours to remove.
+  const last = readJson<ServerRecord>(serverPath(deps));
+  if (last && last.id === profile.id && last.serverPid === child.pid) rmSync(serverPath(deps), { force: true });
   return { reason, portReleased, ...(cause ? { cause } : {}) };
 }
 
