@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.49.29 (2026-12-06)
+
+- **The local start check sizes the KV cache at the cache type in use (`src/local/memory.ts`, `hardware.ts`).** `-ctk`/`-ctv` now set the bytes per KV element (q8_0 about 0.53x f16, q4_0 about 0.28x) for K and V separately, and the attention indexer cache follows `-ctk`. The compute buffer budget is recalibrated from measured `-lv 4` runs at 262144 and 131072 cells (1682 MiB at 262144 x 512, 2761 MiB at 262144 x 1024). A profile can therefore trade `-ub` and `--cache-ram` for a larger context and see the real need.
 
 - **A llama-server with a broken GPU backend is restarted automatically (`src/local/runtime.ts`, `cli.ts`).** On 2026-12-06 another process took GPU memory, and a Metal command buffer failed (`kIOGPUCommandBufferCallbackErrorOutOfMemory`). After that, the shared server answered every request with HTTP 500 "Compute error" while `/health` stayed green. It stayed broken until it was restarted by hand, and two UltraBot schedules failed. The supervisor now watches `server.log` for `kIOGPUCommandBufferCallbackError…`, `backend is in error state`, or `decode() failed: Compute error` (3 times within 5 minutes). When it sees one, it logs `supervisor: backend error (<cause>); restarting` and restarts llama-server with the same arguments. Before the restart it runs the memory check again, which may lower the context but never raises it. Leases stay in place and `server.json` points to the new process. At most 3 restarts happen in 30 minutes. After that, or when the memory check refuses the restart, the server is stopped and the cause is saved in `restarts.json`. `steak-pi local status` shows the last restart and its cause, plus any stop caused by the limit.
 
