@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.27 (2026-12-06)
+
+- **A busy machine no longer drops an AGY session to headless mode (`extensions/agy/acp/transport.ts`, `acp/stream.ts`).** Before each turn, `auto` transport ran `agy acp --help` with an 8 s limit; under heavy load (many panes, local model, builds) that check timed out and the pane silently switched to headless `agy`, showing "agy acp --help failed or reported no ACP support" and raw `› agy read_file:` lines instead of Pi's guarded tools. The probe now retries once with 20 s after a timeout, remembers a confirmed ACP binary per path, mtime and size (an agy upgrade re-checks), and treats a cancelled probe as a cancellation instead of a fallback. When it does fall back, the message names the real cause (`ACP unavailable (<reason>); falling back to headless agy`).
+
 ## 0.49.26 (2026-12-06)
 
 - **Faster local model cold-boot detection (`src/local/runtime.ts`).** `steak-pi local ensure` now polls `/health` every 150 ms instead of 1,000 ms while waiting for `llama-server` to finish loading, cutting up to ~0.85 s of idle polling delay on every cold start.

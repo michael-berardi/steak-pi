@@ -163,7 +163,8 @@ export function streamAgyAcp(
             if (probe.error && probe.error.kind === "cancelled") throw probe.error;
             throw new AgyError("protocol", `USAP agy workers require ACP (\`agy acp --process-per-session\`) so Pi's guarded tool boundary stays enforced, and headless fallback is refused: ${probe.reason}`, { cause: probe.error });
           }
-          acpLog("agy acp --help failed or reported no ACP support; falling back to headless agy");
+          if (probe.error && probe.error.kind === "cancelled") throw probe.error;
+          acpLog(`ACP unavailable (${cleanAgyText(probe.reason, 240)}); falling back to headless agy`);
           await forwardHeadless(stream, model, context, { ...options, cwd });
           return;
         }

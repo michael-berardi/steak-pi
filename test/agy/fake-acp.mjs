@@ -18,6 +18,11 @@ if (args[0] !== "acp") {
 }
 if (args[1] === "--help") {
   if (scenario === "no-acp-help") { process.stderr.write("unrecognized command: acp\n"); process.exit(2); }
+  if (scenario === "slow-acp-help" || scenario === "slow-once-acp-help") {
+    const { existsSync, writeFileSync } = await import("node:fs");
+    const mark = `${process.env.FAKE_ACP_LOG}.slow-help`;
+    if (scenario === "slow-acp-help" || !existsSync(mark)) { writeFileSync(mark, "1"); await new Promise((r) => setTimeout(r, 5000)); }
+  }
   process.stdout.write("agy acp: Agent Client Protocol server\n  --process-per-session\n  --disable-telemetry\n");
   process.exit(0);
 }

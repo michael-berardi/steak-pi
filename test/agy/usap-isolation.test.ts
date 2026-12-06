@@ -38,6 +38,7 @@ describe("Antigravity ACP per-session isolation for concurrent USAP workers", ()
   const saved = { ...process.env };
 
   beforeEach(async () => {
+    (await import("../../extensions/agy/acp/transport.ts")).forgetAcpProbes();
     await resetAcpSessions();
     dir = mkdtempSync(join(tmpdir(), "agy-usap-isolation-"));
     const log = join(dir, "acp.log");

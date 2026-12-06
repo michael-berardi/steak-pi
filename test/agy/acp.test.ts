@@ -8,7 +8,7 @@ import { constantTimeEqual, startMcpBridge } from "../../extensions/agy/acp/mcp-
 import { effortForAcp, learnedContextWindows, normalizeAcpUsage, readAgyTranscriptUsageDelta } from "../../extensions/agy/acp/options.ts";
 import { forgetInProcessProbes, MODELS_CACHE_ENV, readCachedContextWindows, recordLearnedContextWindow, resolveAgyBinary } from "../../extensions/agy/probe-cache.ts";
 import { toPiModel } from "../../extensions/agy/models.ts";
-import { acpLogs, clearAcpLog, probeAcpSupport, resolveTransport, setAcpLog } from "../../extensions/agy/acp/transport.ts";
+import { acpLogs, clearAcpLog, forgetAcpProbes, probeAcpSupport, probeAcpSupportDetailed, resolveTransport, setAcpLog } from "../../extensions/agy/acp/transport.ts";
 import { streamAgyAcp } from "../../extensions/agy/acp/stream.ts";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import agyExtension from "../../extensions/agy/index.ts";
@@ -32,7 +32,7 @@ const waitFor = async (cond: () => boolean, ms = 6000) => {
 const permissionAnswers: string[] = [];
 
 beforeEach(() => {
-  clearModelCache(); resetAcpSessionsForTest(); clearAcpLog(); logs.length = 0;
+  clearModelCache(); forgetAcpProbes(); resetAcpSessionsForTest(); clearAcpLog(); logs.length = 0;
   writeFileSync(log, "");
   permissionAnswers.length = 0;
   Object.assign(process.env, {
@@ -173,7 +173,7 @@ describe("errors and fallback", () => {
     expect(message.stopReason).toBe("stop");
     expect(message.content[0].text).toContain("Git rebase");
     expect(entries().some((e) => e.event === "argv" && e.args[0] === "--input-format")).toBe(true);
-    expect(logs.join(" ")).toMatch(/agy acp --help failed/i);
+    expect(logs.join(" ")).toMatch(/ACP unavailable \(installed agy .* does not support ACP .*unrecognized command: acp.*\); falling back to headless/i);
   });
   it("auto mode falls back with a logged reason when ACP initialize fails", async () => {
     process.env.FAKE_ACP_SCENARIO = "auth";
@@ -187,6 +187,38 @@ describe("errors and fallback", () => {
     expect(await probeAcpSupport({ bin: FAKE, env: process.env })).toBe(true);
     process.env.FAKE_ACP_SCENARIO = "no-acp-help";
     expect(await probeAcpSupport({ bin: FAKE, env: process.env, force: true })).toBe(false);
+  });
+  it("retries a timed-out ACP probe once instead of dropping a busy machine to headless", async () => {
+    forgetAcpProbes();
+    process.env.FAKE_ACP_SCENARIO = "slow-once-acp-help";
+    const probe = await probeAcpSupportDetailed({ bin: FAKE, env: process.env, force: true, timeoutMs: 300, retryTimeoutMs: 4000 });
+    expect(probe.supported).toBe(true);
+    expect(logs.join(" ")).toMatch(/timed out after 0.3 s.*retrying once/i);
+  });
+  it("names both timeouts when the ACP probe never answers", async () => {
+    forgetAcpProbes();
+    process.env.FAKE_ACP_SCENARIO = "slow-acp-help";
+    const probe = await probeAcpSupportDetailed({ bin: FAKE, env: process.env, force: true, timeoutMs: 200, retryTimeoutMs: 300 });
+    expect(probe.supported).toBe(false);
+    expect(probe.supported ? "" : probe.reason).toMatch(/timed out after 0.2 s and again after 0.3 s/);
+  });
+  it("remembers a confirmed ACP binary so a later slow probe cannot flip the session to headless", async () => {
+    forgetAcpProbes();
+    expect(await probeAcpSupport({ bin: FAKE, env: process.env })).toBe(true);
+    process.env.FAKE_ACP_SCENARIO = "slow-acp-help";
+    const started = Date.now();
+    const probe = await probeAcpSupportDetailed({ bin: FAKE, env: process.env, timeoutMs: 200, retryTimeoutMs: 300 });
+    expect(probe.supported).toBe(true);
+    expect(Date.now() - started).toBeLessThan(150);
+  });
+  it("a cancelled ACP probe is a cancellation, not a headless fallback", async () => {
+    forgetAcpProbes();
+    process.env.FAKE_ACP_SCENARIO = "slow-acp-help";
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 100);
+    const probe = await probeAcpSupportDetailed({ bin: FAKE, env: process.env, force: true, signal: controller.signal, timeoutMs: 2000, retryTimeoutMs: 2000 });
+    expect(probe.supported).toBe(false);
+    expect(probe.supported ? undefined : probe.error?.kind).toBe("cancelled");
   });
 });
 
