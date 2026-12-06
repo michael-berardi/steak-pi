@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.49.30 (2026-12-06)
 
 Fixes from the Opus 5.5 review of 0.49.29.
 
