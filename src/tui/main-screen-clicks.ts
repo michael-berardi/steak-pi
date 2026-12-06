@@ -26,7 +26,7 @@
  * terminal selection keeps working.
  */
 
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
@@ -90,11 +90,15 @@ export interface ClickLog {
   unavailable(message: string): void;
 }
 
-function fileDebugLog(path: string | undefined): (message: string) => void {
+/** The debug log never grows past this: it rotates to `<path>.1` (one old copy kept). */
+export const CLICK_EXPAND_LOG_MAX_BYTES = 256 * 1024;
+
+export function fileDebugLog(path: string | undefined, maxBytes = CLICK_EXPAND_LOG_MAX_BYTES): (message: string) => void {
   return (message) => {
     if (!path) return;
     try {
       mkdirSync(dirname(path), { recursive: true });
+      try { if (statSync(path).size >= maxBytes) renameSync(path, `${path}.1`); } catch { /* no log yet */ }
       appendFileSync(path, `${new Date().toISOString()} pid=${process.pid} ${message}\n`, { mode: 0o600 });
     } catch { /* debug log is best-effort */ }
   };

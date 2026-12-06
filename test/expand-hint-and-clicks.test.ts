@@ -281,3 +281,23 @@ describe("main-screen click-to-expand bridge", () => {
     expect(clickExpandLogPath({ STEAK_PI_CLICK_EXPAND_LOG: "0" })).toBeUndefined();
   });
 });
+
+
+describe("click-expand debug log", () => {
+  it("rotates at its size bound and keeps one old copy", async () => {
+    const { mkdtempSync, readFileSync, existsSync, rmSync, statSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { fileDebugLog } = await import("../src/tui/main-screen-clicks.ts");
+    const dir = mkdtempSync(join(tmpdir(), "click-log-"));
+    try {
+      const path = join(dir, "click-expand.log");
+      const log = fileDebugLog(path, 200);
+      for (let i = 0; i < 20; i++) log(`line ${i} ${"x".repeat(40)}`);
+      expect(statSync(path).size).toBeLessThan(200 + 120);
+      expect(existsSync(`${path}.1`)).toBe(true);
+      expect(existsSync(`${path}.2`)).toBe(false);
+      expect(readFileSync(path, "utf8")).toMatch(/line 19/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

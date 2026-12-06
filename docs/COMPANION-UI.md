@@ -139,7 +139,7 @@ collapse into one outcome-focused block (1–3 lines) using Pi's native
   off with `STEAK_PI_CLICK_EXPAND=1` or `0`. Reporting is switched off whenever
   Pi stops or suspends, so the shell never receives mouse codes. Each click asks
   the terminal for the cursor position (`ESC[6n`); a slow reply is retried once,
-  and problems go only to `~/.cache/steak-pi/click-expand.log` (override with
+  and problems go only to `~/.cache/steak-pi/click-expand.log` (capped at 256 KiB, one rotated copy) (override with
   `STEAK_PI_CLICK_EXPAND_LOG`, `0` disables). If the terminal never answers,
   click reporting turns itself off. Pi shows one notice per session about it, and
   only when you forced the feature on with `STEAK_PI_CLICK_EXPAND=1`.
