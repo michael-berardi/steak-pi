@@ -44,8 +44,9 @@ function fixture(current: string, next: string, subdir = "") {
   const bin = join(home, "bin"); mkdirSync(bin);
   writeFileSync(join(bin, "git"), `#!/bin/sh\n[ "$1" = clone ] && [ "$6" = "v${next}" ] || exit 1\ncp -R "$7" "$8"\n`, { mode: 0o755 });
   writeFileSync(join(bin, "pi"), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  // No running Pi session unless a test says otherwise (the machine running the tests may run Pi).
-  writeFileSync(join(bin, "ps"), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  // No running Pi session unless a test says otherwise (the machine running the tests may run Pi). launchd's row proves the
+  // listing is complete; a listing without it proves nothing and keeps every release.
+  writeFileSync(join(bin, "ps"), '#!/bin/sh\necho "    1 02-00:00:00 /sbin/launchd"\n', { mode: 0o755 });
   const agent = join(home, "agent");
   mkdirSync(agent);
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`../share/steak-pi/releases/${current}/package`], theme: "x" }));
@@ -289,18 +290,30 @@ describe("steak-pi update for release-folder installs", { timeout: 60_000 }, () 
     const f = fixture("0.16.0", "0.17.0");
     // 0.1.0 was retired an hour ago; a "pi" process that started two hours ago may still be loading it.
     writeFileSync(join(f.releases, "0.1.0", ".retired-at"), String(Date.now() - 3600_000));
-    writeFileSync(join(f.home, "bin", "ps"), '#!/bin/sh\necho "02:00:00 pi"\n', { mode: 0o755 });
+    writeFileSync(join(f.home, "bin", "ps"), '#!/bin/sh\necho "    1 02-00:00:00 /sbin/launchd"\necho "  500 02:00:00 pi"\n', { mode: 0o755 });
     const r = run(f, "0.16.0", ["update"], "v0.17.0");
     expect(r.status, r.stderr).toBe(0);
     expect(existsSync(join(f.releases, "0.1.0", "package"))).toBe(true);
     // Once that session is gone, the next update or session start removes it.
-    writeFileSync(join(f.home, "bin", "ps"), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(f.home, "bin", "ps"), '#!/bin/sh\necho "    1 02-00:00:00 /sbin/launchd"\n', { mode: 0o755 });
     const pruned = spawnSync(process.execPath, ["--no-warnings", join(f.releases, "0.17.0", "package", "src", "update-cli.ts"), "--prune", f.releases, "0.17.0"], {
       // The prune reads the launcher pin: the fixture's, never the operator's.
       encoding: "utf8", env: hermeticEnv(f.home, { PATH: `${join(f.home, "bin")}:${process.env.PATH}`, PI_CODING_AGENT_DIR: f.agent, STEAK_PI_BIN_DIR: shimDir(f.home) }),
     });
     expect(pruned.stdout).toContain("Removed old release 0.1.0.");
     expect(existsSync(join(f.releases, "0.16.0", "package"))).toBe(true); // the rollback waits for 0.17.0 to run once
+  });
+
+  it("keeps every old release when a sandboxed ps hides other processes (2026-12-06: 0.49.27 removed under live slots)", () => {
+    const f = fixture("0.16.0", "0.17.0");
+    writeFileSync(join(f.releases, "0.1.0", ".retired-at"), String(Date.now() - 3600_000));
+    writeFileSync(join(f.releases, "0.16.0", ".ran-at"), String(Date.now())); // settled: only the listing can keep 0.1.0
+    writeFileSync(join(f.home, "bin", "ps"), '#!/bin/sh\necho "  900 00:05 sh"\n', { mode: 0o755 }); // only its own process
+    const pruned = spawnSync(process.execPath, ["--no-warnings", join(f.releases, "0.16.0", "package", "src", "update-cli.ts"), "--prune", f.releases, "0.16.0"], {
+      encoding: "utf8", env: hermeticEnv(f.home, { PATH: `${join(f.home, "bin")}:${process.env.PATH}`, PI_CODING_AGENT_DIR: f.agent, STEAK_PI_BIN_DIR: shimDir(f.home) }),
+    });
+    expect(pruned.stdout).not.toContain("Removed old release");
+    expect(existsSync(join(f.releases, "0.1.0", "package"))).toBe(true);
   });
 
   it("--check reports the release Pi loads, not an older CLI (2026-11-04)", () => {

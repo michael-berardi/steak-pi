@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { installerShimPath, markReleaseRan, parsePiStarts, pinnedVersions, pruneReleases, ROLLBACK_MAX_AGE_MS, shimPinnedVersion } from "../src/update-releases.ts";
+import { installerShimPath, markReleaseRan, parsePiListing, parsePiStarts, pinnedVersions, pruneReleases, ROLLBACK_MAX_AGE_MS, shimPinnedVersion } from "../src/update-releases.ts";
 
 const NOW = 2_000_000_000_000;
 const HOUR = 60 * 60 * 1000;
@@ -129,6 +129,22 @@ describe("release-folder pruning (no debris, never under a live session)", () =>
   it("parses Pi process ages from ps etime output and ignores other processes", () => {
     const output = ["  05:00 pi", "01:00:00 /usr/local/bin/pi", "2-00:00:00 pi-rpc", "00:10 node", "03:00 pipeline"].join("\n");
     expect(parsePiStarts(output, NOW)).toEqual([NOW - 5 * 60_000, NOW - HOUR, NOW - 48 * HOUR]);
+  });
+
+  it("trusts a process listing only when it proves it sees other processes (2026-12-06)", () => {
+    const full = ["    1 02-01:00:00 /sbin/launchd", " 2853 01-00:00:00 pi", "  900    05:00 node"].join("\n");
+    expect(parsePiListing(full, NOW)).toEqual([NOW - 24 * HOUR]);
+    // A sandboxed ps that hides other processes, or lists pids without their ages, proves nothing.
+    expect(parsePiListing(["  900    05:00 node"].join("\n"), NOW)).toBeUndefined();
+    expect(parsePiListing(["    1 - /sbin/launchd", " 2853 - pi"].join("\n"), NOW)).toBeUndefined();
+    expect(parsePiListing("", NOW)).toBeUndefined();
+  });
+
+  it("keeps a release live sessions load when the listing is sandbox-restricted", () => {
+    const root = releases(["0.1.0", "0.2.0", "0.3.0"], { "0.1.0": NOW - HOUR, "0.2.0": NOW - HOUR / 2 });
+    writeFileSync(join(root, "0.3.0", ".ran-at"), String(NOW));
+    const piStarts = parsePiListing("  900    05:00 node", NOW);
+    expect(pruneReleases(root, "0.3.0", { ...none, piStarts }).removed).toEqual([]);
   });
 
   it("marks a release folder as run once and reports whether older folders exist", () => {

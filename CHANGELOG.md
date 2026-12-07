@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.32 (2026-12-06)
+
+- **Release pruning no longer deletes a release live sessions are loading when `ps` cannot see them (`src/update-releases.ts`).** Pruning asked `ps` which Pi sessions were running and read an empty answer as "none". Run from a sandboxed agent shell, `ps` succeeds but hides other processes, so `steak-pi update` removed 0.49.27 and 0.49.28 under two day-old slots, which then showed "Extension path does not exist" on every new session. A listing now counts only when it shows launchd (pid 1) with its age; anything less keeps every older release. Tests cover a hidden listing, a listing without ages, and the update path end to end.
+
 ## 0.49.31 (2026-12-06)
 
 - **Local backend-error restarts check stop requests and record ownership before every give-up or spawn (`src/local/runtime.ts`).** `restartServer` now checks `asked()` after stopping the child, before each give-up (`RESTART_LIMIT`, `waitPortFree`, lock-busy), and after `preflight` before spawning a replacement. A displaced supervisor whose `server.json` no longer names its child never writes `gaveUp` to `restarts.json`, including when a replacement server holds the port.

@@ -122,10 +122,29 @@ export function parsePiStarts(output: string, now = Date.now()): number[] {
   return starts;
 }
 
-/** Start times of running Pi processes (names only are read), or undefined when they cannot be listed. */
+/**
+ * Start times of Pi processes in `ps -axo pid=,etime=,comm=` output, or undefined when the listing does not prove it sees
+ * every process. A sandboxed shell (an agent's restricted Bash, a Seatbelt profile) can run `ps` successfully and still hide
+ * other processes, or list their pids without their ages. Read as "no Pi session is running", that deleted releases live
+ * sessions were loading (2026-12-06: 0.49.27 and 0.49.28 vanished under two day-old slots, which then failed with
+ * "Extension path does not exist"). The listing counts only when it shows pid 1 (launchd or init) with a readable age.
+ */
+export function parsePiListing(output: string, now = Date.now()): number[] | undefined {
+  let sawInit = false;
+  const ages: string[] = [];
+  for (const line of output.split("\n")) {
+    const match = line.trim().match(/^(\d+)\s+(\S+)\s+(.+)$/);
+    if (!match) continue;
+    if (match[1] === "1" && /^(?:\d+-)?(?:\d+:)?\d+:\d+$/.test(match[2])) sawInit = true;
+    ages.push(`${match[2]} ${match[3]}`);
+  }
+  return sawInit ? parsePiStarts(ages.join("\n"), now) : undefined;
+}
+
+/** Start times of running Pi processes (names only are read), or undefined when they cannot all be listed. */
 export function runningPiStarts(now = Date.now()): number[] | undefined {
   try {
-    return parsePiStarts(execFileSync("ps", ["-axo", "etime=,comm="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 }), now);
+    return parsePiListing(execFileSync("ps", ["-axo", "pid=,etime=,comm="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 }), now);
   } catch { return undefined; }
 }
 
