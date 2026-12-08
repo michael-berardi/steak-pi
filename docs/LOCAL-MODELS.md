@@ -385,8 +385,7 @@ nothing, so the idle grace starts as soon as the last run anywhere has settled; 
 whatever happens to the session afterwards (a model change that fires no event, a pane left open for hours). When a
 session starts on a local model or switches to one, the server is warmed in the background and its lease is returned
 at once, so the first prompt inside the grace period does not wait. A refusal is shown with its named cause and tried
-again on the next prompt. Sessions on any other model never touch it. USAP workers do not load extensions; they use
-`ensure`/`release`, below.
+again on the next prompt. Sessions on any other model never touch it. To keep cold prefill latency low, local sessions apply a fixed-prompt token cap (`STEAK_PI_PROMPT_BUDGET_LOCAL_MAX_TOKENS`, default 6000; project instructions stay whole), start with the adaptive light tool loadout (`load_tools` loads delegation and todo tools on demand; `STEAK_PI_DEFER_TOOLS=off` disables), and move per-turn blocks behind the conversation so the KV prefix stays cached. USAP workers do not load extensions; they use `ensure`/`release`, below.
 
 ## For USAP workers
 

@@ -47,16 +47,21 @@ describe("skill visibility", () => {
     expect(hideSkill(before, "todo")).toBe(prompt("todo-archive"));
   });
 
-  it("removes the entry from the one-line index the skill catalog extension writes", () => {
+  it("removes the entry from the grouped v2 index and flat v1 index", () => {
     const many = prompt("memory", "todo", "ultraterm-subagent-protocol", ...Array.from({ length: 60 }, (_, i) => `extra-skill-${i}`));
     const lite = rewriteCatalog(many, { byteBudget: 4096 });
     expect(lite.changed).toBe(true);
-    expect(lite.systemPrompt).toMatch(/^todo \(\/skills\/todo\/SKILL\.md\):/m);
+    expect(lite.systemPrompt).toContain("[dir: /skills]");
+    expect(lite.systemPrompt).toMatch(/^todo:/m);
     const after = hideSkill(lite.systemPrompt, "todo");
-    expect(after).not.toMatch(/^todo \(/m);
-    expect(after).toMatch(/^memory \(/m);
-    expect(after).toMatch(/^ultraterm-subagent-protocol \(/m);
-    expect(lite.systemPrompt.length - after.length).toBe(lite.systemPrompt.match(/^todo \([^\n]*\n/m)![0].length);
+    expect(after).not.toMatch(/^todo(?::|$)/m);
+    expect(after).toMatch(/^memory:/m);
+    expect(after).toMatch(/^ultraterm-subagent-protocol:/m);
+    // Flat v1 index and comma-separated compact lists are also supported.
+    const flat = "<available_skills>\nmemory (/skills/memory/SKILL.md): m\ntodo (/skills/todo/SKILL.md): t\n</available_skills>";
+    expect(hideSkill(flat, "todo")).toBe("<available_skills>\nmemory (/skills/memory/SKILL.md): m\n</available_skills>");
+    const compact = "<available_skills>\n[dir: /skills]\nmemory, todo, other\n</available_skills>";
+    expect(hideSkill(compact, "todo")).toBe("<available_skills>\n[dir: /skills]\nmemory, other\n</available_skills>");
   });
 });
 

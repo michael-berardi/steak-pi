@@ -27,28 +27,56 @@ const SEPARATOR = "\n\n";
 const countOf = (text: string, needle: string): number => text.split(needle).length - 1;
 
 /**
- * Split the trailing per-turn blocks off a fixed prompt.
+ * End offset of one per-turn block starting at `start` inside `text`.
  *
- * A block is moved only when its marker occurs exactly once in the whole prompt and the block is a trailing suffix
- * after a blank line — the shape both append sites produce. Anything else is left alone: this never guesses.
+ * - `USAP route availability` is a single paragraph (up to the next blank line or end of text).
+ * - `## Active todo plan` is a heading, a blank line, and its body paragraph/bullets (up to the blank line before
+ *   the next block, or end of text).
+ */
+function blockEnd(text: string, marker: (typeof PER_TURN_MARKERS)[number], start: number): number {
+  if (marker === "USAP route availability") {
+    const nextBlank = text.indexOf(SEPARATOR, start);
+    return nextBlank < 0 ? text.length : nextBlank;
+  }
+  const afterHeading = text.indexOf(SEPARATOR, start);
+  if (afterHeading < 0) return text.length;
+  const bodyStart = afterHeading + SEPARATOR.length;
+  const afterBody = text.indexOf(SEPARATOR, bodyStart);
+  return afterBody < 0 ? text.length : afterBody;
+}
+
+/**
+ * Split the per-turn blocks out of a fixed prompt while keeping every stable block (before or after) in `stable`.
+ *
+ * A block is moved only when its marker occurs exactly once in the whole prompt after a blank line — the shape both
+ * append sites produce. Anything else is left alone: this never guesses.
  */
 export function splitPerTurnTail(head: string): { stable: string; tail?: string } {
-  let stable = head;
-  let tail: string | undefined;
-  for (let guard = 0; guard <= PER_TURN_MARKERS.length; guard++) {
-    let cut: { at: number; start: number } | undefined;
-    for (const marker of PER_TURN_MARKERS) {
-      if (countOf(head, marker) !== 1) continue;
-      const at = stable.lastIndexOf(SEPARATOR + marker);
-      if (at < 0) continue;
-      if (cut === undefined || at > cut.at) cut = { at, start: at + SEPARATOR.length };
-    }
-    if (cut === undefined) break;
-    const moved = stable.slice(cut.start);
-    tail = tail === undefined ? moved : `${moved}${SEPARATOR}${tail}`;
-    stable = stable.slice(0, cut.at);
+  const spans: Array<{ marker: (typeof PER_TURN_MARKERS)[number]; cutStart: number; blockStart: number; blockEnd: number }> = [];
+  for (const marker of PER_TURN_MARKERS) {
+    if (countOf(head, marker) !== 1) continue;
+    const cutStart = head.indexOf(SEPARATOR + marker);
+    if (cutStart < 0) continue;
+    const blockStart = cutStart + SEPARATOR.length;
+    const end = blockEnd(head, marker, blockStart);
+    if (end < blockStart) continue;
+    spans.push({ marker, cutStart, blockStart, blockEnd: end });
   }
-  return tail === undefined ? { stable: head } : { stable, tail };
+  if (spans.length === 0) return { stable: head };
+  spans.sort((a, b) => a.cutStart - b.cutStart);
+  for (let i = 1; i < spans.length; i++) {
+    if (spans[i]!.cutStart < spans[i - 1]!.blockEnd) return { stable: head };
+  }
+  let stable = "";
+  let cursor = 0;
+  const moved: string[] = [];
+  for (const span of spans) {
+    stable += head.slice(cursor, span.cutStart);
+    moved.push(head.slice(span.blockStart, span.blockEnd));
+    cursor = span.blockEnd;
+  }
+  stable += head.slice(cursor);
+  return { stable, tail: moved.join(SEPARATOR) };
 }
 
 interface ChatMessage { role?: unknown; content?: unknown }

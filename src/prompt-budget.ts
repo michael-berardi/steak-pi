@@ -15,7 +15,7 @@
  * Everything here is a pure function of (text, context window, config). Nothing reads a model, a provider or a person:
  * the only input that decides whether a budget applies is the route's declared context size.
  */
-import { rewriteCatalog } from "../extensions/skill-catalog-lite/catalog.ts";
+import { rewriteCatalog, standardSkillDir } from "../extensions/skill-catalog-lite/catalog.ts";
 
 /** Pi's own token estimate, the same chars/4 divisor the local request cap uses. */
 export const CHARS_PER_TOKEN = 4;
@@ -26,11 +26,13 @@ export const DOCS_SECTION = "docs";
 export const PROJECT_SECTION = "project_context";
 /** Custom memory packs seen in the wild; the first one present is the one budgeted. */
 export const MEMORY_SECTIONS = ["ultraterm-memory", "memory"] as const;
+/** Generic local provider id (`src/local/profile.ts`). */
+export const LOCAL_PROVIDER = "local";
 
 export interface PromptBudgetConfig {
   /** Off leaves every route's fixed prompt exactly as Pi assembled it. */
   enabled: boolean;
-  /** Only a route whose declared context window is below this many tokens gets a fixed-prompt budget. */
+  /** Only a route whose declared context window is below this many tokens gets a fixed-prompt budget (local routes always do). */
   belowTokens: number;
   /** The share of that window the fixed prompt may occupy. */
   share: number;
@@ -38,6 +40,12 @@ export interface PromptBudgetConfig {
   skillsBytes: number;
   /** Byte budget the memory pack is reduced to when it has to give ground. */
   memoryBytes: number;
+  /** Token ceiling for local-provider routes regardless of context window size (controls cold prefill latency). */
+  localMaxTokens: number;
+  /** Byte budget for the skills block on local-provider routes. */
+  localSkillsBytes: number;
+  /** Byte budget for the memory pack on local-provider routes. */
+  localMemoryBytes: number;
 }
 
 export const DEFAULT_PROMPT_BUDGET: PromptBudgetConfig = {
@@ -46,6 +54,9 @@ export const DEFAULT_PROMPT_BUDGET: PromptBudgetConfig = {
   share: 0.25,
   skillsBytes: 8_192,
   memoryBytes: 4_096,
+  localMaxTokens: 6_000,
+  localSkillsBytes: 3_072,
+  localMemoryBytes: 1_536,
 };
 
 /** A named configuration problem: the key, the value, why it was refused and what was used instead. */
@@ -67,13 +78,15 @@ const bytes = (text: string): number => Buffer.byteLength(text, "utf8");
 const tokensOf = (chars: number): number => Math.ceil(chars / CHARS_PER_TOKEN);
 
 /** The fixed-prompt budget in tokens for a route, floored, never below one token. */
-export const fixedPromptBudgetTokens = (contextWindow: number, config: PromptBudgetConfig = DEFAULT_PROMPT_BUDGET): number =>
-  Math.max(1, Math.floor(contextWindow * config.share));
+export const fixedPromptBudgetTokens = (contextWindow: number, config: PromptBudgetConfig = DEFAULT_PROMPT_BUDGET, provider?: string): number => {
+  const byShare = Math.max(1, Math.floor(contextWindow * config.share));
+  return provider === LOCAL_PROVIDER ? Math.max(1, Math.min(byShare, config.localMaxTokens)) : byShare;
+};
 
-/** Whether this route is small enough that its fixed prompt needs a budget. */
-export const budgetApplies = (contextWindow: number | undefined, config: PromptBudgetConfig = DEFAULT_PROMPT_BUDGET): boolean =>
+/** Whether this route's fixed prompt needs a budget (small context window, or local provider). */
+export const budgetApplies = (contextWindow: number | undefined, config: PromptBudgetConfig = DEFAULT_PROMPT_BUDGET, provider?: string): boolean =>
   config.enabled && typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
-  && contextWindow < config.belowTokens;
+  && (contextWindow < config.belowTokens || provider === LOCAL_PROVIDER);
 
 /** Parse and validate the operator's settings; every refused value is named, and the default is what runs. */
 export function readPromptBudgetConfig(env: Record<string, string | undefined>): { config: PromptBudgetConfig; problems: PromptBudgetProblem[] } {
@@ -94,6 +107,9 @@ export function readPromptBudgetConfig(env: Record<string, string | undefined>):
   int("belowTokens", env.STEAK_PI_PROMPT_BUDGET_BELOW_TOKENS, DEFAULT_PROMPT_BUDGET.belowTokens);
   int("skillsBytes", env.STEAK_PI_PROMPT_BUDGET_SKILLS_BYTES, DEFAULT_PROMPT_BUDGET.skillsBytes);
   int("memoryBytes", env.STEAK_PI_PROMPT_BUDGET_MEMORY_BYTES, DEFAULT_PROMPT_BUDGET.memoryBytes);
+  int("localMaxTokens", env.STEAK_PI_PROMPT_BUDGET_LOCAL_MAX_TOKENS, DEFAULT_PROMPT_BUDGET.localMaxTokens);
+  int("localSkillsBytes", env.STEAK_PI_PROMPT_BUDGET_LOCAL_SKILLS_BYTES, DEFAULT_PROMPT_BUDGET.localSkillsBytes);
+  int("localMemoryBytes", env.STEAK_PI_PROMPT_BUDGET_LOCAL_MEMORY_BYTES, DEFAULT_PROMPT_BUDGET.localMemoryBytes);
   const shareRaw = env.STEAK_PI_PROMPT_BUDGET_SHARE;
   if (shareRaw !== undefined && shareRaw.trim() !== "") {
     const share = Number(shareRaw);
@@ -142,7 +158,7 @@ const removeSection = (text: string, section: Section): string => {
 
 interface SkillIdentity { name: string; location: string }
 
-/** Skill identities from either the raw catalog Pi renders or this repository's compact index form. */
+/** Skill identities from the raw XML catalog, flat v1 index, or directory-grouped v2 / compact-names index. */
 export function skillIdentities(body: string): SkillIdentity[] {
   const identities: SkillIdentity[] = [];
   const raw = /<skill>\s*<name>([\s\S]*?)<\/name>[\s\S]*?<location>([\s\S]*?)<\/location>\s*<\/skill>/g;
@@ -150,11 +166,29 @@ export function skillIdentities(body: string): SkillIdentity[] {
     identities.push({ name: decodeXml(match[1]!.trim()), location: decodeXml(match[2]!.trim()) });
   }
   if (identities.length > 0) return identities;
+  let currentDir: string | undefined;
   for (const line of body.split("\n")) {
     const trimmed = line.trim();
-    if (trimmed.length === 0 || trimmed.startsWith("<!--")) continue;
-    const match = /^(.+?) \((.+?)\)(?::.*)?$/.exec(trimmed);
-    if (match) identities.push({ name: match[1]!.trim(), location: match[2]!.trim() });
+    if (trimmed.length === 0 || trimmed.startsWith("<!--") || trimmed.startsWith("<available_skills>") || trimmed.startsWith("</available_skills>")) continue;
+    const dirMatch = /^\[dir:\s*(.+?)\]$/.exec(trimmed);
+    if (dirMatch) { currentDir = decodeXml(dirMatch[1]!.trim()); continue; }
+    const flatMatch = /^(.+?) \((.+?)\)(?::.*)?$/.exec(trimmed);
+    if (flatMatch) {
+      identities.push({ name: decodeXml(flatMatch[1]!.trim()), location: decodeXml(flatMatch[2]!.trim()) });
+      continue;
+    }
+    if (currentDir) {
+      const colon = trimmed.indexOf(":");
+      if (colon > 0) {
+        const name = decodeXml(trimmed.slice(0, colon).trim());
+        if (name) identities.push({ name, location: `${currentDir}/${name}/SKILL.md` });
+      } else {
+        for (const part of trimmed.split(",")) {
+          const name = decodeXml(part.trim());
+          if (name) identities.push({ name, location: `${currentDir}/${name}/SKILL.md` });
+        }
+      }
+    }
   }
   return identities;
 }
@@ -162,20 +196,55 @@ export function skillIdentities(body: string): SkillIdentity[] {
 const decodeXml = (text: string): string => text
   .replace(/&(amp|lt|gt|quot|apos);/g, (_whole, entity: string) => ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" })[entity] ?? _whole);
 
-/** The last tier of the skills block: every name and where its file is, plus the instruction to read that file. */
+/** The last tier of the skills block: grouped compact names + directory path, plus the instruction to read the file. */
 export function renderSkillNames(body: string, maxBytes = 4_096): string {
   const identities = skillIdentities(body);
-  const header = "<!-- small-context prompt budget: skill names only. Read the SKILL.md at a skill's location before using it. -->";
+  const counts = new Map<string, number>();
+  const dirs = identities.map((id) => standardSkillDir(id.name, id.location));
+  for (const dir of dirs) if (dir) counts.set(dir, (counts.get(dir) ?? 0) + 1);
+  const grouped = new Map<string, string[]>();
+  const flat: SkillIdentity[] = [];
+  identities.forEach((id, i) => {
+    const dir = dirs[i];
+    if (dir && (counts.get(dir) ?? 0) >= 2) {
+      const list = grouped.get(dir) ?? [];
+      list.push(id.name);
+      grouped.set(dir, list);
+    } else {
+      flat.push(id);
+    }
+  });
+  const header = grouped.size > 0
+    ? "<!-- prompt budget: skill names only. Read <dir>/<name>/SKILL.md (or listed path) when relevant. -->"
+    : "<!-- small-context prompt budget: skill names only. Read the SKILL.md at a skill's location before using it. -->";
   const lines: string[] = [];
   let used = bytes(header);
-  for (const identity of identities) {
+  let shown = 0;
+  for (const [dir, names] of grouped) {
+    const dirHeader = `[dir: ${dir}]`;
+    if (used + bytes(dirHeader) + 2 > maxBytes) break;
+    const fitted: string[] = [];
+    let lineBytes = 0;
+    for (const name of names) {
+      const add = fitted.length === 0 ? bytes(name) : bytes(name) + 2;
+      if (used + bytes(dirHeader) + 1 + lineBytes + add + 1 > maxBytes) break;
+      fitted.push(name);
+      lineBytes += add;
+    }
+    if (fitted.length === 0) break;
+    lines.push(dirHeader, fitted.join(", "));
+    used += bytes(dirHeader) + 1 + lineBytes + 1;
+    shown += fitted.length;
+  }
+  for (const identity of flat) {
     const line = `${identity.name} (${identity.location})`;
     const cost = bytes(line) + 1;
     if (used + cost > maxBytes) break;
     lines.push(line);
     used += cost;
+    shown += 1;
   }
-  const kept = lines.length === identities.length ? "" : `\n<!-- ${identities.length - lines.length} more skills are not listed here: ask for the full catalog if you need one. -->`;
+  const kept = shown === identities.length ? "" : `\n<!-- ${identities.length - shown} more skills are not listed here: ask for the full catalog if you need one. -->`;
   return `\n${header}\n${lines.join("\n")}${kept}\n`;
 }
 
@@ -220,37 +289,43 @@ export interface FixedPromptPlan {
  * halved until it fits. The project instructions are never truncated: when they alone exceed the budget they are kept
  * whole and `keptWhole` carries the numbers so a caller can report them once.
  */
-export function planFixedPrompt(input: { text: string; contextWindow: number; config?: PromptBudgetConfig; memoryBytes?: number }): FixedPromptPlan {
+export function planFixedPrompt(input: { text: string; contextWindow: number; provider?: string; config?: PromptBudgetConfig; memoryBytes?: number }): FixedPromptPlan {
   const config = input.config ?? DEFAULT_PROMPT_BUDGET;
-  const budgetTokens = fixedPromptBudgetTokens(input.contextWindow, config);
+  const isLocal = input.provider === LOCAL_PROVIDER;
+  const budgetTokens = fixedPromptBudgetTokens(input.contextWindow, config, input.provider);
   const beforeChars = input.text.length;
   const beforeTokens = tokensOf(beforeChars);
   const unchanged: FixedPromptPlan = {
     text: input.text, changed: false, contextWindow: input.contextWindow, budgetTokens,
     beforeChars, afterChars: beforeChars, beforeTokens, afterTokens: beforeTokens, steps: [],
   };
-  if (!budgetApplies(input.contextWindow, config) || beforeTokens <= budgetTokens) return unchanged;
+  if (!budgetApplies(input.contextWindow, config, input.provider) || beforeTokens <= budgetTokens) return unchanged;
 
   const over = (text: string) => tokensOf(text.length) > budgetTokens;
   const steps: PromptBudgetStep[] = [];
   let out = input.text;
+  const skillsBytes = isLocal ? config.localSkillsBytes : config.skillsBytes;
+  const startMemoryBytes = Math.max(256, input.memoryBytes ?? (isLocal ? config.localMemoryBytes : config.memoryBytes));
 
-  // (1) skills: the catalog to its index form, then to names plus the instruction to read the skill file.
+  // (1) skills: the catalog to its index form, then to compact grouped names plus the instruction to read the skill file.
   const skills = findSection(out, SKILLS_SECTION);
   if (skills !== undefined) {
-    const indexed = rewriteCatalog(out, { enabled: true, byteBudget: config.skillsBytes });
+    const indexed = rewriteCatalog(out, { enabled: true, byteBudget: skillsBytes });
     if (indexed.changed) { out = indexed.systemPrompt; steps.push("skills-index"); }
     if (over(out)) {
       const current = findSection(out, SKILLS_SECTION);
       if (current !== undefined) {
-        const names = renderSkillNames(out.slice(current.bodyStart, current.bodyEnd), Math.max(256, Math.floor(config.skillsBytes / 2)));
-        out = replaceBody(out, current, names);
-        steps.push("skills-names");
+        const names = renderSkillNames(out.slice(current.bodyStart, current.bodyEnd), Math.max(256, isLocal ? skillsBytes : Math.floor(skillsBytes / 2)));
+        const next = replaceBody(out, current, names);
+        if (next.length < out.length) {
+          out = next;
+          steps.push("skills-names");
+        }
       }
     }
   }
 
-  // (2) the documentation block: a small-context route does not need pi's own docs index in its window.
+  // (2) the documentation block: a small-context or local route does not need pi's own docs index in its window.
   if (over(out)) {
     const docs = findSection(out, DOCS_SECTION);
     if (docs !== undefined) { out = removeSection(out, docs); steps.push("docs-dropped"); }
@@ -258,7 +333,7 @@ export function planFixedPrompt(input: { text: string; contextWindow: number; co
 
   // (3) the memory pack, at a smaller budget, halved until the prompt fits or the pack is minimal.
   if (over(out)) {
-    let budget = Math.max(256, input.memoryBytes ?? config.memoryBytes);
+    let budget = startMemoryBytes;
     while (over(out) && budget >= 256) {
       const name = MEMORY_SECTIONS.find((candidate) => findSection(out, candidate) !== undefined);
       if (name === undefined) break;
@@ -301,4 +376,22 @@ export function describePromptBudget(plan: FixedPromptPlan): string {
     ? `; project instructions kept whole: ${plan.keptWhole.tokens} tokens, ${plan.keptWhole.overBy} over the ${plan.budgetTokens}-token budget`
     : plan.unreducible !== undefined ? `; ${plan.unreducible.overBy} tokens above the budget could not be removed` : "";
   return `prompt budget: fixed prompt ${plan.beforeTokens} -> ${plan.afterTokens} tokens (${share}% of the ${plan.contextWindow}-token window, budget ${plan.budgetTokens}): ${steps}${overage}`;
+}
+
+/**
+ * Apply the fixed-prompt budget to the leading system message of a provider payload.
+ * Runs idempotently at `before_provider_request` so sections appended by extensions loaded after
+ * `before_agent_start` (such as external memory extensions) are also budgeted on local routes.
+ */
+export function budgetSystemMessage<T>(payload: T, options: { contextWindow: number; provider?: string; config?: PromptBudgetConfig }): { payload: T; plan?: FixedPromptPlan } {
+  if (payload === null || typeof payload !== "object") return { payload };
+  const body = payload as { messages?: unknown };
+  if (!Array.isArray(body.messages) || body.messages.length === 0) return { payload };
+  const messages = body.messages as Array<{ role?: unknown; content?: unknown }>;
+  const head = messages[0];
+  if (head === undefined || (head.role !== "system" && head.role !== "developer") || typeof head.content !== "string") return { payload };
+  const plan = planFixedPrompt({ text: head.content, contextWindow: options.contextWindow, provider: options.provider, config: options.config });
+  if (!plan.changed) return { payload, plan };
+  const nextMessages = messages.map((m, i) => (i === 0 ? { ...m, content: plan.text } : m));
+  return { payload: { ...(payload as Record<string, unknown>), messages: nextMessages } as T, plan };
 }

@@ -258,12 +258,7 @@ function enrichTodoError(error: unknown, state: TodoState): TodoError {
 const TODO_GUIDANCE = [
   "## Active todo plan",
   "",
-  "This session has an unfinished plan tracked by the `todo` tool; its `view` op is the only checklist.",
-  "- Before starting an item, record it with `op:\"start\"`.",
-  "- Record `op:\"done\"` only after you verified the result yourself; record `op:\"block\"` with a concrete external reason (e.g. 2FA, credential, approval, payment, sign-off) only when you cannot proceed yourself. Tool activity, edits, and passing tests never mark an item by themselves.",
-  "- Do not move to a later phase while an earlier item is unfinished or unrecorded.",
-  "- Before your final response, run `op:\"view\"` once and reconcile every item; report unfinished or blocked items as such instead of implying success.",
-  "- One update per real state change: do not re-view or re-mark the same step.",
+  'Unfinished plan tracked by `todo` (`op:"view"` is the only checklist): mark `op:"start"` before work, `op:"done"` only after you verified the result yourself, `op:"block"` only for concrete external blockers (2FA, credential, approval, payment, sign-off). Do not move to a later phase while an earlier item is unfinished. Before your final response, run `op:"view"` once and reconcile every item; do not re-view or re-mark the same step.',
 ].join("\n");
 
 /** Guidance for the session that owns this context; never another session's plan. */
@@ -324,10 +319,7 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
     name: "todo",
     label: "Todo",
     description:
-      "Phased task tracker for multi-step work and tracked plans. " +
-      "Ops: init|start|done|drop|rm|block|unblock|append|view (drop/rm remove; block takes a concrete reason). " +
-      "For bulk start/done/drop/block/unblock/rm, pass items (task names or unique prefixes), without task or phase; the ordered batch is atomic. " +
-      "Nothing is marked automatically: record start/done/block yourself, and re-running init with an identical list keeps the recorded progress.",
+      "Phased task tracker. Ops: init|start|done|drop|rm|block|unblock|append|view (bulk ops pass items without task/phase). Record start/done/block explicitly.",
     parameters: inputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const op = params as TodoOp;

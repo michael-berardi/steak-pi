@@ -13,12 +13,13 @@ test("trigger keeps first-sentence domain keywords and caps at 15 words", () => 
   assert.doesNotMatch(trigger, /comprehensive|troubleshooting/);
   assert.equal(compressTrigger('Use for powerful Kubernetes deployment automation.'), 'Kubernetes deployment automation.');
 });
-test("77-skill fixture: >=60% reduction, UTF-8 budget, every name/path retained", () => {
+test("77-skill fixture: >=60% reduction, UTF-8 budget, every name/dir retained", () => {
   const result = rewriteCatalog(`prefix\n${realisticCatalog}\nsuffix`);
   assert.ok(result.changed);
   assert.ok(result.afterBytes <= 8192);
   assert.ok(result.afterBytes / result.beforeBytes <= 0.4);
-  for (let i = 0; i < 77; i++) assert.ok(result.systemPrompt.includes(`database-operations-${i} (/skills/database-operations-${i}/SKILL.md)`));
+  assert.ok(result.systemPrompt.includes("[dir: /skills]"));
+  for (let i = 0; i < 77; i++) assert.ok(result.systemPrompt.includes(`database-operations-${i}:`));
   assert.ok(result.systemPrompt.startsWith('prefix\n'));
   assert.ok(result.systemPrompt.endsWith('\nsuffix'));
   console.log(`77-skill catalog: ${result.beforeBytes} -> ${result.afterBytes} UTF-8 bytes (${(100 * (1 - result.afterBytes / result.beforeBytes)).toFixed(1)}% reduction)`);
@@ -41,7 +42,8 @@ test("UTF-8 enforcement and XML entity safety", () => {
 test("impossible budget preserves identities and reports overflow", () => {
   const result = rewriteCatalog(realisticCatalog, { byteBudget: 1 });
   assert.ok(result.overflowBytes > 0);
-  for (let i = 0; i < 77; i++) assert.ok(result.systemPrompt.includes(`/skills/database-operations-${i}/SKILL.md`));
+  assert.ok(result.systemPrompt.includes("[dir: /skills]"));
+  for (let i = 0; i < 77; i++) assert.ok(result.systemPrompt.includes(`database-operations-${i}`));
 });
 test("configuration defaults and safe validation", () => {
   assert.deepEqual(optionsFromEnv({}), { enabled: true, byteBudget: 8192, maxTriggerWords: 15 });

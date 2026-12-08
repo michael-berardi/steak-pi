@@ -25,19 +25,69 @@ export function toolIsOffered(pi: Partial<ActiveToolsApi>, name: string): boolea
 const escapeXml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+function removeFromGroupedCatalog(body: string, escapedName: string): string {
+  const lines = body.split("\n");
+  const out: string[] = [];
+  let inDir = false;
+  let changed = false;
+  for (const line of lines) {
+    if (line.startsWith("[dir: ") && line.endsWith("]")) {
+      inDir = true;
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith("</available_skills>")) {
+      inDir = false;
+      out.push(line);
+      continue;
+    }
+    if (inDir) {
+      if (line === escapedName || line.startsWith(`${escapedName}:`)) {
+        changed = true;
+        continue;
+      }
+      if (!line.includes(":") && line.includes(", ")) {
+        const parts = line.split(", ");
+        const filtered = parts.filter((part) => part !== escapedName);
+        if (filtered.length !== parts.length) {
+          changed = true;
+          if (filtered.length > 0) out.push(filtered.join(", "));
+          continue;
+        }
+      }
+    }
+    out.push(line);
+  }
+  if (!changed) return body;
+  const pruned: string[] = [];
+  for (let i = 0; i < out.length; i++) {
+    const cur = out[i]!;
+    const next = out[i + 1];
+    if (cur.startsWith("[dir: ") && cur.endsWith("]") && (next === undefined || next.startsWith("[dir: ") || next.startsWith("</available_skills>"))) {
+      continue;
+    }
+    pruned.push(cur);
+  }
+  return pruned.join("\n");
+}
+
 /**
- * Remove one skill's entry from the `<available_skills>` section, in either form the prompt can carry: the host's
- * `<skill>` element or the one-line index the skill catalog extension writes. Everything else is conserved byte for
- * byte, and a prompt without that entry is returned by identity.
+ * Remove one skill's entry from the `<available_skills>` section, in any form the prompt can carry: the host's
+ * `<skill>` element, the flat v1 index, or the directory-grouped v2 / compact-names index. Everything else is
+ * conserved byte for byte, and a prompt without that entry is returned by identity.
  */
 export function hideSkill(systemPrompt: string, skillName: string): string {
   const section = /<available_skills>[\s\S]*?<\/available_skills>/.exec(systemPrompt);
   if (!section || !skillName) return systemPrompt;
-  const name = escapeRegExp(escapeXml(skillName));
+  const escaped = escapeXml(skillName);
+  const name = escapeRegExp(escaped);
   const element = new RegExp(`[ \\t]*<skill>\\s*<name>\\s*${name}\\s*</name>(?:(?!<skill>)[\\s\\S])*?</skill>[ \\t]*\\n?`);
-  const line = new RegExp(`^${name} \\([^\\n]*\\):[^\\n]*\\n?`, "m");
+  const flatLine = new RegExp(`^${name} \\([^\\n]*\\):[^\\n]*\\n?`, "m");
   const body = section[0];
-  const next = element.test(body) ? body.replace(element, "") : body.replace(line, "");
+  let next = body;
+  if (element.test(body)) next = body.replace(element, "");
+  else if (flatLine.test(body)) next = body.replace(flatLine, "");
+  else next = removeFromGroupedCatalog(body, escaped);
   if (next === body) return systemPrompt;
   return systemPrompt.slice(0, section.index) + next + systemPrompt.slice(section.index + body.length);
 }

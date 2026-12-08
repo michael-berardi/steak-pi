@@ -51,8 +51,8 @@ export function explicitToolSelection(argv: readonly string[] = process.argv): b
   return argv.some((arg) => /^(--tools|--no-tools|--exclude-tools|-t|-nt)(=|$)/.test(arg));
 }
 
-export function lightShapeWanted(mode: string | undefined, env: NodeJS.ProcessEnv = process.env, argv: readonly string[] = process.argv): boolean {
-  return isOneShotMode(mode) && deferredToolsEnabled(env) && !explicitToolSelection(argv);
+export function lightShapeWanted(mode: string | undefined, env: NodeJS.ProcessEnv = process.env, argv: readonly string[] = process.argv, provider?: string): boolean {
+  return (isOneShotMode(mode) || provider === "local") && deferredToolsEnabled(env) && !explicitToolSelection(argv);
 }
 
 const ASKS_FOR_HEAVY_TOOLS = new RegExp(

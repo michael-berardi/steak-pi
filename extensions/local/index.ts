@@ -6,6 +6,7 @@ import type { LaunchProfile } from "../../src/local/profile.ts";
 import { systemGpuProbe, type GpuProbe } from "../../src/local/gpu-probe.ts";
 import { checkRequest, createGovernor, estimatePromptTokens, requestedOutputTokens, resolveLimits, type Governor, type LocalLimits } from "../../src/local/limits.ts";
 import { movePerTurnTail } from "../../src/prompt-order.ts";
+import { budgetSystemMessage, readPromptBudgetConfig } from "../../src/prompt-budget.ts";
 
 /** The one-line cause of a refused or failed start, in the form the CLI and the USAP profile-ensure hook print. */
 export const refusalText = (error: unknown): string =>
@@ -196,11 +197,11 @@ export function createLocalHook(deps: LocalHookDeps): (pi: ExtensionAPI) => void
         runningCtx.set(id, { ctx: live.ctx, askedCtx: live.askedCtx ?? runningCtx.get(id)?.askedCtx ?? live.ctx });
         state.ctx = live.ctx;
       }
-      // Everything stable first, everything that changes per turn last. A local server reuses its prompt cache only for
-      // an identical prefix, and the per-turn blocks Steak Pi appends (route availability, todo guidance) sat at the end
-      // of the fixed prompt — in front of the whole conversation. Moving them behind the conversation is the local
-      // route's own ordering; a request without them comes back untouched, so no hosted route sees any difference.
-      const ordered = movePerTurnTail(event.payload);
+      // Apply the local fixed-prompt budget to the final system message (catches sections appended by external
+      // extensions loaded after prompt-budget's before_agent_start), then move per-turn blocks behind the
+      // conversation so the local server's prompt cache stays intact across turns.
+      const budgeted = budgetSystemMessage(event.payload, { contextWindow: state.ctx, provider: LOCAL_PROVIDER, config: readPromptBudgetConfig(process.env).config });
+      const ordered = movePerTurnTail(budgeted.payload);
       const payload = ordered.payload;
       // A request that never reached `message_end` (an error, a dropped stream) still sets the gap for the next one.
       if (requestStartedAt !== undefined) { state.governor.afterRequest(now() - requestStartedAt); requestStartedAt = undefined; }
@@ -215,7 +216,7 @@ export function createLocalHook(deps: LocalHookDeps): (pi: ExtensionAPI) => void
         ctx.abort();
         return undefined;
       }
-      let replaced: unknown = ordered.moved.length > 0 ? payload : undefined;
+      let replaced: unknown = (budgeted.plan?.changed || ordered.moved.length > 0) ? payload : undefined;
       if (verdict.kind === "clamp-output" && payload && typeof payload === "object") {
         const body = payload as Record<string, unknown>;
         for (const key of ["max_tokens", "max_completion_tokens"] as const) if (typeof body[key] === "number") body[key] = verdict.to;

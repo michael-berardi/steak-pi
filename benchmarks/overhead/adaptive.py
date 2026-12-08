@@ -84,7 +84,7 @@ def main():
     rpc = run_case(repo, port, "Create hello.ts exporting hello = 'world'.", mode="rpc")
     results += [("rpc: dispatch and todo present on the first request", bool(rpc) and HEAVY <= tools_of(rpc[0])),
                 ("rpc: no loader", bool(rpc) and LOADER not in tools_of(rpc[0])),
-                ("rpc: first request >= 20000 bytes (%d)" % (size(rpc[0]) if rpc else 0), bool(rpc) and size(rpc[0]) >= 20000)]
+                ("rpc: first request >= 15000 bytes (%d)" % (size(rpc[0]) if rpc else 0), bool(rpc) and size(rpc[0]) >= 15000)]
     for name, prompt, want_first in (("prompt", "Create hello.ts, delegating the work in parallel to subagents.", 0),
                                       ("calls", "steps:12 do it", 10), ("loader", "loader: steps:2 do it", 3)):
         reqs = run_case(repo, port, prompt)

@@ -26,7 +26,7 @@ export default function adaptiveTools(pi: ExtensionAPI): void {
     const state = adaptiveState();
     const registered = (() => { try { return pi.getAllTools().some((tool) => tool.name === DISPATCH_TOOL); } catch { return false; } })();
     // Without the dispatch tool (explicitly left out) there is nothing to load, so the loader stays out too.
-    if (!registered || !lightShapeWanted(ctx.mode)) {
+    if (!registered || !lightShapeWanted(ctx.mode, process.env, process.argv, ctx.model?.provider)) {
       setToolActive(pi, LOADER_TOOL, false);
       return;
     }
@@ -34,6 +34,12 @@ export default function adaptiveTools(pi: ExtensionAPI): void {
     if (state.signal) { state.grown = true; state.reason = state.signal; return; } // a start signal (todo plan, checkpointed runs) already asked for the tools
     if (state.grown) return;
     for (const name of LIGHT_OFF_TOOLS) setToolActive(pi, name, false);
+  });
+
+  // Switching from a light local session onto a hosted model loads the full toolset immediately.
+  pi.on("model_select", (event) => {
+    const state = adaptiveState();
+    if (state.light && !state.grown && event.model?.provider !== "local") growTools(pi, "model");
   });
 
   // The prompt asks for delegation, parallel work or tracking: load before the system prompt is built, so the

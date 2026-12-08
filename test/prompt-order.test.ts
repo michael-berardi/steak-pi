@@ -87,6 +87,17 @@ describe("a per-turn block is moved behind the conversation", () => {
     expect(messages[1]!.content).toBe(`do the thing\n\n${AVAILABILITY}\n\n${TODO}`);
   });
 
+  it("keeps stable blocks appended after per-turn markers (work rules, file rules, memory) in the cached system prefix", () => {
+    const head = `<cwd>\n/work\n</cwd>\n\n${TODO}\n\n${AVAILABILITY}\n\nWork rules:\n- Be economical.\n\nFiles: read before write.\n\n<ultraterm-memory>\nimportant memory\n</ultraterm-memory>`;
+    const payload = payloadFor(head);
+    const result = movePerTurnTail(payload);
+    const messages = result.payload.messages as Array<{ role: string; content: string }>;
+    expect(messages[0]!.content).toBe("<cwd>\n/work\n</cwd>\n\nWork rules:\n- Be economical.\n\nFiles: read before write.\n\n<ultraterm-memory>\nimportant memory\n</ultraterm-memory>");
+    expect(messages[1]!.content).toBe(`do the thing\n\n${TODO}\n\n${AVAILABILITY}`);
+    const chars = (items: Array<{ content: string }>) => items.reduce((total, item) => total + item.content.length, 0);
+    expect(chars(messages)).toBe(chars([system(head), ...conversation]));
+  });
+
   it("never guesses: a marker inside the text, twice, or not as a trailing block is left alone", () => {
     // Twice: ambiguous, so nothing moves.
     expect(splitPerTurnTail(`${AVAILABILITY}\n\nmiddle\n\n${AVAILABILITY}`).tail).toBeUndefined();

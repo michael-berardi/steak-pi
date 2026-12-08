@@ -35,8 +35,9 @@ export default function promptBudget(pi: ExtensionAPI): void {
       for (const problem of problems) say(ctx, "prompt-budget-config", problemText(problem), "warning");
     }
     const window = ctx.model?.contextWindow;
-    if (!budgetApplies(window, config)) return undefined; // large-context routes: nothing changes, not one byte
-    const plan = planFixedPrompt({ text: event.systemPrompt, contextWindow: window as number, config });
+    const provider = ctx.model?.provider;
+    if (!budgetApplies(window, config, provider)) return undefined; // large-context hosted routes: nothing changes, not one byte
+    const plan = planFixedPrompt({ text: event.systemPrompt, contextWindow: window as number, provider, config });
     if (!plan.changed) return undefined;
     // A shrink that fit the budget is the route working as designed: it is logged for a headless run and shown
     // nowhere in the interface. Only a prompt still over its budget is worth the operator's attention.

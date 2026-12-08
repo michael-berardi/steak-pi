@@ -51,7 +51,7 @@ function harness(env: Partial<Record<(typeof ENV_KEYS)[number], string>> = {}) {
   const notes: Array<[string, string]> = [];
   const statuses: Array<[string, string]> = [];
   const ctx = {
-    model: { provider: "local", id: "small", contextWindow: 65_536 } as { provider: string; id: string; contextWindow: number } | undefined,
+    model: { provider: "hosted", id: "small", contextWindow: 65_536 } as { provider: string; id: string; contextWindow: number } | undefined,
     hasUI: true,
     ui: {
       notify: (text: string, kind: string) => notes.push([kind, text]),
@@ -96,6 +96,17 @@ describe("the fixed-prompt budget applies by context window", () => {
       expect(before).toBe("null"); // Pi keeps the prompt it built: this hook returns nothing
       expect(h.notes).toHaveLength(0);
     }
+  });
+
+  it("budgets a 262,144-token local route down to the local token cap", () => {
+    const h = harness();
+    h.ctx.model = { provider: "local", id: "local-256k", contextWindow: 262_144 };
+    const text = recordedPrompt();
+    const result = h.fire(text);
+    expect(result?.systemPrompt).toBeDefined();
+    expect(result!.systemPrompt!.length).toBeLessThan(text.length);
+    expect(result!.systemPrompt!).not.toContain("<docs>");
+    expect(result!.systemPrompt!).toContain("memory pack shortened to");
   });
 
   it("does nothing at all when the operator turns it off", () => {

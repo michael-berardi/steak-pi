@@ -132,7 +132,7 @@ describe("the shrink order", () => {
   });
 
   it("drops the docs block before it touches the memory pack", () => {
-    const text = recorded({ project_context: 30_000, "ultraterm-memory": 24_000 });
+    const text = recorded({ project_context: 33_000, "ultraterm-memory": 24_000 });
     const plan = planFixedPrompt({ text, contextWindow: 65_536 });
     expect(plan.steps).toEqual(["skills-index", "skills-names", "docs-dropped"]);
     expect(sectionBody(plan.text, "docs")).toBeUndefined();
@@ -149,14 +149,29 @@ describe("the shrink order", () => {
     expect(sectionBody(plan.text, "ultraterm-memory")).toContain("memory pack shortened to");
   });
 
-  it("reads the names-only tier as names, locations and the instruction to read the skill file", () => {
+  it("reads the names-only tier as grouped compact names, directories and the instruction to read the skill file", () => {
     const body = renderSkillNames(skillsBody(20_000));
-    expect(body).toContain("Read the SKILL.md");
-    expect(body).toContain("skill-0 (skills/skill-0/SKILL.md)");
+    expect(body).toContain("Read <dir>/<name>/SKILL.md");
+    expect(body).toContain("[dir: skills]");
+    expect(body).toContain("skill-0");
     expect(body).not.toContain("<description>");
     expect(body.length).toBeLessThan(20_000);
     // The last tier never inflates a catalog it cannot shrink.
     expect(renderSkillNames("skill-a (/a/SKILL.md): do a thing").length).toBeLessThan(400);
+  });
+
+  it("budgets a local-provider route even at a 262,144-token context window", () => {
+    expect(budgetApplies(262_144, DEFAULT_PROMPT_BUDGET, "local")).toBe(true);
+    expect(budgetApplies(262_144, DEFAULT_PROMPT_BUDGET, "hosted")).toBe(false);
+    expect(fixedPromptBudgetTokens(262_144, DEFAULT_PROMPT_BUDGET, "local")).toBe(DEFAULT_PROMPT_BUDGET.localMaxTokens);
+    const text = recorded({ project_context: 12_000, "ultraterm-memory": 6_000 });
+    const plan = planFixedPrompt({ text, contextWindow: 262_144, provider: "local" });
+    expect(plan.changed).toBe(true);
+    expect(plan.budgetTokens).toBe(6_000);
+    expect(plan.steps).toContain("skills-index");
+    expect(plan.steps).toContain("docs-dropped");
+    expect(plan.steps).toContain("memory-reduced");
+    expect(sectionBody(plan.text, "project_context")).toBe(sectionBody(text, "project_context"));
   });
 
   it("cuts a memory pack at a line boundary and says in the prompt that it was cut", () => {

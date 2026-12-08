@@ -1,4 +1,4 @@
-/** Pure, deterministic two-tier catalog rewriting. Never opens skill files. */
+/** Pure, deterministic two-tier catalog rewriting with directory-prefix grouping. Never opens skill files. */
 export interface CatalogOptions { enabled?: boolean; byteBudget?: number; maxTriggerWords?: number }
 export interface CatalogResult { systemPrompt: string; changed: boolean; beforeBytes: number; afterBytes: number; overflowBytes: number }
 interface Skill { name: string; location: string; description: string }
@@ -37,6 +37,39 @@ function parse(body: string): Skill[] | undefined {
   // Fail closed for unfamiliar schema, preserving every original entry.
   return remainder.trim() || !skills.length || skills.some(s => !s.name || !s.location) ? undefined : skills;
 }
+/** Standard `<dir>/<name>/SKILL.md` parent directory, or undefined when the path uses another layout. */
+export function standardSkillDir(name: string, location: string): string | undefined {
+  const suffix = `/${name}/SKILL.md`;
+  if (!location.endsWith(suffix) || location.length <= suffix.length) return undefined;
+  return location.slice(0, location.length - suffix.length);
+}
+
+interface RenderBlock {
+  dir?: string;
+  items: Array<{ index: number; skill: Skill }>;
+}
+
+function groupSkills(skills: Skill[]): RenderBlock[] {
+  const counts = new Map<string, number>();
+  const dirs = skills.map((s) => standardSkillDir(s.name, s.location));
+  for (const dir of dirs) if (dir) counts.set(dir, (counts.get(dir) ?? 0) + 1);
+  const blocks: RenderBlock[] = [];
+  const byDir = new Map<string, RenderBlock>();
+  const flat: RenderBlock = { items: [] };
+  skills.forEach((skill, index) => {
+    const dir = dirs[index];
+    if (dir && (counts.get(dir) ?? 0) >= 2) {
+      let block = byDir.get(dir);
+      if (!block) { block = { dir, items: [] }; byDir.set(dir, block); blocks.push(block); }
+      block.items.push({ index, skill });
+    } else {
+      flat.items.push({ index, skill });
+    }
+  });
+  if (flat.items.length > 0) blocks.push(flat);
+  return blocks;
+}
+
 export function rewriteCatalog(systemPrompt: string, options: CatalogOptions = {}): CatalogResult {
   const match = /<available_skills>([\s\S]*?)<\/available_skills>/.exec(systemPrompt);
   const beforeBytes = match ? bytes(match[0]) : 0;
@@ -47,20 +80,47 @@ export function rewriteCatalog(systemPrompt: string, options: CatalogOptions = {
   const skills = parse(match[1]);
   if (!skills) return unchanged; // Includes our already compacted index: idempotent.
   const triggers = skills.map(s => compressTrigger(s.description, options.maxTriggerWords).split(/\s+/).filter(Boolean));
-  const render = () => '<available_skills>\n<!-- skill-catalog-lite v1: read the listed SKILL.md for full instructions when relevant. -->\n'
-    + skills.map((s, i) => `${escape(s.name)} (${escape(s.location)}):${triggers[i].length ? " " + escape(triggers[i].join(" ")) : ""}`).join("\n")
-    + '\n</available_skills>';
-  let catalog = render();
+  const blocks = groupSkills(skills);
+  const hasGrouped = blocks.some((b) => b.dir !== undefined);
+
+  const render = (compactNames: boolean): string => {
+    const header = hasGrouped
+      ? "<!-- skill-catalog-lite v2: read <dir>/<name>/SKILL.md (or listed path) for full instructions when relevant. -->"
+      : "<!-- skill-catalog-lite v1: read the listed SKILL.md for full instructions when relevant. -->";
+    const lines: string[] = [header];
+    for (const block of blocks) {
+      if (block.dir !== undefined) {
+        lines.push(`[dir: ${escape(block.dir)}]`);
+        if (compactNames && block.items.every((item) => triggers[item.index]!.length === 0)) {
+          lines.push(block.items.map((item) => escape(item.skill.name)).join(", "));
+        } else {
+          for (const item of block.items) {
+            const words = triggers[item.index]!;
+            lines.push(words.length ? `${escape(item.skill.name)}: ${escape(words.join(" "))}` : escape(item.skill.name));
+          }
+        }
+      } else {
+        for (const item of block.items) {
+          const words = triggers[item.index]!;
+          lines.push(`${escape(item.skill.name)} (${escape(item.skill.location)}):${words.length ? " " + escape(words.join(" ")) : ""}`);
+        }
+      }
+    }
+    return `<available_skills>\n${lines.join("\n")}\n</available_skills>`;
+  };
+
+  let catalog = render(false);
   // Trim the longest trigger first, deterministically, retaining all identities.
   while (bytes(catalog) > budget) {
     let longest = -1;
     for (let i = 0; i < triggers.length; i++) {
-      if (triggers[i].length && (longest < 0 || bytes(triggers[i].join(" ")) > bytes(triggers[longest].join(" ")))) longest = i;
+      if (triggers[i]!.length && (longest < 0 || bytes(triggers[i]!.join(" ")) > bytes(triggers[longest]!.join(" ")))) longest = i;
     }
     if (longest < 0) break;
-    triggers[longest].pop();
-    catalog = render();
+    triggers[longest]!.pop();
+    catalog = render(false);
   }
+  if (bytes(catalog) > budget && hasGrouped) catalog = render(true);
   const afterBytes = bytes(catalog);
   // Degenerate inputs must never inflate the original prompt.
   if (afterBytes >= beforeBytes) return { ...unchanged, overflowBytes: Math.max(0, beforeBytes - budget) };

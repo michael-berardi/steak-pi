@@ -32,6 +32,8 @@ describe("adaptive tool loadout: decisions", () => {
     expect(lightShapeWanted("print", {}, [])).toBe(true);
     expect(lightShapeWanted("json", {}, [])).toBe(true);
     expect(lightShapeWanted("tui", {}, [])).toBe(false);
+    expect(lightShapeWanted("tui", {}, [], "local")).toBe(true);
+    expect(lightShapeWanted("tui", { STEAK_PI_DEFER_TOOLS: "off" }, [], "local")).toBe(false);
     expect(lightShapeWanted("rpc", {}, [])).toBe(false);
     expect(lightShapeWanted(undefined, {}, [])).toBe(false);
     expect(lightShapeWanted("json", { STEAK_PI_DEFER_TOOLS: "off" }, [])).toBe(false);
@@ -94,6 +96,17 @@ describe("adaptive tool loadout: extension", () => {
     expect(f.active()).toEqual(["read", "bash", "edit", "write", LOADER_TOOL]);
     expect(lightShapeActive()).toBe(true);
   });
+  it("local tui: starts light without heavy tools and grows when switching to a hosted model", () => {
+    const f = fakePi();
+    adaptiveTools(f.pi as any);
+    f.emit("session_start", {}, { mode: "tui", model: { provider: "local", id: "m" } });
+    expect(f.active()).toEqual(["read", "bash", "edit", "write", LOADER_TOOL]);
+    expect(lightShapeActive()).toBe(true);
+    f.emit("model_select", { model: { provider: "hosted", id: "h" } }, { mode: "tui" });
+    expect(f.active()).toEqual(expect.arrayContaining(["ultraterm_subagents", "ultraterm_hub", "todo"]));
+    expect(lightShapeActive()).toBe(false);
+  });
+
   it("tui and rpc: every tool as before, loader off, no hooks that grow", () => {
     for (const mode of ["tui", "rpc"]) {
       resetAdaptiveState();
