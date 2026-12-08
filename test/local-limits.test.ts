@@ -190,6 +190,14 @@ describe("server launch defaults", () => {
     }
   });
 
+  it("never emits -ctk or -ctv twice when the profile sets them, in short or long form", () => {
+    for (const extra of [["-ctk", "q4_0", "-ctv", "q4_0"], ["--cache-type-k", "f16", "--cache-type-v", "f16"], ["-ctk=q8_0", "--cache-type-v=q8_0"]]) {
+      const args = serverArgs(profileFor({ extraArgs: extra }));
+      const defaults = args.slice(0, args.length - extra.length);
+      expect(defaults.filter((arg) => arg === "-ctk" || arg === "-ctv"), extra.join(" ")).toHaveLength(0);
+    }
+  });
+
   it("refuses a physical batch larger than the logical one", () => {
     const error = (() => { try { resolveServer({ extraArgs: [], server: { batchSize: 128, ubatchSize: 512 } }); } catch (caught) { return caught as LocalError; } })();
     expect(error).toMatchObject({ code: "bad-server" });

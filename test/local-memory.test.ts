@@ -243,12 +243,29 @@ describe("the start estimate, component by component", () => {
 describe("free or reclaimable memory from vm_stat", () => {
   const vmStat = (pages: Record<string, number>) => ["Mach Virtual Memory Statistics: (page size of 16384 bytes)", ...Object.entries(pages).map(([label, n]) => `${label}:${" ".repeat(20)}${n}.`)].join("\n");
   const page = 16384;
-  it("adds free pages to the larger of the queues and the file cache, never both", () => {
-    // The 2026-12-06 snapshot before the probe: free 105717, inactive 1170817, speculative 3830, purgeable 8024, file 1330968.
+  it("sums disjoint free, file-backed, purgeable, and the compressible share of non-purgeable anonymous pages", () => {
+    // The 2026-12-06 snapshot before the probe: free 105717, file 1330968, purgeable 8024, anon 426567.
     const out = vmStat({ "Pages free": 105717, "Pages active": 900000, "Pages inactive": 1170817, "Pages speculative": 3830, "Pages purgeable": 8024, "File-backed pages": 1330968, "Anonymous pages": 426567 });
-    expect(availableFromVmStat(out)).toBe((105717 + 1330968 + 8024) * page);
+    const compressible = Math.floor((426567 - 8024) * 0.6);
+    expect(availableFromVmStat(out)).toBe((105717 + 1330968 + 8024 + compressible) * page);
   });
-  it("counts the inactive queue when it is the larger (anonymous inactive pages compress without swapping)", () => {
+  it("admits a 36 GiB Mac with healthy pressure when apps sit uncompressed or model weights are cached", () => {
+    // Busy 36 GiB Mac (85% free in memory_pressure, 4.05 GiB wired, 0.95 GiB compressor): free 0.43, file 5.48, purge 0.18, anon 24.50 GiB.
+    const busy = vmStat({ "Pages free": 28180, "Pages active": 983040, "Pages inactive": 978452, "Pages speculative": 2621, "Pages wired down": 265420, "Pages purgeable": 11796, "File-backed pages": 359137, "Anonymous pages": 1605632 });
+    expect(availableFromVmStat(busy) / GIB).toBeGreaterThan(20);
+    // Warm cache after stopping a model (75% free): free 0.96, file 16.57, purge 0.13, anon 9.16 GiB.
+    const warm = vmStat({ "Pages free": 63166, "Pages active": 685962, "Pages inactive": 986814, "Pages speculative": 13616, "Pages wired down": 261152, "Pages purgeable": 8507, "File-backed pages": 1086049, "Anonymous pages": 600343 });
+    expect(availableFromVmStat(warm) / GIB).toBeGreaterThan(22.5);
+  });
+  it("still reports low availability when wired + compressor already fill RAM or on a 16 GiB Mac", () => {
+    // While a 256K model is already wired (23.5 GiB wired, 7.1 GiB compressor): free 0.21, file 1.68, anon 2.94 GiB.
+    const loaded = vmStat({ "Pages free": 13762, "Pages wired down": 1540096, "Pages purgeable": 0, "File-backed pages": 110100, "Anonymous pages": 192675 });
+    expect(availableFromVmStat(loaded) / GIB).toBeLessThan(4);
+    // 16 GiB Mac (2.5 GiB wired, 0.5 GiB compressor): free 0.5, file 4.0, purge 0.2, anon 8.5 GiB.
+    const small = vmStat({ "Pages free": 32768, "Pages wired down": 163840, "Pages purgeable": 13107, "File-backed pages": 262144, "Anonymous pages": 557056 });
+    expect(availableFromVmStat(small) / GIB).toBeLessThan(10);
+  });
+  it("falls back to free + max(inactive + speculative, file + purgeable) when Anonymous pages is absent", () => {
     const out = vmStat({ "Pages free": 267957, "Pages inactive": 836855, "Pages speculative": 74584, "Pages purgeable": 89219, "File-backed pages": 599669 });
     expect(availableFromVmStat(out)).toBe((267957 + 836855 + 74584) * page);
   });

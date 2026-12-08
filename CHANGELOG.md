@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.49.33 (2026-12-07)
+
+- **macOS local memory admission counts disjoint file cache, purgeable pages, and the compressible share of anonymous memory (`src/local/hardware.ts`).** `availableFromVmStat` previously took `free + max(inactive + speculative, file-backed + purgeable)`, which discarded active file cache whenever `inactive` was larger and ignored macOS's in-RAM VM compressor whenever `file-backed` was larger or idle apps sat uncompressed. On a healthy 36 GiB Apple-silicon Mac at 75–85% free memory pressure, that reported 15.4–17.7 GiB and refused even the 32K context floor for a 256K profile that loaded and ran cleanly. When `vm_stat` reports `Anonymous pages`, availability now sums the disjoint `Pages free`, `File-backed pages`, `Pages purgeable`, and 60% of non-purgeable `Anonymous pages` (preserving the queue fallback when `Anonymous pages` is absent), while still refusing loaded, overloaded, or too-small machines.
+- **Deduplicate `-ctk` and `-ctv` in `serverArgs` (`src/local/profile.ts`).** Profiles specifying `-ctk`/`--cache-type-k` or `-ctv`/`--cache-type-v` in `extraArgs` no longer receive a duplicate default `-ctk q8_0 -ctv q8_0` ahead of them.
+
 ## 0.49.32 (2026-12-06)
 
 - **Release pruning no longer deletes a release live sessions are loading when `ps` cannot see them (`src/update-releases.ts`).** Pruning asked `ps` which Pi sessions were running and read an empty answer as "none". Run from a sandboxed agent shell, `ps` succeeds but hides other processes, so `steak-pi update` removed 0.49.27 and 0.49.28 under two day-old slots, which then showed "Extension path does not exist" on every new session. A listing now counts only when it shows launchd (pid 1) with its age; anything less keeps every older release. Tests cover a hidden listing, a listing without ages, and the update path end to end.

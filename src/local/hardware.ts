@@ -96,17 +96,40 @@ export const startNeedBytes = (modelBytes: number, ctx: number, kvPerToken: numb
 export const totalMemory = (): number => totalmem();
 
 /**
- * Memory that can be had without swapping, from macOS `vm_stat`: free pages, plus the larger of (inactive + speculative)
- * and (file cache + purgeable). Those overlap (an inactive page is often a file page; purgeable pages sit in the queues), so
- * adding all four would count one page twice; the larger is a floor on their union. The file cache counts in full, active or
- * not: clean file pages are dropped on demand, and pages of the model file already cached are the very pages a start reads.
+ * Fraction of non-purgeable uncompressed anonymous memory macOS's in-RAM VM compressor can reclaim without swapping
+ * (~2.5x compression frees ~60% while leaving 40% for the compressor and active working set; measured 3.5x on a 36 GiB
+ * Apple-silicon Mac loading a ~20 GiB Metal model).
+ */
+export const MACOS_ANON_RECLAIM_FRACTION = 0.6;
+
+/**
+ * Memory that can be had without swapping, from macOS `vm_stat`.
+ *
+ * On XNU, `Pages free`, `File-backed pages`, and `Anonymous pages` (which includes `Pages purgeable`) partition every
+ * non-wired, non-compressor page with no overlap:
+ *  - free pages are immediately available;
+ *  - clean file-backed pages drop on demand (and cached pages of the model file are the very pages a start reads);
+ *  - purgeable pages drop on demand;
+ *  - uncompressed non-purgeable anonymous pages compress in RAM (MACOS_ANON_RECLAIM_FRACTION freed without swapping).
+ *
+ * When wired + compressor fill RAM, `free + file + anon` shrinks with them, so overloaded or too-small machines are still
+ * refused. Older or synthetic `vm_stat` snapshots without `Anonymous pages` fall back to `free + max(inactive + speculative,
+ * file + purgeable)`.
  */
 export function availableFromVmStat(out: string): number {
   const page = Number(/page size of (\d+)/.exec(out)?.[1] ?? 16384);
   const pages = (label: string) => Number(new RegExp(`${label}:\\s+(\\d+)`).exec(out)?.[1] ?? 0);
-  const queues = pages("Pages inactive") + pages("Pages speculative");
-  const cache = pages("File-backed pages") + pages("Pages purgeable");
-  return (pages("Pages free") + Math.max(queues, cache)) * page;
+  const free = pages("Pages free");
+  const file = pages("File-backed pages");
+  const purgeable = pages("Pages purgeable");
+  const cache = file + purgeable;
+  if (!/Anonymous pages:\s+\d+/.test(out)) {
+    const queues = pages("Pages inactive") + pages("Pages speculative");
+    return (free + Math.max(queues, cache)) * page;
+  }
+  const anon = pages("Anonymous pages");
+  const compressible = Math.floor(Math.max(0, anon - purgeable) * MACOS_ANON_RECLAIM_FRACTION);
+  return (free + cache + compressible) * page;
 }
 
 /** Memory that can be had without swapping (`availableFromVmStat` on macOS, MemAvailable on Linux). */
