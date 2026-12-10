@@ -2,7 +2,7 @@
 import { homedir } from "node:os";
 import type { Model } from "@earendil-works/pi-ai";
 import { learnedContextWindows, learnedEfforts } from "./acp/options.ts";
-import { AgyError, cleanAgyText, errorFromResult } from "./errors.ts";
+import { AgyError, cleanAgyText, errorFromResult, SIGNED_OUT } from "./errors.ts";
 import { agyBin, runAgy } from "./process.ts";
 import { clearProbeCache, readCachedContextWindows, readCachedModels, resolveAgyBinary, sharedModelsProbe, THROTTLE_FLOOR_MS, THROTTLED, type ProbeOutcome, type ProbeResult } from "./probe-cache.ts";
 
@@ -33,6 +33,10 @@ async function probeModels(env: Record<string, string | undefined>): Promise<Pro
   catch (error) { return { ok: false, error: error instanceof AgyError ? error : new AgyError("failed", cleanAgyText(String((error as Error)?.message ?? error))), throttled: false }; }
   const text = `${result.stdout}\n${result.stderr}`;
   const firstLine = () => cleanAgyText(text.split("\n").map((l) => l.trim()).find((l) => THROTTLED.test(l)) ?? text.split("\n").filter((l) => l.trim() && !/^fetching/i.test(l.trim()))[0] ?? "no output");
+  // Sign-in text wins over a timeout or an empty list, so a signed-out agy still hides the provider.
+  if ((result.timedOut || result.code !== 0 || parseModels(result.stdout).length === 0) && SIGNED_OUT.test(text) && !THROTTLED.test(text)) {
+    return { ok: false, throttled: false, error: new AgyError("signed-out", `agy is not signed in (agy said: ${firstLine()}); run agy once to sign in.`) };
+  }
   if (result.timedOut) return { ok: false, error: new AgyError("timeout", "`agy models` did not answer within 20 s"), throttled: false };
   const models = result.code === 0 ? parseModels(result.stdout) : [];
   if (models.length > 0) return { ok: true, models };

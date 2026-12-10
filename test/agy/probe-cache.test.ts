@@ -93,19 +93,19 @@ describe("negative caching and backoff", () => {
     const first = await agyStatus();
     expect(!first.ok && first.error.kind).toBe("failed");
     expect(!first.ok && first.error.message).toContain("`agy models` failed (exit 2)");
-    for (let i = 0; i < 50; i++) expect(await check()).toBeUndefined();
+    for (let i = 0; i < 50; i++) expect(await check()).toMatchObject({ type: "api_key" });
     expect(spawns()).toBe(1);
     const cached = await agyStatus();
     expect(!cached.ok && cached.error.message).toMatch(/cached from a failed `agy models` \d+ s ago \(1 in a row\); next probe in \d+ s/);
     expect(entry()).toMatchObject({ ok: false, failures: 1, error: { kind: "failed" } });
     expect(entry().nextProbeAt - entry().at).toBe(FAILURE_BACKOFF_START_MS);
     advance(FAILURE_BACKOFF_START_MS + 1);
-    expect(await check()).toBeUndefined();
+    expect(await check()).toMatchObject({ type: "api_key" });
     expect(spawns()).toBe(2);
     expect(entry().failures).toBe(2);
     expect(entry().nextProbeAt - entry().at).toBe(2 * FAILURE_BACKOFF_START_MS);
     advance(FAILURE_BACKOFF_START_MS + 1); // inside the doubled backoff
-    expect(await check()).toBeUndefined();
+    expect(await check()).toMatchObject({ type: "api_key" });
     expect(spawns()).toBe(2);
     advance(FAILURE_BACKOFF_START_MS); // past it
     process.env.FAKE_AGY_SCENARIO = "success";
@@ -137,7 +137,7 @@ describe("negative caching and backoff", () => {
     advance(THROTTLE_FLOOR_MS - 60_000);
     const forced = await agyStatus(undefined, { force: true });
     expect(!forced.ok && forced.error.message).toMatch(/agy reported throttling \d+ s ago; Steak Pi will not run `agy models` again for \d+ s, not even for \/agy-status/);
-    expect(await check()).toBeUndefined();
+    expect(await check()).toMatchObject({ type: "api_key" });
     expect(spawns()).toBe(1);
     advance(60_001);
     expect(await check()).toMatchObject({ type: "api_key" });

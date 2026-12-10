@@ -29,6 +29,11 @@ export async function agyStatus(signal?: AbortSignal, options: { force?: boolean
   } catch (error) { return { ok: false, error: error instanceof AgyError ? error : new AgyError("failed", String((error as Error)?.message ?? error)) }; }
 }
 
+/** Only a missing binary or a signed-out account hides the agy provider; every other probe failure is transient. */
+export function hidesProvider(error: AgyError): boolean {
+  return error.kind === "missing" || error.kind === "signed-out";
+}
+
 export function createAgyProvider(options: AgyProviderOptions = {}) {
   const { sessionKey, cwd, initialModels } = options;
   const isolated = options.isolated ?? Boolean(sessionKey);
@@ -39,10 +44,15 @@ export function createAgyProvider(options: AgyProviderOptions = {}) {
     auth: {
       apiKey: {
         name: "agy sign-in",
-        // Configured only when agy is installed and signed in, so Pi hides the models otherwise. agy owns its credentials.
+        // agy owns its credentials and turns run over ACP, so availability never depends on a model listing succeeding.
+        // Hidden only when agy is definitively missing or signed out; a slow, throttled or failing `agy models` keeps the
+        // route usable, and the turn itself names any real failure (never Pi's "No API key / use /login").
         async check({ signal }) {
+          signal?.throwIfAborted(); // an aborted check never reports a missing or signed-out agy as configured
           const status = await agyStatus(signal);
-          return status.ok ? { type: "api_key" as const, source: "Antigravity CLI (agy)" } : undefined;
+          signal?.throwIfAborted(); // aborted mid-probe: a "cancelled" answer says nothing about install or sign-in
+          if (status.ok) return { type: "api_key" as const, source: "Antigravity CLI (agy)" };
+          return hidesProvider(status.error) ? undefined : { type: "api_key" as const, source: `Antigravity CLI (agy; model list unavailable: ${status.error.kind})` };
         },
         async resolve({ signal }) {
           signal.throwIfAborted();

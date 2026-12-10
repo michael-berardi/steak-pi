@@ -104,6 +104,46 @@ describe("missing and signed-out", () => {
     process.env.FAKE_AGY_SCENARIO = "success"; clearModelCache();
     expect(await check({ signal: new AbortController().signal })).toMatchObject({ type: "api_key" });
   });
+  it("keeps the provider usable when `agy models` merely fails or is throttled (turns run over ACP, never Pi's 'No API key')", async () => {
+    const provider = createAgyProvider() as any;
+    const check = provider.auth.apiKey.check;
+    for (const scenario of ["models-crash", "throttled", "models-timeout"]) {
+      process.env.STEAK_PI_AGY_BIN = FAKE; process.env.FAKE_AGY_SCENARIO = scenario; clearModelCache();
+      const status = await agyStatus();
+      expect(status.ok).toBe(false);
+      expect(await check({ signal: new AbortController().signal })).toMatchObject({ type: "api_key" });
+    }
+    process.env.FAKE_AGY_SCENARIO = "success"; clearModelCache();
+  });
+  it("hides the provider for a signed-out agy even when `agy models` exits 0, and for an aborted check", async () => {
+    const provider = createAgyProvider() as any;
+    const check = provider.auth.apiKey.check;
+    process.env.STEAK_PI_AGY_BIN = FAKE; process.env.FAKE_AGY_SCENARIO = "signed-out-ok"; clearModelCache();
+    const status = await agyStatus();
+    expect(!status.ok && status.error.kind).toBe("signed-out");
+    expect(await check({ signal: new AbortController().signal })).toBeUndefined();
+    const aborted = new AbortController(); aborted.abort();
+    await expect(check({ signal: aborted.signal })).rejects.toBeDefined();
+    // Aborted while `agy models` is still running: never resolves as configured.
+    process.env.FAKE_AGY_SCENARIO = "signed-out"; process.env.FAKE_AGY_MODELS_DELAY_MS = "400"; clearModelCache();
+    const midway = new AbortController();
+    const pending = check({ signal: midway.signal });
+    setTimeout(() => midway.abort(), 50);
+    await expect(pending).rejects.toBeDefined();
+    delete process.env.FAKE_AGY_MODELS_DELAY_MS;
+    // Normal listing text that says "Signed in as" is not a sign-out.
+    const { SIGNED_OUT } = await import("../../extensions/agy/errors.ts");
+    expect(SIGNED_OUT.test("You are signed out.")).toBe(true);
+    expect(SIGNED_OUT.test("You must be signed in to continue")).toBe(true);
+    expect(SIGNED_OUT.test("Signed in as someone; 0 models on this plan")).toBe(false);
+    process.env.FAKE_AGY_SCENARIO = "success"; clearModelCache();
+  });
+  it("only a missing or signed-out agy hides the provider", async () => {
+    const { hidesProvider } = await import("../../extensions/agy/provider.ts");
+    const { AgyError } = await import("../../extensions/agy/errors.ts");
+    const kinds = ["missing", "signed-out", "model-unavailable", "timeout", "cancelled", "interrupted", "failed", "protocol", "throttled"] as const;
+    expect(kinds.filter((k) => hidesProvider(new AgyError(k, "x")))).toEqual(["missing", "signed-out"]);
+  });
   it("a turn with agy's real unauthenticated output names the cause, and leaks no sign-in URL", async () => {
     const { message } = await run("auth-error");
     expect(message.stopReason).toBe("error");

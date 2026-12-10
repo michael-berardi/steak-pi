@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.50.1 (2026-12-10)
+
+- **The agy route no longer disappears behind "No API key found for agy" (`extensions/agy/provider.ts`).** The provider's availability check required `agy models` to succeed. When that listing timed out (Google's "timed out waiting for available models"), was throttled, or failed, the shared probe cache recorded the failure with up to 30 minutes of backoff and Pi hid the whole provider, so every `agy/...` session and USAP agy worker stopped with Pi's "No API key found for agy. Use /login" message, even though `agy acp` was signed in and answering. Turns run over ACP and never need the model listing, so now only a missing agy binary or a signed-out account hides the provider; a slow, throttled or failing listing keeps the route usable and the turn names any real failure. Steak Pi still never uses Antigravity OAuth or `/login` for agy. Probe backoff and throttle floors are unchanged. An aborted check never reports agy as configured, and sign-in text (`signed out`, `not authenticated`, `unauthorized`, `token expired`) is recognised before a timeout or empty list so a signed-out agy is still hidden. Tests cover failing, throttled and timed-out listings, a signed-out listing that exits 0, an aborted check, and every error kind.
+
 ## 0.50.0 (2026-12-08)
 
 - **Directory-grouped skill catalog v2 (`extensions/skill-catalog-lite/catalog.ts`, `src/skill-visibility.ts`, `src/prompt-budget.ts`).** Skills sharing a standard `<dir>/<name>/SKILL.md` layout are now grouped under a single `[dir: <dir>]` header instead of repeating the full directory path on every entry. Large skill libraries stay within the default 8 KiB budget with per-skill trigger phrases intact instead of overflowing and dropping all triggers; compact names-only fallback groups names onto comma-separated lines per directory. `hideSkill` and `skillIdentities` support raw XML, flat v1, grouped v2, and comma-separated compact catalogs.

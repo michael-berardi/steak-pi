@@ -21,7 +21,7 @@ export function cleanAgyText(text: string, max = 300): string {
   return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 }
 
-const SIGNED_OUT = /authentication|sign in|signed in|log ?in|unauthenticated|credential/i;
+export const SIGNED_OUT = /authentication|sign in|not signed in|be signed in|signed out|log ?in|logged out|unauthenticated|not authenticated|unauthorized|credential|token (?:has )?expired/i;
 const MODEL_UNAVAILABLE = /not recognized as a known model|invalid model selection|unknown model|not available (?:for|on) your|does not have access/i;
 
 /** Turn the text of an agy `result` with status ERROR into a named error. */

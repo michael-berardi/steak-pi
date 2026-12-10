@@ -21,6 +21,8 @@ if (args[0] === "models") {
   if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
   if (scenario === "throttled") { process.stderr.write("Fetching available models...\nError: RESOURCE_EXHAUSTED (429): HARD_THROTTLE for group agy_high. See https://example.invalid/quota?token=1\n"); process.exit(1); }
   if (scenario === "models-crash") { process.stderr.write("Error: internal failure\n"); process.exit(2); }
+  if (scenario === "models-timeout") { process.stderr.write("Fetching available models...\nError: timed out waiting for available models\n"); process.exit(1); }
+  if (scenario === "signed-out-ok") { process.stdout.write("You are signed out. Launch the CLI without arguments to sign in.\n"); process.exit(0); }
   if (scenario === "signed-out") { process.stderr.write("Fetching available models...\nError: Please sign in to view available models. Launch the CLI without arguments to sign in.\n"); process.exit(1); }
   process.stdout.write("gemini-x-high Gemini X (High)\ngemini-x-low Gemini X (Low)\nother-model Other (Medium)\n");
   process.exit(0);
