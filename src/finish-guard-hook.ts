@@ -18,6 +18,7 @@ import {
   finishVerdict,
   operatorText,
   textOf,
+  usageTokensOf,
   type GuardSettings,
   type GuardTodo,
 } from "./finish-guard.ts";
@@ -80,6 +81,10 @@ export interface TranscriptScan {
   todos: GuardTodo[];
   /** Finish guard pushes after the last operator message. */
   pushes: number;
+  /** The newest assistant entry is an API/provider error message (Claude Code marks those). */
+  assistantError?: boolean;
+  /** Tokens of the entry `finalText` comes from, when the transcript carries usage. */
+  usageTokens?: number;
 }
 
 /**
@@ -90,6 +95,7 @@ export interface TranscriptScan {
 export function scanTranscript(lines: Iterable<string>, todoLookback = TAIL_BYTES): TranscriptScan {
   const scan: TranscriptScan = { foundOperator: false, lastUser: "", finalText: "", todos: [], pushes: 0 };
   let haveTodos = false;
+  let sawReply = false;
   let replyLocked = false; // a push is newer than anything older: only the reply to it counts
   let consumed = 0;
   for (const line of lines) {
@@ -103,9 +109,15 @@ export function scanTranscript(lines: Iterable<string>, todoLookback = TAIL_BYTE
     if (!message || entry.isSidechain === true) continue;
     if (entry.type === "assistant") {
       const content = message.content;
-      if (!scan.foundOperator && !replyLocked && !scan.finalText) {
-        const text = textOf(content);
-        if (text.trim()) scan.finalText = text;
+      if (!scan.foundOperator && !replyLocked) {
+        // Only the newest entry says how the turn ended: an older API error was recovered from.
+        if (!sawReply && (entry.isApiErrorMessage === true || message.stop_reason === "error")) scan.assistantError = true;
+        sawReply = true;
+        const text = scan.finalText ? "" : textOf(content);
+        if (text.trim()) {
+          scan.finalText = text;
+          scan.usageTokens = usageTokensOf(message.usage);
+        }
       }
       if (!haveTodos && Array.isArray(content)) {
         for (let i = content.length - 1; i >= 0; i--) {
@@ -139,10 +151,12 @@ export function stopHookOutput(rawInput: string, settings: GuardSettings = finis
   const scan = scanTranscript(readLines(input.transcript_path));
   if (!scan.foundOperator) return "";
   // The hook payload carries the reply itself on current Claude Code; the transcript may not be flushed yet.
-  const finalText = typeof input.last_assistant_message === "string" && input.last_assistant_message.trim() ? input.last_assistant_message : scan.finalText;
+  const payload = typeof input.last_assistant_message === "string" ? input.last_assistant_message.trim() : "";
+  // Until it is, its newest entry is an older reply, whose error mark and usage say nothing about this one.
+  const outcome = !payload || payload === scan.finalText.trim() ? { assistantError: scan.assistantError, usageTokens: scan.usageTokens } : {};
   // Already continuing because of a stop hook, yet no earlier push is visible: end rather than risk a loop.
   const continuations = input.stop_hook_active === true && scan.pushes === 0 ? settings.maxPushes : scan.pushes;
-  const verdict = finishVerdict({ todos: scan.todos, finalText, lastUserText: scan.lastUser, continuations, maxPushes: settings.maxPushes, message: settings.message });
+  const verdict = finishVerdict({ todos: scan.todos, finalText: payload || scan.finalText, lastUserText: scan.lastUser, continuations, maxPushes: settings.maxPushes, message: settings.message, ...outcome });
   return verdict.block ? JSON.stringify({ decision: "block", reason: verdict.reason }) : "";
 }
 

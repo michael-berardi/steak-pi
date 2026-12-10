@@ -7,11 +7,14 @@ import {
   FINISH_GUARD_MARK,
   finishGuardSettings,
   finishVerdict,
+  isErrorTurn,
+  isProviderErrorBanner,
   openTodos,
   openWorkPhrases,
   operatorText,
   textOf,
   todosOfPhases,
+  usageTokensOf,
 } from "../src/finish-guard.ts";
 
 const base = { todos: [], finalText: "All done and verified.", lastUserText: "fix it", continuations: 0 };
@@ -105,6 +108,52 @@ describe("finish guard decision", () => {
     const verdict = finishVerdict({ ...base, finalText: "still open", message: "Finish the list first." });
     expect(verdict.reason.split("\n")[0]).toBe(`${FINISH_GUARD_MARK}: Finish the list first.`);
     expect(finishVerdict({ ...base, finalText: "still open" }).reason).toContain(FINISH_GUARD_DEFAULT_MESSAGE);
+  });
+});
+
+describe("error and provider-failure turns", () => {
+  const BANNER = "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n";
+
+  it("never pushes on an error, an abort or a harness error message", () => {
+    const open = { ...base, todos: [{ content: "x", status: "pending" }] };
+    for (const turn of [{ lastStopReason: "error" }, { lastStopReason: "aborted" }, { errorMessage: "ECONNRESET" }, { assistantError: true }]) {
+      expect(finishVerdict({ ...open, ...turn }), JSON.stringify(turn)).toMatchObject({ block: false, reason: "the turn ended in an error, not an answer" });
+    }
+  });
+
+  it("never pushes on a zero-usage provider banner, even with an open plan and a completed turn", () => {
+    const open = { ...base, finalText: BANNER, todos: [{ content: "x", status: "pending" }] };
+    expect(finishVerdict({ ...open, lastStopReason: "stop", usageTokens: 0 }).block).toBe(false);
+    // A reply that used tokens, or one whose usage is unknown, is an ordinary reply and still guards.
+    expect(finishVerdict({ ...open, lastStopReason: "stop", usageTokens: 120 }).block).toBe(true);
+    expect(finishVerdict({ ...open, lastStopReason: "stop" }).block).toBe(true);
+  });
+
+  it("recognizes a banner only as a leading warning of a zero-usage reply", () => {
+    expect(isProviderErrorBanner(BANNER, 0)).toBe(true);
+    expect(isProviderErrorBanner("⚠ heads up", 0)).toBe(true);
+    expect(isProviderErrorBanner("Error: no such file", 0)).toBe(true);
+    expect(isProviderErrorBanner(BANNER, 10)).toBe(false);
+    expect(isProviderErrorBanner(BANNER, undefined)).toBe(false);
+    expect(isProviderErrorBanner("All done and verified.", 0)).toBe(false);
+    expect(isProviderErrorBanner("", 0)).toBe(false);
+    // Many providers report no usage (Pi then shows zero): an agent's own prose must still reach the guard.
+    expect(isProviderErrorBanner("Failed to finish the docs; still not done.", 0)).toBe(false);
+    expect(isProviderErrorBanner("Warning: the tests are not verified yet.", 0)).toBe(false);
+  });
+
+  it("treats unknown fields as unknown, never as an error", () => {
+    expect(isErrorTurn({})).toBe(false);
+    expect(isErrorTurn({ errorMessage: "  ", lastStopReason: "stop", usageTokens: 5 })).toBe(false);
+    expect(isErrorTurn({ finalText: "⚠ x", usageTokens: 0 })).toBe(true);
+  });
+
+  it("reads token totals from Pi's and Claude Code's usage shapes", () => {
+    expect(usageTokensOf({ input: 10, output: 5, cacheRead: 2, cacheWrite: 0, totalTokens: 17 })).toBe(17);
+    expect(usageTokensOf({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 })).toBe(0);
+    expect(usageTokensOf({ input_tokens: 4, output_tokens: 0, cache_read_input_tokens: 9, cache_creation_input_tokens: 0 })).toBe(9);
+    expect(usageTokensOf(undefined)).toBeUndefined();
+    expect(usageTokensOf({})).toBeUndefined();
   });
 });
 

@@ -142,8 +142,9 @@ settling:
   done", "next step", "haven't fixed yet", ...).
 
 It pushes at most 3 times per message you send, and never after an abort or
-an error, when you asked it to stop or hold, when you only wanted an answer,
-or when nothing is open. It keeps a few values from events instead of
+an error (including a provider error that arrives as a zero-token `⚠` or
+`Error:` reply), when you asked it to stop or hold, when you only wanted an
+answer, or when nothing is open. It keeps a few values from events instead of
 rescanning the session, and reads no file when a turn ends.
 
 ```json

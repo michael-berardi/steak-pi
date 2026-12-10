@@ -2,7 +2,7 @@
 // Pi executes it through its own validation/hooks/approvals and the next provider step answers it with the toolResult,
 // while agy's original session/prompt stays open. No ctx.executeTool() is involved.
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
-import { AgyError, cleanAgyText } from "../errors.ts";
+import { AgyError, agyErrorBanner, cleanAgyText, errorFromResult } from "../errors.ts";
 import { agyBin } from "../process.ts";
 import { ASSUMED_CONTEXT_WINDOW } from "../models.ts";
 import { readCachedContextWindows, recordLearnedContextWindow, resolveAgyBinary } from "../probe-cache.ts";
@@ -226,6 +226,7 @@ export function streamAgyAcp(
       }
 
       start();
+      const occupancyBefore = session.occupancyTokens;
       const handleUpdate = (update: TurnUpdate) => {
         turn!.consumed++;
         const content = update.content as { type?: string; text?: string } | undefined;
@@ -337,7 +338,21 @@ export function streamAgyAcp(
       endBlocks();
       if (end.stopReason === "max_tokens" || end.stopReason === "max_output_tokens") { output.stopReason = "length"; output.rawStopReason = end.stopReason; }
       else if (end.stopReason === "refusal") throw new AgyError("failed", "agy refused this ACP turn");
-      else if (end.stopReason === "end_turn" || end.stopReason === "stop") { output.stopReason = "stop"; output.rawStopReason = end.stopReason; }
+      else if (end.stopReason === "end_turn" || end.stopReason === "stop") {
+        // A turn that used tokens changes the occupancy; an unchanged total is only the last turn's, reported again.
+        const turnTokens = finalUsage && finalUsage.totalTokens !== occupancyBefore ? finalUsage.totalTokens : 0;
+        const modelRan = turn.calls.size > 0 || output.content.some((part) => part.type !== "text");
+        const banner = agyErrorBanner(textOf(output.content), turnTokens, modelRan);
+        if (banner) {
+          // agy's executor is broken: close this session so the next turn starts a fresh one, and report the banner as
+          // the error only, so it is not replayed to that session as an earlier reply.
+          output.content = [];
+          session.poisoned = true;
+          await closeAcpSession(sessionKey ?? "").catch(() => {});
+          throw errorFromResult(banner, model.id);
+        }
+        output.stopReason = "stop"; output.rawStopReason = end.stopReason;
+      }
       else throw new AgyError("protocol", `ACP ended the turn with an unknown stop reason: ${cleanAgyText(String(end.stopReason))}`);
       stream.push({ type: "done", reason: output.stopReason as "stop", message: output });
       stream.end();

@@ -1,7 +1,7 @@
 // One agy turn: spawn `agy --input-format stream-json --output-format stream-json`, send the prompt on stdin, translate its events into Pi stream events.
 // agy runs its own agent loop and tools, so its tool steps are shown as read-only progress lines, never as Pi tool calls.
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
-import { AgyError, cleanAgyText, errorFromResult } from "./errors.ts";
+import { AgyError, agyErrorBanner, cleanAgyText, errorFromResult } from "./errors.ts";
 import { PROVIDER_ID } from "./models.ts";
 import { buildPrompt, knownConversations, PROGRESS_MARK } from "./prompt.ts";
 import { runAgy } from "./process.ts";
@@ -139,7 +139,13 @@ export function streamAgy(
         case "WAITING": throw new AgyError("failed", "agy stopped WAITING for input it cannot get in headless mode; allow the action in agy's settings (permissions.allow) or run it in agy directly");
         default: throw new AgyError("failed", `agy ended with status ${String(result.status)}${result.error ? `: ${cleanAgyText(String(result.error))}` : ""}`);
       }
-      if (!streamed && typeof result.response === "string" && result.response) append(result.response);
+      const response = typeof result.response === "string" ? result.response : "";
+      const banner = agyErrorBanner(streamed || response, output.usage.totalTokens, seenTools.size > 0);
+      if (banner) {
+        output.content = []; // the banner is the error, not a reply to replay on the next turn
+        throw errorFromResult(banner, model.id);
+      }
+      if (!streamed) append(response);
       if (textIndex >= 0) stream.push({ type: "text_end", contentIndex: textIndex, content: text(), partial: output });
       start();
       output.stopReason = "stop";

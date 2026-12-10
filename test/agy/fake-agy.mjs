@@ -53,6 +53,22 @@ switch (scenario) {
     step({ step_index: 3, state: "DONE", step_type: "agent_response", text_delta: "whole answer\n" });
     result("SUCCESS", { response: "whole answer\n" });
     break;
+  case "error-banner": // a broken executor printed as ordinary text with zero usage, status SUCCESS
+    init();
+    step({ step_index: 3, state: "DONE", step_type: "agent_response", text_delta: "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n" });
+    result("SUCCESS", { response: "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n" });
+    break;
+  case "warning-reply": // a real answer that starts with a warning sign
+    init();
+    step({ step_index: 3, state: "DONE", step_type: "agent_response", text_delta: "⚠ Two tests fail.\n", usage });
+    result("SUCCESS", { response: "⚠ Two tests fail.\n" });
+    break;
+  case "tool-warning": // the same answer after a tool step, from a run that reports no usage
+    init();
+    step({ step_index: 2, state: "DONE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { CommandLine: "npm test" }, output: "" } });
+    step({ step_index: 3, state: "DONE", step_type: "agent_response", text_delta: "⚠ Two tests fail.\n" });
+    result("SUCCESS", { response: "⚠ Two tests fail.\n" });
+    break;
   case "auth-error": // real unauthenticated output of agy 1.5.12: exit 1 with an ERROR result
     out({ event: "result", result: { conversation_id: "", status: "ERROR", response: "", error: "authentication failed or timed out", duration_seconds: 0, num_turns: 0, usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 }, finished_reason: "error" } });
     process.stderr.write("Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/o/oauth2/auth?secret=1\nerror: authentication failed or timed out\n");

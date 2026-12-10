@@ -23,11 +23,16 @@ export function cleanAgyText(text: string, max = 300): string {
 
 export const SIGNED_OUT = /authentication|sign in|not signed in|be signed in|signed out|log ?in|logged out|unauthenticated|not authenticated|unauthorized|credential|token (?:has )?expired/i;
 const MODEL_UNAVAILABLE = /not recognized as a known model|invalid model selection|unknown model|not available (?:for|on) your|does not have access/i;
+/** agy was started without a usable model. "failed to construct executor" alone is not enough: it also wraps other causes. */
+const MODEL_NOT_SPECIFIED = /plan model not specified|must specify a valid model/i;
 
 /** Turn the text of an agy `result` with status ERROR into a named error. */
 export function errorFromResult(text: string, model: string): AgyError {
   const lines = text.split("\n").map((l) => l.trim()).filter((l) => l && !/^fetching /i.test(l));
-  const first = cleanAgyText(lines.find((l) => SIGNED_OUT.test(l) || MODEL_UNAVAILABLE.test(l)) ?? lines[0] ?? "");
+  const first = cleanAgyText(lines.find((l) => SIGNED_OUT.test(l) || MODEL_NOT_SPECIFIED.test(l) || MODEL_UNAVAILABLE.test(l)) ?? lines[0] ?? "");
+  if (MODEL_NOT_SPECIFIED.test(text)) {
+    return new AgyError("model-unavailable", `agy could not construct an executor for the model "${model}" (agy said: ${first}); choose a model your plan includes (run \`agy models\` to list them).`);
+  }
   if (MODEL_UNAVAILABLE.test(text)) {
     return new AgyError("model-unavailable", `agy does not offer the model "${model}" on this account's plan (agy said: ${first}). Run \`agy models\` to see the models your plan includes.`);
   }
@@ -35,4 +40,15 @@ export function errorFromResult(text: string, model: string): AgyError {
     return new AgyError("signed-out", `agy is not signed in (agy said: ${first}); run agy once to sign in.`);
   }
   return new AgyError("failed", `agy reported an error: ${first || "no message"}`);
+}
+
+/**
+ * agy's CLI reports some failures as ordinary assistant text: a `⚠ ...` banner (e.g. "⚠ failed to construct executor:
+ * plan model not specified; you must specify a valid model") with zero token usage and a normal end of turn. That is an
+ * error, not an answer: return the banner text so the caller can name it through {@link errorFromResult}.
+ * When the turn used tokens, thought or ran a tool (`modelRan`), the model spoke: its reply may start with whatever it likes.
+ */
+export function agyErrorBanner(text: string, turnTokens: number, modelRan = false): string | undefined {
+  const banner = text.trim();
+  return !modelRan && turnTokens === 0 && banner.startsWith("\u26a0") ? banner : undefined;
 }

@@ -14,7 +14,7 @@ function harness(branch: unknown[] = []) {
   const ctx = { sessionManager: { getBranch: () => branch } };
   const fire = (name: string, event: any = {}) => handlers.get(name)!({ type: name, ...event }, ctx);
   const input = (text: string, source = "interactive") => fire("input", { text, source });
-  const assistant = (text: string) => fire("message_end", { message: { role: "assistant", content: [{ type: "text", text }] } });
+  const assistant = (text: string, extra: any = {}) => fire("message_end", { message: { role: "assistant", content: [{ type: "text", text }], ...extra } });
   const todo = (items: Array<{ content: string; status: string; reason?: string }>, extra: any = {}) =>
     fire("tool_result", { toolName: "todo", isError: false, details: { state: { phases: [{ name: "p", items }] } }, ...extra });
   const settle = (event: any = {}) => fire("agent_before_settle", { outcome: "completed", entries: [], continue: false, ...event });
@@ -22,6 +22,7 @@ function harness(branch: unknown[] = []) {
 }
 
 const pending = (content: string) => ({ content, status: "pending" });
+const zeroUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
 
 describe("finish guard extension", () => {
   const saved = { env: process.env.STEAK_PI_FINISH_GUARD, dir: process.env.PI_CODING_AGENT_DIR };
@@ -45,6 +46,126 @@ describe("finish guard extension", () => {
     const h = harness();
     await h.input("fix it");
     await h.assistant("All done and verified.");
+    expect(await h.settle()).toBeUndefined();
+  });
+
+  it("never pushes on an assistant turn that ended in an error or an abort", async () => {
+    const h = harness();
+    await h.input("fix it");
+    await h.todo([pending("x")]);
+    await h.assistant("Working on it.", { stopReason: "error", errorMessage: "provider unavailable", usage: zeroUsage });
+    expect(await h.settle()).toBeUndefined();
+    await h.assistant("Working on it.", { stopReason: "aborted", usage: zeroUsage });
+    expect(await h.settle()).toBeUndefined();
+    // A normal turn on the same plan still guards.
+    await h.assistant("All done and verified.", { stopReason: "stop", usage: { input: 10, output: 5, totalTokens: 15 } });
+    expect((await h.settle()).continue).toBe(true);
+  });
+
+  it("never pushes on a zero-usage provider banner even when the turn looks completed with open todos", async () => {
+    const h = harness();
+    await h.input("fix it");
+    await h.todo([pending("x")]);
+    await h.assistant("\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n", { stopReason: "stop", usage: zeroUsage });
+    expect(await h.settle({ outcome: "completed" })).toBeUndefined();
+    // The same banner with real usage is an ordinary reply: the plan still guards.
+    await h.assistant("\n⚠ failed to construct executor: plan model not specified\n", { stopReason: "stop", usage: { input: 900, output: 20, totalTokens: 920 } });
+    expect((await h.settle()).continue).toBe(true);
+  });
+
+  it("does not push twice on the exact same zero-usage reply", async () => {
+    const h = harness();
+    await h.input("fix it");
+    await h.todo([pending("x")]);
+    await h.assistant("Working on it.", { stopReason: "stop", usage: zeroUsage });
+    expect((await h.settle()).continue).toBe(true);
+    await h.assistant("Working on it.", { stopReason: "stop", usage: zeroUsage });
+    expect(await h.settle()).toBeUndefined();
+  });
+
+  it("does not push when the turn produced no assistant message at all", async () => {
+    const h = harness();
+    await h.input("fix it");
+    await h.todo([pending("x")]);
+    await h.fire("message_end", { message: { role: "toolResult", toolName: "todo", content: [] } });
+    expect(await h.settle()).toBeUndefined();
+  });
+
+  it("still pushes when a provider without usage ends the turn on thinking alone", async () => {
+    const h = harness();
+    await h.input("fix it");
+    await h.todo([pending("x")]);
+    await h.fire("message_end", { message: { role: "assistant", content: [{ type: "thinking", thinking: "hm" }], stopReason: "stop", usage: zeroUsage } });
+    expect((await h.settle()).continue).toBe(true);
+  });
+
+  it("judges a banner by its own message, not by a later message's usage or blocks", async () => {
+    const h = harness();
+    await h.input("fix it");
+    await h.todo([pending("x")]);
+    // A warning that used tokens, then a text-less tool step from a provider that reports no usage.
+    await h.assistant("⚠ Two tests fail.", { stopReason: "toolUse", usage: { input: 900, output: 20, totalTokens: 920 } });
+    await h.fire("message_end", { message: { role: "assistant", content: [{ type: "toolCall", name: "bash" }], stopReason: "toolUse", usage: zeroUsage } });
+    expect((await h.settle()).continue).toBe(true);
+    // Thinking proves the model ran, so its warning is a reply even without usage.
+    await h.fire("message_end", { message: { role: "assistant", content: [{ type: "thinking", thinking: "hm" }, { type: "text", text: "⚠ One test fails." }], stopReason: "stop", usage: zeroUsage } });
+    expect((await h.settle()).continue).toBe(true);
+  });
+
+  it("forgets how the last turn ended after a push, on operator input and on a new session", async () => {
+    const h = harness();
+    const banner = () => h.assistant("⚠ failed to construct executor", { stopReason: "stop", usage: zeroUsage });
+    await h.input("fix it");
+    await h.todo([pending("x")]);
+    await h.assistant("Working on it.", { stopReason: "stop", usage: zeroUsage });
+    expect((await h.settle()).continue).toBe(true);
+    // After the push only messages came, no reply: the reply before the push no longer stands in for one.
+    await h.fire("message_end", { message: { role: "custom", customType: "finish-guard", content: "FINISH GUARD" } });
+    expect(await h.settle()).toBeUndefined();
+    await banner();
+    expect(await h.settle()).toBeUndefined();
+    await h.input("again");
+    expect((await h.settle()).continue).toBe(true);
+    // The same reply to a new operator message is not a repeat of the earlier push.
+    await h.assistant("Working on it.", { stopReason: "stop", usage: zeroUsage });
+    expect((await h.settle()).continue).toBe(true);
+    await banner();
+    await h.fire("session_start", { reason: "new" });
+    await h.todo([pending("x")]);
+    expect((await h.settle()).continue).toBe(true);
+  });
+
+  it("resumes with the live rules: replies before the last push do not count, repeats are known", async () => {
+    const user = { type: "message", message: { role: "user", content: "fix it" } };
+    const push = { type: "custom_message", customType: "finish-guard", content: "FINISH GUARD" };
+    const reply = (content: unknown[], usage: unknown = zeroUsage) => ({ type: "message", message: { role: "assistant", content, stopReason: "stop", usage } });
+    const text = (value: string) => ({ type: "text", text: value });
+    const settleOn = async (branch: unknown[], todos = false) => {
+      const h = harness(branch);
+      await h.fire("session_start", { reason: "resume" });
+      if (todos) await h.todo([pending("x")]);
+      return { result: await h.settle(), h };
+    };
+    // The unfinished-work reply was already pushed on.
+    expect((await settleOn([user, reply([text("Still not done: x")]), push])).result).toBeUndefined();
+    // A text-less last step keeps the reply written earlier in the same turn.
+    expect((await settleOn([user, reply([text("Still not done: x")]), reply([{ type: "toolCall", name: "bash" }])])).result.continue).toBe(true);
+    // The same zero-usage reply again after the push, before and after the resume.
+    expect((await settleOn([user, reply([text("Working.")]), push, reply([text("Working.")])], true)).result).toBeUndefined();
+    const { h } = await settleOn([user, reply([text("Working.")]), push]);
+    await h.todo([pending("x")]);
+    await h.assistant("Working.", { stopReason: "stop", usage: zeroUsage });
+    expect(await h.settle()).toBeUndefined();
+  });
+
+  it("reads the error state of the newest assistant message when it reseeds", async () => {
+    const branch = [
+      { type: "message", message: { role: "user", content: "fix it" } },
+      { type: "message", message: { role: "toolResult", toolName: "todo", details: { state: { phases: [{ items: [pending("current")] }] } } } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "⚠ failed to construct executor" }], stopReason: "error", usage: zeroUsage } },
+    ];
+    const h = harness(branch);
+    await h.fire("session_start", { reason: "resume" });
     expect(await h.settle()).toBeUndefined();
   });
 

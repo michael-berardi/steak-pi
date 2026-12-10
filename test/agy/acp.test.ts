@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -165,6 +166,41 @@ describe("errors and fallback", () => {
     const { message } = await collect();
     expect(message.stopReason).toBe("error");
     expect(message.errorMessage).toContain("install.sh");
+  });
+  it("names a zero-usage warning banner as an executor error and recycles the poisoned session", async () => {
+    process.env.FAKE_ACP_SCENARIO = "error-banner";
+    const controller = new AbortController();
+    const first = await collect(model(), [user("go")], { signal: controller.signal });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(first.message.stopReason).toBe("error");
+    expect(first.message.errorMessage).toContain("could not construct an executor");
+    expect(first.message.errorMessage).toContain("plan model not specified");
+    // The banner is the error, not a reply: the failed message must not replay it to the fresh session.
+    expect(first.message.content).toEqual([]);
+    const sessionsBefore = entries().filter((e) => e.event === "session/new").length;
+    delete process.env.FAKE_ACP_SCENARIO;
+    const resumed = await collect(model(), [user("go"), first.message, user("recover")]);
+    expect(resumed.message.stopReason).toBe("stop");
+    expect(entries().filter((e) => e.event === "session/new").length).toBe(sessionsBefore + 1);
+    const prompts = entries().filter((e) => e.event === "prompt").map((e) => e.params.prompt[0].text);
+    expect(prompts.at(-1)).toContain("recover");
+    expect(prompts.at(-1)).not.toContain("failed to construct executor");
+  });
+  it("names the banner on a later turn too, when the session's earlier usage is all that is left to report", async () => {
+    process.env.FAKE_ACP_SCENARIO = "later-error-banner";
+    const first = await collect(model(), [user("go")]);
+    expect(first.message.stopReason).toBe("stop");
+    expect(first.message.usage.totalTokens).toBeGreaterThan(0);
+    const second = await collect(model(), [user("go"), first.message, user("again")]);
+    expect(second.message.stopReason).toBe("error");
+    expect(second.message.errorMessage).toContain("plan model not specified");
+  });
+  it.each(["warning-reply", "tool-warning"])("keeps a genuine reply that starts with a warning sign (%s)", async (scenario) => {
+    process.env.FAKE_ACP_SCENARIO = scenario;
+    const { message } = await collect(model(), [user("go")]);
+    expect(message.errorMessage).toBeUndefined();
+    expect(message.stopReason).toBe("stop");
+    expect(message.content.at(-1).text).toBe("⚠ Two tests fail on main.");
   });
   it("auto mode falls back to headless with a logged reason when agy acp --help fails", async () => {
     process.env.FAKE_ACP_SCENARIO = "no-acp-help";

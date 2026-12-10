@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearModelCache, listAgyModels, parseModels, requestedAgyModelIds, seedAgyModels } from "../../extensions/agy/models.ts";
 import { agyStatus, createAgyProvider } from "../../extensions/agy/provider.ts";
 import { buildArgs, effortFor, promptInput, streamAgy } from "../../extensions/agy/stream.ts";
+import { agyErrorBanner, errorFromResult } from "../../extensions/agy/errors.ts";
 import { buildPrompt, knownConversations, PROMPT_MAX_BYTES, tailBytes } from "../../extensions/agy/prompt.ts";
 import { legacyEnabledConfig, LEGACY_NOTICE } from "../../extensions/agy/legacy.ts";
 import agyExtension from "../../extensions/agy/index.ts";
@@ -169,6 +170,31 @@ describe("a turn", () => {
     expect(message.stopReason).toBe("stop");
     expect(message.responseId).toBe("c3b66b04-872b-4fbe-a3a4-058a026ef20a");
     expect(message.usage).toMatchObject({ input: 10302 - 8113 + 116, cacheRead: 8113, output: 589, totalTokens: 11007, reasoning: 551 });
+  });
+  it("names a zero-usage warning banner as an executor error instead of a reply", async () => {
+    const { message, last } = await run("error-banner");
+    expect(last.type).toBe("error");
+    expect(message.stopReason).toBe("error");
+    expect(message.errorMessage).toContain("could not construct an executor");
+    expect(message.errorMessage).toContain("plan model not specified");
+    expect(message.content).toEqual([]); // not replayed to agy as an earlier reply
+  });
+  it.each(["warning-reply", "tool-warning"])("keeps a genuine reply that starts with a warning sign (%s)", async (scenario) => {
+    const { message } = await run(scenario);
+    expect(message.stopReason).toBe("stop");
+    expect(message.content[0].text).toContain("⚠ Two tests fail.");
+  });
+  it("takes a leading warning sign for an error only when the model never ran", () => {
+    for (const text of ["⚠ no model", "\n⚠ no model\n", "⚠\ufe0f no model"]) expect(agyErrorBanner(text, 0), JSON.stringify(text)).toBe(text.trim());
+    expect(agyErrorBanner("⚠ no model", 1)).toBeUndefined();
+    expect(agyErrorBanner("⚠ no model", 0, true)).toBeUndefined();
+    for (const text of ["", "  \n", "Done. ⚠ one warning", "warning: x"]) expect(agyErrorBanner(text, 0), JSON.stringify(text)).toBeUndefined();
+  });
+  it("names the cause a failed executor wraps, not always the model", () => {
+    const kindOf = (text: string) => errorFromResult(text, "some-model").kind;
+    expect(kindOf("⚠ failed to construct executor: plan model not specified; you must specify a valid model")).toBe("model-unavailable");
+    expect(kindOf("⚠ failed to construct executor: not signed in")).toBe("signed-out");
+    expect(kindOf("⚠ failed to construct executor: connection refused")).toBe("failed");
   });
   it("uses the result's response when only a DONE step with no delta... is streamed", async () => {
     const { message } = await run("done-only");

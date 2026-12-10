@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Fake `agy acp`: JSON-RPC 2.0 over stdio, with real HTTP MCP tools/call round trips to the bridge.
 // A tools/call stays parked while Pi runs its own tool loop; only Pi's toolResult lets this ACP turn continue.
-// Scenarios: success | tool | parallel | missing | cancel | tool-cancel | permission | auth | prompt-auth | no-acp-help.
+// Scenarios: success | tool | parallel | missing | cancel | tool-cancel | permission | auth | prompt-auth | no-acp-help |
+// error-banner | later-error-banner (from the second prompt on) | warning-reply (a real reply with usage) | tool-warning (a tool turn, no usage).
 import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -115,6 +116,20 @@ async function handle(message) {
       return;
     }
     const chunk = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
+    if (scenario === "error-banner" || (scenario === "later-error-banner" && promptCount > 1)) {
+      // A broken executor reported as ordinary assistant text with zero usage and a normal end_turn.
+      chunk({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n" } });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (scenario === "warning-reply" || scenario === "tool-warning") {
+      // A genuine answer that starts with a warning sign: it used tokens, or it ran a tool.
+      if (scenario === "tool-warning") await mcpCall(server, "pi_read", { path: "/tmp/agy-acp-fixture.txt" });
+      else chunk({ sessionUpdate: "usage_update", used: 900, size: 123456 });
+      chunk({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "⚠ Two tests fail on main." } });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
     chunk({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking about " } });
     chunk({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "the request" } });
 

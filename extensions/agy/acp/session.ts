@@ -232,6 +232,8 @@ export class AcpSession {
 
   get configOptions(): readonly AcpConfigOption[] { return this.options; }
   get isFresh(): boolean { return this.turns === 0; }
+  /** Context tokens agy last reported; {@link takeStepUsage} repeats them for a turn that reports nothing. */
+  get occupancyTokens(): number { return this.lastOccupancy?.totalTokens ?? 0; }
 
   private receiveUpdate(update: TurnUpdate): void {
     this.toolLoop.turn?.emit(update);

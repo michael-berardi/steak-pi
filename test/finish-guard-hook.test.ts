@@ -16,7 +16,7 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 const line = (value: unknown) => JSON.stringify(value);
 const operator = (text: string, extra: object = {}) => line({ type: "user", message: { role: "user", content: text }, ...extra });
-const assistant = (text: string) => line({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
+const assistant = (text: string, extra: object = {}) => line({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }], ...extra } });
 const todoWrite = (todos: Array<{ content: string; status: string }>) =>
   line({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t", name: "TodoWrite", input: { todos } }] } });
 const toolResult = (size = 10) =>
@@ -178,6 +178,37 @@ describe("stopHookOutput", () => {
     expect(stopHookOutput("{}", settings)).toBe("");
     expect(stopHookOutput("", settings)).toBe("");
     expect(run([assistant("still open")])).toBe("");
+  });
+
+  it("never blocks on an API error message or a zero-usage provider banner", () => {
+    const openPlan = () => todoWrite([{ content: "Ship it", status: "in_progress" }]);
+    const banner = "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n";
+    // Claude Code marks API error entries; the entry is still an assistant message with text.
+    const marked = line({ type: "assistant", isApiErrorMessage: true, message: { role: "assistant", content: [{ type: "text", text: "API Error: 500" }], usage: { input_tokens: 0, output_tokens: 0 } } });
+    expect(run([operator("fix it"), openPlan(), marked])).toBe("");
+    const errored = line({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "still open" }], stop_reason: "error" } });
+    expect(run([operator("fix it"), openPlan(), errored])).toBe("");
+    // A zero-usage warning banner is a failed executor, not a reply that reports unfinished work.
+    expect(run([operator("fix it"), openPlan(), assistant(banner, { usage: { input_tokens: 0, output_tokens: 0 } })])).toBe("");
+    // The same text with real usage is an ordinary reply and still guards.
+    expect(run([operator("fix it"), openPlan(), assistant(banner, { usage: { input_tokens: 900, output_tokens: 20 } })])).not.toBe("");
+    expect(run([operator("fix it"), openPlan(), assistant("still open")])).not.toBe("");
+  });
+
+  it("judges only the newest reply: an API error the agent recovered from still guards", () => {
+    const apiError = line({ type: "assistant", isApiErrorMessage: true, message: { role: "assistant", content: [{ type: "text", text: "API Error: 500" }], usage: { input_tokens: 0, output_tokens: 0 } } });
+    expect(run([operator("fix it"), apiError, operator("continue", { isMeta: true }), assistant("still open")])).not.toBe("");
+    expect(run([operator("fix it"), apiError, push(), assistant("still open")])).not.toBe("");
+    expect(run([operator("fix it"), assistant("still open"), apiError])).toBe("");
+  });
+
+  it("does not judge a payload reply by the older transcript entry it replaces", () => {
+    const zero = { usage: { input_tokens: 0, output_tokens: 0 } };
+    const lines = [operator("fix it"), assistant("⚠ an earlier banner", zero)];
+    expect(run(lines, { last_assistant_message: "⚠ Two tests are still failing." })).not.toBe("");
+    // The same reply in both places is the one the transcript describes.
+    const banner = "⚠ still pending: no model";
+    expect(run([operator("fix it"), assistant(banner, zero)], { last_assistant_message: `${banner}\n` })).toBe("");
   });
 
   it("uses the configured message", () => {

@@ -18,6 +18,18 @@ export interface GuardTodo { content: string; status: string; reason?: string; b
 export interface GuardVerdict { block: boolean; reason: string }
 export interface GuardSettings { enabled: boolean; maxPushes: number; message: string }
 
+/** What the harness knows about how the last assistant turn ended (all optional: unknown stays unknown). */
+export interface GuardTurnOutcome {
+  /** The harness marked the reply as an API/provider error message. */
+  assistantError?: boolean;
+  /** Pi/Claude Code stop reason of the last assistant message ("stop", "error", "aborted", ...). */
+  lastStopReason?: string;
+  /** The harness's own error text for the last assistant message. */
+  errorMessage?: string;
+  /** Tokens the last assistant message used; undefined when the harness does not report usage. */
+  usageTokens?: number;
+}
+
 /** Names the push in transcripts; the Claude Code hook counts earlier pushes by it. */
 export const FINISH_GUARD_MARK = "FINISH GUARD";
 export const FINISH_GUARD_ENV = "STEAK_PI_FINISH_GUARD";
@@ -95,8 +107,9 @@ export function openWorkPhrases(text: string): string[] {
  */
 export function finishVerdict(opts: {
   todos: readonly GuardTodo[]; finalText: string; lastUserText: string; continuations: number; maxPushes?: number; message?: string;
-}): GuardVerdict {
+} & GuardTurnOutcome): GuardVerdict {
   if (opts.continuations >= (opts.maxPushes ?? FINISH_GUARD_DEFAULT_MAX_PUSHES)) return { block: false, reason: "push cap reached" };
+  if (isErrorTurn(opts)) return { block: false, reason: "the turn ended in an error, not an answer" };
   const open = openTodos(opts.todos);
   const phrases = openWorkPhrases(opts.finalText);
   if (!open.length && !phrases.length) return { block: false, reason: "nothing open" };
@@ -112,6 +125,49 @@ export function finishVerdict(opts: {
   }
   if (phrases.length) lines.push(`Your reply reports unfinished work instead of doing it: ${phrases.map((phrase) => `"${phrase}"`).join(", ")}.`);
   return { block: true, reason: lines.join("\n") };
+}
+
+/**
+ * A provider/CLI failure printed as ordinary reply text: a `⚠` or `Error:` banner at the start of a reply that used
+ * zero tokens (e.g. "⚠ failed to construct executor: plan model not specified; you must specify a valid model").
+ * Provider-neutral: only the shape counts, never a model or a vendor name. A reply with unknown usage is not one, and
+ * since some providers report zero instead of unknown, wording an agent uses itself ("Failed to ...") is not one either.
+ */
+const PROVIDER_BANNER = /^(?:⚠|error:)/i;
+export function isProviderErrorBanner(text: string, usageTokens?: number): boolean {
+  if (usageTokens !== 0) return false;
+  return PROVIDER_BANNER.test((text ?? "").trim());
+}
+
+/**
+ * The turn ended in an error, an abort or a zero-usage provider banner instead of an answer: the guard must never push
+ * on it, because the model never got to speak. Unknown fields (undefined) never count as an error.
+ */
+export function isErrorTurn(turn: GuardTurnOutcome & { finalText?: string }): boolean {
+  if (turn.assistantError === true) return true;
+  if (turn.errorMessage && turn.errorMessage.trim()) return true;
+  if (turn.lastStopReason === "error" || turn.lastStopReason === "aborted") return true;
+  return isProviderErrorBanner(turn.finalText ?? "", turn.usageTokens);
+}
+
+/**
+ * Largest token count in a harness usage record, 0 only when all are 0: Pi's `{ input, output, cacheRead, cacheWrite,
+ * totalTokens }` or Claude Code's `{ input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens }`.
+ * Undefined when omitted.
+ */
+export function usageTokensOf(usage: unknown): number | undefined {
+  if (!usage || typeof usage !== "object") return undefined;
+  const u = usage as Record<string, unknown>;
+  const keys = ["totalTokens", "input", "output", "cacheRead", "cacheWrite", "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
+  let max = 0;
+  let seen = false;
+  for (const key of keys) {
+    const value = u[key];
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    seen = true;
+    max = Math.max(max, value);
+  }
+  return seen ? max : undefined;
 }
 
 /** Text of a message `content`: a string, or the text parts of a part list (Pi and Claude Code share this shape). */
