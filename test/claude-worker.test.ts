@@ -358,6 +358,7 @@ describe("claude-code synthetic CLI failures (offline stream envelopes)", () => 
     ["Session limit reached", /quota limit reached; check Claude usage and retry the same route only after reset/],
     ["API Error: 429 rate limit https://private.invalid?token=secret", /rate limit reached; retry with bounded backoff/],
     ["Invalid API key · Please run /login sk-ant-secret https://private.invalid?token=secret", /authentication failed/],
+    ["Your subscription has expired or has an overdue payment", /subscription billing/],
     ["API Error: Connection error. ECONNRESET https://private.invalid?token=secret", /transport failure/],
     ["Unexpected local failure sk-ant-secret https://private.invalid?token=secret", /unrecognized synthetic error \(fail closed\)/],
   ])("reports bounded sanitized cause without treating %s as inference", async (text, cause) => {
@@ -368,12 +369,29 @@ describe("claude-code synthetic CLI failures (offline stream envelopes)", () => 
     const result = await createClaudeWorkerRunner(runnerOptions(spawn))({ run: sonnetRun(), task: task(), signal: new AbortController().signal, onProgress() {} });
     expect(result.state).toBe("failed"); expect(result.error).toMatch(cause);
     expect(result.error).toContain("synthetic frame is not a model response or approval");
-    expect(result.reviewFallbackReason).toBe(/quota limit|rate limit/.test(result.error!) ? "quota" : /authentication failed/.test(result.error!) ? "auth" : undefined);
+    expect(result.reviewFallbackReason).toBe(/quota limit|rate limit/.test(result.error!) ? "quota" : /authentication failed|subscription billing/.test(result.error!) ? "auth" : undefined);
     expect(result.error).not.toMatch(/sk-ant-secret|private\.invalid|token=secret|not the pinned/);
     expect(result.error!.length).toBeLessThan(400);
     expect(result.output).toBe(""); expect(result.turns).toBe(0);
     expect(result.usage).toEqual(emptyUsage()); expect(calls).toHaveLength(1);
     expect(calls[0].args.join(" ")).toContain("--model claude-sonnet-5-5 --effort medium");
+  });
+
+  it("classifies oauth_org_refused / billing synthetic result frames as auth fallback", async () => {
+    const { spawn } = fakeSpawn((child) => {
+      child.stdout(line({ type: "system", subtype: "init", model: sonnet }));
+      child.stdout(line({
+        type: "result", subtype: "error_during_execution", is_error: true,
+        error: "oauth_org_refused",
+        result: "This organization does not have access to Claude",
+        modelUsage: { "<synthetic>": {} },
+      }));
+      child.exit(1);
+    });
+    const result = await createClaudeWorkerRunner(runnerOptions(spawn))({ run: sonnetRun(), task: task(), signal: new AbortController().signal, onProgress() {} });
+    expect(result.state).toBe("failed");
+    expect(result.error).toMatch(/subscription billing|authentication failed/);
+    expect(result.reviewFallbackReason).toBe("auth");
   });
 
   it("keeps transient rate limits distinct from subscription quota exhaustion", async () => {

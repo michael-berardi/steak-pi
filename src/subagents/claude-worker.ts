@@ -297,6 +297,8 @@ const QUOTA_RESET = /\bresets ((?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov
 /** Structured `error` metadata token for an exhausted usage limit; matched as a
  * whole token and never echoed. */
 const USAGE_LIMIT_MARKER = /(?:^|[^A-Za-z0-9_])usage_limit_reached(?:$|[^A-Za-z0-9_])/i;
+/** Structured `error`/`api_error_code` metadata token for a subscription/org billing refusal. */
+const OAUTH_ORG_REFUSED_MARKER = /(?:^|[^A-Za-z0-9_])(?:oauth_org_not_allowed|oauth_not_allowed_for_organization|oauth_org_refused)(?:$|[^A-Za-z0-9_])/i;
 
 /** True when CLI error metadata (`error: "usage_limit_reached"` or a nested
  * `{ type: "api_error", error: { type: "usage_limit_reached" } }`) names an
@@ -309,16 +311,27 @@ function hasUsageLimitMarker(value: unknown, depth = 0): boolean {
   return ["type", "code", "error", "reason", "subtype", "message"].some((key) => hasUsageLimitMarker(record[key], depth + 1));
 }
 
+function hasOAuthOrgRefusedMarker(value: unknown, depth = 0): boolean {
+  if (depth > 3) return false;
+  if (typeof value === "string") return value.length <= 256 && OAUTH_ORG_REFUSED_MARKER.test(value);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return ["type", "code", "error", "api_error_code", "reason", "subtype", "message"].some((key) => hasOAuthOrgRefusedMarker(record[key], depth + 1));
+}
+
 /** Local CLI error messages are not model responses. Never echo arbitrary error
  * text (credentials, URLs, control characters); retain only a bounded quota
  * reset in the observed calendar/time/timezone format and fixed cause labels.
  * `usageLimit` is the structured error marker for frames whose text lacks
  * the limit words. */
-function syntheticClaudeCause(text: string, usageLimit = false, synthetic = true): string {
+function syntheticClaudeCause(text: string, usageLimit = false, synthetic = true, oauthOrgRefused = false): string {
   const diagnostic = text.slice(0, 4096).replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
   if (usageLimit || /\b(?:hit your (?:weekly |usage |session |5-hour )?limit|(?:weekly|usage|session|5-hour) limit|quota (?:exceeded|exhausted))\b/i.test(diagnostic)) {
     const reset = diagnostic.match(QUOTA_RESET)?.[1];
     return `quota limit reached${reset ? `; resets ${reset}` : ""}; check Claude usage and retry the same route only after reset`;
+  }
+  if (oauthOrgRefused || /\b(?:oauth_org_not_allowed|oauth_not_allowed_for_organization|oauth_org_refused|can'?t use your claude subscription|organization does not have access|subscription has expired|payment is past due|overdue payment)\b/i.test(diagnostic)) {
+    return "subscription billing or organization access refused; check Claude subscription account selection or billing";
   }
   if (/\bcredit balance (?:is )?too low\b|\binsufficient (?:credits?|funds)\b/i.test(diagnostic)) {
     return "quota limit reached (API credit balance exhausted); no fallback, purchase or top-up was attempted; check Console billing";
@@ -413,10 +426,10 @@ export function buildClaudeWorkerPrompt(run: RunRecord, task: TaskRecord, relay 
 }
 
 export type ClaudeStreamEvent =
-  | { kind: "assistant"; text: string; toolUses: string[]; toolCalls: ClaudeToolCall[]; usage?: unknown; messageId?: string; model?: string; sidechain?: boolean; usageLimit?: true }
+  | { kind: "assistant"; text: string; toolUses: string[]; toolCalls: ClaudeToolCall[]; usage?: unknown; messageId?: string; model?: string; sidechain?: boolean; usageLimit?: true; oauthOrgRefused?: true }
   | { kind: "identity"; model: string; apiKeySource?: string; cliVersion?: string }
   | { kind: "tool_result"; isError: boolean; results: Array<{ id: string; isError: boolean }> }
-  | { kind: "result"; subtype?: string; isError: boolean; result?: string; usage?: unknown; totalCostUsd?: number; numTurns?: number; models?: string[]; usageLimit?: true }
+  | { kind: "result"; subtype?: string; isError: boolean; result?: string; usage?: unknown; totalCostUsd?: number; numTurns?: number; models?: string[]; usageLimit?: true; oauthOrgRefused?: true }
   | { kind: "replay"; uuid: string }
   | { kind: "rate_limit"; info: Record<string, unknown>; sessionId?: string }
   | { kind: "other" }
@@ -461,7 +474,7 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent {
   const event = parsed as { type?: unknown; subtype?: unknown; is_error?: unknown; result?: unknown;
     usage?: unknown; total_cost_usd?: unknown; num_turns?: unknown; message?: unknown; model?: unknown; modelUsage?: unknown;
     parent_tool_use_id?: unknown; isSidechain?: unknown; is_sidechain?: unknown; uuid?: unknown; isReplay?: unknown;
-    error?: unknown; apiKeySource?: unknown; claude_code_version?: unknown };
+    error?: unknown; api_error_code?: unknown; apiKeySource?: unknown; claude_code_version?: unknown };
   if (event.type === "system" && event.subtype === "init" && typeof event.model === "string") {
     return { kind: "identity", model: event.model,
       ...(typeof event.apiKeySource === "string" ? { apiKeySource: event.apiKeySource.slice(0, 40) } : {}),
@@ -475,7 +488,8 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent {
       ...(typeof message?.id === "string" ? { messageId: message.id } : {}),
       ...(typeof message?.model === "string" ? { model: message.model } : {}),
       ...(typeof event.parent_tool_use_id === "string" || event.isSidechain === true || event.is_sidechain === true ? { sidechain: true } : {}),
-      ...(hasUsageLimitMarker(event.error) || hasUsageLimitMarker(message?.error) ? { usageLimit: true as const } : {}) };
+      ...(hasUsageLimitMarker(event.error) || hasUsageLimitMarker(message?.error) ? { usageLimit: true as const } : {}),
+      ...(hasOAuthOrgRefusedMarker(event.error) || hasOAuthOrgRefusedMarker(event.api_error_code) || hasOAuthOrgRefusedMarker(message?.error) ? { oauthOrgRefused: true as const } : {}) };
   }
   if (event.type === "user") {
     const content = (event.message as { content?: unknown } | undefined)?.content;
@@ -518,6 +532,7 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent {
       ...(typeof event.subtype === "string" ? { subtype: event.subtype } : {}),
       isError: event.is_error === true,
       ...(hasUsageLimitMarker(event.error) ? { usageLimit: true as const } : {}),
+      ...(hasOAuthOrgRefusedMarker(event.error) || hasOAuthOrgRefusedMarker(event.api_error_code) ? { oauthOrgRefused: true as const } : {}),
       ...(typeof event.result === "string" ? { result: event.result } : {}),
       ...(event.usage === undefined ? {} : { usage: event.usage }),
       ...(typeof event.total_cost_usd === "number" ? { totalCostUsd: event.total_cost_usd } : {}),
@@ -973,9 +988,18 @@ export function createClaudeWorkerRunner(options: ClaudeWorkerRunnerOptions = {}
           : event.kind === "result" ? event.models ?? [] : [];
         if (reportedModels.includes("<synthetic>")) {
           syntheticFailed = true;
-          const cause = syntheticClaudeCause(event.kind === "assistant" ? event.text : "", event.kind === "assistant" && event.usageLimit === true);
-          if (!sawModelOutput && !admission) reviewFallbackReason = cause.startsWith("quota limit") || cause.startsWith("rate limit") ? "quota" : cause.startsWith("authentication failed") ? "auth" : undefined;
-          state.failure ??= `Claude CLI synthetic error: ${event.kind === "assistant" ? syntheticClaudeCause(event.text, event.usageLimit === true) : syntheticClaudeCause("")}; synthetic frame is not a model response or approval`;
+          const syntheticText = event.kind === "assistant" ? event.text : event.kind === "result" ? (event.result ?? "") : "";
+          const usageLimit = (event.kind === "assistant" || event.kind === "result") && event.usageLimit === true;
+          const oauthOrgRefused = (event.kind === "assistant" || event.kind === "result") && event.oauthOrgRefused === true;
+          const cause = syntheticClaudeCause(syntheticText, usageLimit, true, oauthOrgRefused);
+          if (!sawModelOutput && !admission) {
+            reviewFallbackReason = cause.startsWith("quota limit") || cause.startsWith("rate limit")
+              ? "quota"
+              : cause.startsWith("authentication failed") || cause.startsWith("subscription billing")
+                ? "auth"
+                : undefined;
+          }
+          state.failure ??= `Claude CLI synthetic error: ${cause}; synthetic frame is not a model response or approval`;
           // Do not count this frame as a turn, usage, output, or model evidence.
           killOnce(true);
           return;

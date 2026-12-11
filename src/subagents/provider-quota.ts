@@ -85,6 +85,8 @@ export interface ProviderQuota {
   unsupported?: boolean;
   /** Epoch seconds when the earliest exhausted account returns, when the router said. */
   earliestReturn?: number;
+  /** Account IDs the router reports as retired (for example `["primary"]` when `~/.claude` is retired). */
+  retired?: readonly string[];
   /** Named cause; empty unless the provider is exhausted, unconfigured or ineligible. */
   cause: string;
 }
@@ -146,8 +148,12 @@ function evaluateProvider(provider: QuotaProvider, block: unknown, now: number):
   if (!record(block) || !Array.isArray(block.accounts)) return undefined;
   const name = providerName(provider);
   const accounts = block.accounts.filter(record).filter((account) => account.configured !== false);
+  const retired = Array.isArray(block.retired)
+    ? block.retired.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+    : undefined;
   if (accounts.length === 0) {
     return { provider, accounts: 0, rows: [], exhausted: false, unconfigured: true, ineligible: false,
+      ...(retired && retired.length > 0 ? { retired } : {}),
       cause: `${name} has no configured account in the provider account router` };
   }
   const rows = accounts.map((account, index) => {
@@ -197,7 +203,7 @@ function evaluateProvider(provider: QuotaProvider, block: unknown, now: number):
     exhausted: row.evidence !== undefined,
     why: row.eligible === true ? "" : row.evidence?.detail ?? (row.eligible === false ? row.why : "the router did not report it eligible"),
   }));
-  return { provider, accounts: accounts.length, rows: listed, exhausted, unconfigured: false, ineligible, ...(unsupported ? { unsupported: true } : {}), ...(earliestReturn !== undefined ? { earliestReturn } : {}), cause };
+  return { provider, accounts: accounts.length, rows: listed, exhausted, unconfigured: false, ineligible, ...(unsupported ? { unsupported: true } : {}), ...(earliestReturn !== undefined ? { earliestReturn } : {}), ...(retired && retired.length > 0 ? { retired } : {}), cause };
 }
 
 /** One router `status` read. Never throws: a router that is down, slow or incoherent is

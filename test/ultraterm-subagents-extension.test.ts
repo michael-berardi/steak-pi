@@ -3924,6 +3924,21 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
           expect(selected).toEqual([]);
         } finally { await shutdown(h); }
       });
+
+      it("auto-pins an eligible router account for an explicit claude-code route when ~/.claude is retired and absent from active accounts", async () => {
+        const activeB = { ...usable("b", "Claude 1"), usedPercent: 32, configDir: join(homedir(), ".claude-b") };
+        const snap = status({ codex: solUp, go: goUp, claude: [activeB] });
+        (snap.providers.claude as Record<string, unknown>).retired = ["primary"];
+        const runner = done();
+        const { h, selected } = quotaHarness(snap, runner, { ...open, env: {} });
+        try {
+          const result = await dispatch(h, { model: OPUS_ROUTE, tasks: [{ label: "review", task: "Review diff", role: "reviewer", mayEdit: true, ownedPaths: ["src/x.ts"] }] });
+          expect(result.details.run).toMatchObject({ model: OPUS_ROUTE, harness: "claude-code", claudeAccount: "b" });
+          expect(selected.length).toBeGreaterThanOrEqual(1);
+          expect(selected.every((id) => id === "b")).toBe(true);
+          expect(runner).toHaveBeenCalledTimes(1);
+        } finally { await shutdown(h); }
+      });
     });
 
     it("marks the refused first run delivered durably, so a reload never queues it", async () => {

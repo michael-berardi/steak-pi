@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.50.4 (2026-12-11)
+
+- **Explicit Claude subscription USAP routes auto-pin an eligible router account when `~/.claude` is retired/absent, and `<synthetic>` OAuth/billing refusals are classified cleanly (`extensions/ultraterm-subagents.ts`, `src/subagents/provider-quota.ts`, `src/subagents/claude-worker.ts`).** When the primary `~/.claude` login is retired in the provider account router (so `CLAUDE_CONFIG_DIR` unset does not map to any active account while named configDir accounts are eligible), explicit unpinned `claude-code/...` dispatches (such as writable Opus review-and-fix gates from non-Claude parents) now pick and pin an eligible router account instead of falling through into the retired `~/.claude` login. `claude-worker` also recognizes `oauth_org_not_allowed` / `oauth_org_refused` / subscription billing markers on both assistant and result `<synthetic>` frames, emitting an actionable billing/account cause and triggering auth review fallback.
+
 ## 0.50.3 (2026-12-11)
 
 - **AGY ACP classifies explicit API status banners after thinking as errors, supports image inputs, and unparks dropped MCP calls cleanly (`extensions/agy/errors.ts`, `extensions/agy/acp/stream.ts`, `extensions/agy/acp/mcp-bridge.ts`, `extensions/agy/acp/tool-loop.ts`, `extensions/agy/models.ts`, `src/finish-guard.ts`).** Explicit provider/executor status banners (`⚠ INVALID_ARGUMENT (code 400): ...`) emitted after `agent_thought_chunk` blocks are now classified as `AgyError` (poisoning/closing the broken ACP session and skipping the finish guard instead of triggering a follow-up `Operation aborted` / `ACP turn cancelled` turn). `toPiModel()` now advertises `input: ["text", "image"]` so `read` passes image blocks through the ACP MCP bridge. When an MCP client closes a parked `tools/call` HTTP stream (such as a client call timeout), the bridge immediately aborts/unparks the call and cancels the stuck ACP turn so subsequent calls never wedge.

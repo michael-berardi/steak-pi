@@ -2,7 +2,7 @@ import { setSubagentCountReader, subagentActivityChanged } from "../src/tui/suba
 import { importStagedModule } from "../src/subagents/staged-runtime.ts";
 import { registryForSolSelection, type CreateIsolatedModelRuntime } from "../src/subagents/codex-selection.ts";
 import { GO_ACCOUNT_ROUTER_TIMEOUT_MS, type AccountCommand } from "../src/subagents/provider-accounts.ts";
-import { claudeLoginBlock, claudeQuotaBlock, CODEX_QUOTA, isClaudeRouteStep, isMeteredQuota, isQuotaLaunchFailure, isProvenFreeModel, pickClaudeAccount, rankClaudeAccounts, quotaChain, quotaProviderOf, readProviderQuota, routeQuotaBlock, routeUnsupportedBlock, type ClaudeAccountPick, type QuotaProvider, type QuotaSnapshot } from "../src/subagents/provider-quota.ts";
+import { claudeLoginAccount, claudeLoginBlock, claudeQuotaBlock, CODEX_QUOTA, isClaudeRouteStep, isMeteredQuota, isQuotaLaunchFailure, isProvenFreeModel, pickClaudeAccount, rankClaudeAccounts, quotaChain, quotaProviderOf, readProviderQuota, routeQuotaBlock, routeUnsupportedBlock, type ClaudeAccountPick, type QuotaProvider, type QuotaSnapshot } from "../src/subagents/provider-quota.ts";
 import { isContentFilterRefusal } from "../src/content-filter-refusal.ts";
 import { noClaudeCause, planOnlyCause, resolveProjectPolicy, type ProjectPolicy } from "../src/subagents/project-policy.ts";
 import { AVAILABILITY_TTL_MS, computeAvailability, freeRouteHeldUntil, holdFreeRoute } from "../src/subagents/route-availability.ts";
@@ -2880,10 +2880,30 @@ export function createUltratermSubagentsExtension(
         // A route that pins nothing runs on THIS session's own Claude login, so that login is the account the router must
         // prove launchable: the whole-tier verdict once said "up" because another account was eligible while the login
         // itself was at 100%, and the dispatch died at the CLI with one cause (J-3759).
+        // When this session's default login (~/.claude or CLAUDE_CONFIG_DIR) is NOT an active account in the router at all
+        // (for instance primary ~/.claude was retired and only named configDir accounts like ~/.claude-b remain), launching
+        // unpinned would fall straight into the retired ~/.claude login and die with a synthetic OAuth/org error. In that
+        // case pin an eligible router account instead.
         const snapshot = await readQuota();
         const tierCause = claudeQuotaBlock(snapshot);
-        const loginCause = tierCause === undefined ? claudeLoginBlock(snapshot, dependencies.env ?? process.env)?.cause : undefined;
-        const cause = tierCause ?? loginCause;
+        const env = dependencies.env ?? process.env;
+        const claudeQuota = snapshot.providers.claude;
+        const loginAccount = claudeLoginAccount(snapshot, env);
+        const loginCause = tierCause === undefined ? claudeLoginBlock(snapshot, env)?.cause : undefined;
+        let cause = tierCause ?? loginCause;
+        const loginUnregisteredInRouter = loginAccount === undefined
+          && snapshot.known
+          && claudeQuota !== undefined
+          && claudeQuota.rows.length > 0
+          && (claudeQuota.rows.some((row) => row.configDir !== undefined) || (claudeQuota.retired?.includes("primary") ?? false));
+        if (cause === undefined && loginUnregisteredInRouter) {
+          const explicitPick = await pickLaunchAccount(snapshot, dependencies.accountCommand);
+          if (explicitPick.account) {
+            params.claudeAccount = explicitPick.account.id;
+          } else if (explicitPick.cause) {
+            cause = explicitPick.cause;
+          }
+        }
         if (cause !== undefined) {
           throw new Error(`USAP explicit route ${claudeRoute} cannot launch: ${cause}. Explicit routes are never rerouted, so no worker was started and no fallback was selected; wait for the window to return, pin an eligible claudeAccount, or choose another route yourself.`);
         }
