@@ -291,9 +291,18 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
   const secondsOf = (row: (typeof rows)[number]) => row.stats.seconds ?? poolSeconds;
   const scoreAt = (row: (typeof rows)[number], p: number) => (costOf(row) + settings.timeWeight * secondsOf(row)) / Math.max(p, MIN_P);
   const meanScore = (row: (typeof rows)[number]) => scoreAt(row, row.stats.passRate ?? 0.5);
+  // A zero cost would make every route score 0 at timeWeight 0, so pass rate could never order them and a Thompson
+  // draw would always tie. A nominal cost only for ordering keeps 1/p (and time) decisive; the reported estimates
+  // keep the real zero.
+  const NOMINAL_ZERO_COST = 1e-6;
+  const orderCost = (row: (typeof rows)[number]) => { const cost = costOf(row); return cost === 0 ? NOMINAL_ZERO_COST : cost; };
+  const orderScoreAt = (row: (typeof rows)[number], p: number) => (orderCost(row) + settings.timeWeight * secondsOf(row)) / Math.max(p, MIN_P);
+  const orderScore = (row: (typeof rows)[number]) => orderScoreAt(row, row.stats.passRate ?? 0.5);
 
-  // A route is free when the caller's route metadata says so or its expected cost is exactly zero. Never from a name.
-  const isFree = (row: (typeof rows)[number]) => row.free === true || row.stats.costUsd === 0;
+  // A route is free when the caller's route metadata says so; without that metadata, a route with a zero expected
+  // cost is free only when something supports the zero: a prior, or at least one observed pass (a paid route's
+  // pre-output failures record no cost, so failures alone prove nothing). Never from a model or provider name.
+  const isFree = (row: (typeof rows)[number]) => row.free ?? (row.stats.costUsd === 0 && (row.stats.pass > 0 || row.stats.priorN > 0));
   const healthy = rows.filter((row) => row.health.state === "healthy");
   // Peers only: the quality gate judges free routes against free routes and paid against paid, so a paid route's
   // prior can never hold out a free route that has no evidence yet.
@@ -324,11 +333,14 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
   };
   const asOrder = (entries: readonly string[]) => entries.map((entry) => ({ entry, route: candidates.find((candidate) => candidate.entry === entry)!.route }));
 
-  // Nothing known about any route: the operator's order is the only evidence there is.
+  // Nothing known about any route: the operator's order is the only evidence there is, but a free route still leads
+  // a paid one (its metadata says so even when no cost is known yet).
   if (rows.every((row) => row.stats.passRate === null)) {
+    const freeFirst = [...candidates.filter((candidate) => candidate.free === true), ...candidates.filter((candidate) => candidate.free !== true)];
+    const chain = freeFirst.map((candidate) => candidate.entry);
     return {
-      order: candidates.map((candidate) => candidate.entry), excluded: [],
-      decision: { mode: "chain-order", winner: candidates[0]?.entry ?? "", ...harnessOf(candidates[0]?.entry), explored: false, order: asOrder(candidates.map((candidate) => candidate.entry)), estimates: rows.map((row) => estimate(row)), ...header },
+      order: chain, excluded: [],
+      decision: { mode: "chain-order", winner: chain[0] ?? "", ...harnessOf(chain[0]), explored: false, order: asOrder(chain), estimates: rows.map((row) => estimate(row)), ...header },
     };
   }
 
@@ -345,7 +357,7 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
   const causeOf = (row: (typeof rows)[number]) => gate.get(row.entry) ?? row.health.cause;
   const excluded = rows.filter((row) => row.health.state === "demoted").map((row) => ({ entry: row.entry, cause: `${row.health.cause}; held out until its cooldown ends` }));
   const chainIndex = (row: (typeof rows)[number]) => candidates.findIndex((candidate) => candidate.entry === row.entry);
-  const byMean = [...ranked].sort((a, b) => meanScore(a) - meanScore(b) || chainIndex(a) - chainIndex(b));
+  const byMean = [...ranked].sort((a, b) => orderScore(a) - orderScore(b) || chainIndex(a) - chainIndex(b));
   // Free routes lead the failover order whatever their evidence: a paid route is only reached when no free route
   // can be picked. Within a tier the mean score still orders the routes.
   const tierOrder = [...byMean.filter(isFree), ...byMean.filter((row) => !isFree(row))];
@@ -360,7 +372,7 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
   let winner = best;
   let mode: TaskClassDecision["mode"] = "exploit";
   if (pool.length >= 2) {
-    const sampled = [...pool].sort((a, b) => scoreAt(a, draws.get(a.entry)!) - scoreAt(b, draws.get(b.entry)!) || chainIndex(a) - chainIndex(b));
+    const sampled = [...pool].sort((a, b) => orderScoreAt(a, draws.get(a.entry)!) - orderScoreAt(b, draws.get(b.entry)!) || chainIndex(a) - chainIndex(b));
     if (roll < settings.explore) {
       const others = pool.slice(1);
       winner = others[Math.min(others.length - 1, Math.floor(rng() * others.length))];
@@ -370,18 +382,22 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
       mode = "thompson";
     }
   }
-  const tail = gatedRows.filter((row) => !gatedDue.includes(row)).sort((a, b) => meanScore(a) - meanScore(b)).map((row) => row.entry);
+  const tail = gatedRows.filter((row) => !gatedDue.includes(row)).sort((a, b) => orderScore(a) - orderScore(b)).map((row) => row.entry);
   const failover = [...tierOrder.filter((row) => row.entry !== winner?.entry).map((row) => row.entry), ...tail];
   // A route due for its one re-probe goes first; the healthy ones behind it take over if it fails before output.
   // A paid re-probe never preempts a free route that can be picked.
   const dueFree = due.filter(isFree);
   const probe = dueFree[0] ?? (freeRanked.length === 0 ? due.find((row) => !isFree(row)) : undefined);
-  const order = probe ? [probe.entry, ...(winner ? [winner.entry] : []), ...failover] : winner ? [winner.entry, ...failover] : [];
+  const unpickedDue = [...new Set(due.filter((row) => row !== probe))];
+  // An unpicked due route keeps its place at the end of the failover order (without a probe marker): a free route that
+  // fails before output still has it to go to.
+  const base = [...(probe ? [probe.entry] : []), ...(winner ? [winner.entry] : []), ...failover];
+  const order = [...base, ...unpickedDue.map((row) => row.entry).filter((entry, index, all) => !base.includes(entry) && all.indexOf(entry) === index)];
   const leader = probe ?? winner;
   const estimates = rows.map((row) => estimate(row, draws.has(row.entry) ? { sampledPassRate: round(draws.get(row.entry)!, 4)! } : {}));
   return {
     order,
-    excluded: [...excluded, ...due.filter((row) => row !== probe).map((row) => ({ entry: row.entry, cause: `${causeOf(row)}; its re-probe waits for the next dispatch` }))],
+    excluded: [...excluded, ...unpickedDue.map((row) => ({ entry: row.entry, cause: `${causeOf(row)}; its re-probe waits behind the leading routes` }))],
     decision: {
       mode: probe ? "probe" : leader ? mode : "exploit", winner: leader?.entry ?? "", ...harnessOf(leader?.entry),
       explored: probe !== undefined || (leader !== undefined && best !== undefined && leader.entry !== best.entry),
@@ -419,8 +435,10 @@ export interface RouteReportRow {
 }
 export interface ClassReport { taskClass: string; settings: Omit<RankSettings, "priors">; routes: RouteReportRow[] }
 
-/** The read-only per-class estimate table the hub prints: no draws, no exploration, just the store. */
-export function classReport(taskClass: string, entries: readonly string[], settings: RankSettings, view: EvidenceView, now: number): ClassReport {
+/** The read-only per-class estimate table the hub prints: no draws, no exploration, just the store. `freeOf` is the
+ * caller's route metadata for the free tier (undefined when it cannot tell); without it a zero cost with a prior or
+ * an observed pass counts as free, exactly as the ranker judges it. */
+export function classReport(taskClass: string, entries: readonly string[], settings: RankSettings, view: EvidenceView, now: number, freeOf?: (entry: string) => boolean | undefined): ClassReport {
   const classTasks = view.tasks.filter((task) => task.taskClass === taskClass);
   const configuredSet = new Set(entries);
   const known = [...new Set([
@@ -433,7 +451,10 @@ export function classReport(taskClass: string, entries: readonly string[], setti
     const harnesses = [...new Set(tasks.flatMap((task) => task.harness === undefined ? [] : [task.harness]).reverse())].reverse();
     return { entry, harnesses, stats: routeStats(tasks, settings.priors[entry], settings.selfReportWeight), health: routeHealth(tasks, probes, settings, now) };
   });
-  const gate = qualityGateOf(rows.filter((row) => row.health.state === "healthy"), settings);
+  const isFreeRow = (row: (typeof rows)[number]) => freeOf?.(row.entry) ?? (row.stats.costUsd === 0 && (row.stats.pass > 0 || row.stats.priorN > 0));
+  const gate = new Map<string, string>();
+  const healthyRows = rows.filter((row) => row.health.state === "healthy");
+  for (const tier of [healthyRows.filter(isFreeRow), healthyRows.filter((row) => !isFreeRow(row))]) for (const [entry, cause] of qualityGateOf(tier, settings)) gate.set(entry, cause);
   const costs = rows.flatMap((row) => row.stats.costUsd === null ? [] : [row.stats.costUsd]);
   const seconds = rows.flatMap((row) => row.stats.seconds === null ? [] : [row.stats.seconds]);
   const poolCost = costs.length > 0 ? costs.reduce((a, b) => a + b, 0) / costs.length : 1;

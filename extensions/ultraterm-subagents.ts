@@ -9,7 +9,7 @@ import { AVAILABILITY_TTL_MS, computeAvailability, freeRouteHeldUntil, holdFreeR
 import { CLAUDE_REVIEW_SHELL_REFUSED, isClaudeReadOnlyReview } from "../src/subagents/claude-review-permissions.ts";
 import { requireRouteReason, ROUTE_REASON_MAX_LENGTH, ROUTE_REASON_MIN_LENGTH } from "../src/subagents/route-reason.ts";
 import { canFallbackReview, implicitReviewFallbackRoute, implicitReviewRoute, isReadOnlyReviewWave, recordReviewFallback } from "../src/subagents/reviewer-fallback.ts";
-import { missingConfigKey, parseRoute, routeLabel, RoutingConfigError, routingConfigOrEmpty, DSH_ROUTE_PREFIX, TASK_CLASS_MAX_LENGTH, verificationGateFor, verificationGateMode } from "../src/routing-config.ts";
+import { missingConfigKey, parseRoute, routeLabel, RoutingConfigError, routingConfigOrEmpty, DSH_ROUTE_PREFIX, isListedFreeEntry, TASK_CLASS_MAX_LENGTH, verificationGateFor, verificationGateMode } from "../src/routing-config.ts";
 import { existsSync, statSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PersistenceHealth } from "../src/subagents/persistence-health.ts";
@@ -3321,7 +3321,7 @@ export function createUltratermSubagentsExtension(
           const now = (dependencies.now ?? Date.now)();
           const names = [...new Set([...Object.keys(configured), ...view.tasks.map((task) => task.taskClass)])]
             .filter((name) => params.taskClass === undefined || name === params.taskClass).sort();
-          const reports = names.map((name) => classReport(name, configured[name]?.chain ?? [], settingsOf(configured[name] ?? {}), view, now));
+          const reports = names.map((name) => classReport(name, configured[name]?.chain ?? [], settingsOf(configured[name] ?? {}), view, now, isListedFreeEntry));
           const header = `Route evidence: ${view.tasks.length} task record(s) in ${store.path}${store.lastError ? ` (last store error: ${store.lastError})` : ""}.`;
           return {
             content: [{ type: "text" as const, text: [header, ...(reports.length === 0 ? ["No task class is configured and the store holds no classed record."] : reports.map(formatClassReport))].join("\n").slice(0, MAX_TOOL_CONTENT) }],

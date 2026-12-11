@@ -21,6 +21,22 @@ function readModelsJson(path: string): unknown {
   return config;
 }
 
+/** The baseUrl the operator's raw models.json entry for exactly this provider/model declares, or undefined when it has
+ * none (a provider-level endpoint) or the file cannot be read. Used to bind a free-price exemption to the endpoint the
+ * entry describes, so a listed id cannot point at another (paid) endpoint. */
+export function rawModelBaseUrl(provider: string, id: string): string | undefined {
+  try {
+    const config = readModelsJson(rawModelsPath());
+    if (!isRecord(config) || !isRecord(config.providers)) return undefined;
+    const entry = config.providers[provider];
+    if (!isRecord(entry) || !Array.isArray(entry.models)) return undefined;
+    const matches = entry.models.filter((model): model is Record<string, unknown> => isRecord(model) && model.id === id);
+    if (matches.length !== 1) return undefined;
+    const baseUrl = matches[0]!.baseUrl;
+    return typeof baseUrl === "string" && baseUrl ? baseUrl : undefined;
+  } catch { return undefined; }
+}
+
 /** True only when models.json holds a custom entry for exactly this provider/model whose `cost` row is present with
  * input, output, cacheRead and cacheWrite all the number 0. Unreadable, missing, malformed or partial: false (fail closed). */
 export function rawModelHasZeroCostRow(provider: string, id: string): boolean {

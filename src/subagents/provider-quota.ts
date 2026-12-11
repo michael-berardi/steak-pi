@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { isClaudeAccountId, type ClaudeAccountId } from "./claude-account.ts";
 import { providerAccountCommand, type AccountCommand } from "./provider-accounts.ts";
-import { rawModelHasZeroCostRow } from "../raw-model-cost.ts";
+import { rawModelBaseUrl, rawModelHasZeroCostRow } from "../raw-model-cost.ts";
 import { isListedFreeRoute, routingConfigOrEmpty, type QuotaTierConfig } from "../routing-config.ts";
 
 /** Account-router provider keys. The quota tiers a chain walks, and which routes belong to each,
@@ -304,6 +304,14 @@ export function hasExplicitZeroPrice(model: { cost?: unknown } | undefined): boo
 export function isProvenFreeModel(model: { provider?: string; id?: string; cost?: unknown } | undefined): boolean {
   return typeof model?.provider === "string" && typeof model.id === "string"
     && isListedFreeRoute(model.provider, model.id) && hasExplicitZeroPrice(model) && rawModelHasZeroCostRow(model.provider, model.id);
+}
+
+/** {@link isProvenFreeModel} bound to the endpoint the operator's raw entry describes: a listed id pointed at another
+ * (paid) endpoint is not free. A provider-level baseUrl (the entry has none) keeps the registry's. */
+export function isProvenFreeRoute(model: { provider?: string; id?: string; cost?: unknown; baseUrl?: string } | undefined): boolean {
+  if (!isProvenFreeModel(model) || typeof model?.provider !== "string" || typeof model.id !== "string") return false;
+  const raw = rawModelBaseUrl(model.provider, model.id);
+  return raw === undefined || raw === model.baseUrl;
 }
 
 /** Why `step`'s provider cannot run worker models at all (e.g. account on an unsupported plan).

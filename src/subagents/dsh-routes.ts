@@ -20,6 +20,7 @@ import { DSH_ROUTE_PREFIX } from "../routing-config.ts";
 import { assertActiveModelIdentity, isRetiredRoute, retiredRouteError } from "../retired-model-selection.ts";
 import { createAllowlistApproval, findPaidRoute } from "../explicit-paid-route.ts";
 import { isSubscriptionOrLocalRoute } from "../subscription-first-routing.ts";
+import { isProvenFreeRoute } from "./provider-quota.ts";
 
 type Model = NonNullable<ExtensionContext["model"]>;
 
@@ -207,7 +208,7 @@ export async function admitDshRoute(route: string | undefined, registry: DshRegi
   if (registry.isUsingOAuth(model)) {
     throw new Error(dshRouteRefusal(full, `the inner model ${innerRoute} is served by an OAuth-only login; the steak-dsh harness needs an API key it can read from the environment and cannot refresh OAuth tokens`));
   }
-  if (!isSubscriptionOrLocalRoute(model, false)) {
+  if (!isSubscriptionOrLocalRoute(model, false) && !isProvenFreeRoute(model)) {
     const approve = options.approvePaidRoute ?? paidAllowlisted;
     if (!findPaidRoute(model) || !approve(model)) {
       throw new Error(dshRouteRefusal(full, `the inner model ${innerRoute} is a paid metered route that is not approved in ~/.pi/agent/paid-routes.json`));

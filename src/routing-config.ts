@@ -799,6 +799,18 @@ export function isListedFreeRoute(provider: string, id: string): boolean {
   return routingConfigOrEmpty().freeRoutes?.some((entry) => entry.route === `${provider}/${id}`) === true;
 }
 
+/** Free-route metadata for one configured chain entry, from `freeRoutes`: a profile id resolves to its model and a
+ * `steak-dsh/` entry to its inner route. True when the operator listed it; undefined otherwise, because a caller that
+ * cannot price the route must not call it paid (it falls back to zero-cost evidence). Never a model name. */
+export function isListedFreeEntry(entry: string): true | undefined {
+  const config = routingConfigOrEmpty();
+  const profile = (config.workerProfiles ?? []).find((item) => item.id === entry || (!entry.includes("/") && item.id === `steak-pi/${entry}`));
+  const route = profile?.model ?? (entry.startsWith(DSH_ROUTE_PREFIX) ? entry.slice(DSH_ROUTE_PREFIX.length) : entry);
+  const slash = route.indexOf("/");
+  if (slash < 1 || slash === route.length - 1) return undefined;
+  return config.freeRoutes?.some((item) => item.route === route) === true ? true : undefined;
+}
+
 /** Operator-chosen display label for a route, falling back to the route itself. */
 export function routeLabel(step: RouteStep): string {
   return routingConfigOrEmpty().routeLabels?.[routeKey(step)] ?? routeKey(step);

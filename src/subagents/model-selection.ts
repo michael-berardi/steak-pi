@@ -172,8 +172,11 @@ function route(model: Model): string { return `${model.provider}/${model.id}`; }
 
 /** Free-route metadata for ranking only: the operator listed the route as free and the registry price is explicitly
  * zero, or it is a temporary free route (zero-price by its wire guard). Never a model name. */
-function isFreeWorkerModel(model: Model): boolean {
-  return (isListedFreeRoute(model.provider, model.id) && hasExplicitZeroPrice(model)) || (isTemporaryFreeModel(model) && hasExplicitZeroPrice(model));
+function isFreeWorkerModel(model: Model, temporaryRoute: string | undefined, harness: HarnessId | undefined): boolean {
+  if (isListedFreeRoute(model.provider, model.id) && hasExplicitZeroPrice(model)) return true;
+  // A temporary free route is free only while the operator's temporary route names exactly it, and never on the
+  // steak-dsh harness, whose wire carries no zero-price guard.
+  return harness !== "steak-dsh" && temporaryRoute === route(model) && hasExplicitZeroPrice(model);
 }
 
 /**
@@ -325,7 +328,9 @@ export function resolveWorkerSelection(
     }
     // A candidate is (harness, model route): each carries the runner that would serve it, so the decision and its
     // receipt name the harness the evidence chose. The entry string stays the ranking key.
-    classRanking = launchable.length > 0 ? classWalk.rank?.(launchable.map((item) => ({ entry: item.entry.entry, route: routeKey(item.entry.step), harness: harnessOf(item.entry.step.harness), free: isFreeWorkerModel(item.model) }))) : undefined;
+    let temporaryFreeRoute: string | undefined;
+    try { const active = activeTemporaryWorkerRoute(); temporaryFreeRoute = active === undefined ? undefined : `${active.provider}/${active.model}`; } catch { temporaryFreeRoute = undefined; }
+    classRanking = launchable.length > 0 ? classWalk.rank?.(launchable.map((item) => ({ entry: item.entry.entry, route: routeKey(item.entry.step), harness: harnessOf(item.entry.step.harness), free: isFreeWorkerModel(item.model, temporaryFreeRoute, harnessOf(item.entry.step.harness)) }))) : undefined;
     const ordered = classRanking
       ? classRanking.order.flatMap((entry) => launchable.filter((item) => item.entry.entry === entry))
       : launchable;

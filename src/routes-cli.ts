@@ -10,7 +10,7 @@
 // name comes from the operator's routing.json or the caller.
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
-import { isListedFreeRoute, routingConfig, TASK_CLASS_PATTERN } from "./routing-config.ts";
+import { isListedFreeEntry, routingConfig, TASK_CLASS_PATTERN } from "./routing-config.ts";
 import { FAILURE_KINDS, parseEvidenceLine, RouteEvidenceStore, type TaskEvidence } from "./subagents/route-evidence.ts";
 import { classReport, describeDecision, formatClassReport, rankClassRoutes, settingsOf, type RankCandidate, type Rng } from "./subagents/route-ranking.ts";
 
@@ -32,6 +32,8 @@ class CliError extends Error {}
 const HARNESS_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const fail = (message: string): never => { throw new CliError(message); };
 
+
+
 function number(value: string | undefined, name: string): number | undefined {
   if (value === undefined) return undefined;
   const parsed = Number(value);
@@ -49,13 +51,7 @@ function configuredClass(name: string | undefined) {
 
 /** `ENTRY` or `ENTRY=HARNESS`; the entry must be one of the class chain's own entries. */
 function candidatesOf(values: readonly string[], chain: readonly string[]): RankCandidate[] {
-  // Free-route metadata from the operator's own listing (routing.json `freeRoutes`): the ranker puts free routes
-  // ahead of paid ones, and a zero-cost prior or outcome covers a route that is not listed (a local route).
-  const freeOf = (route: string): boolean => {
-    const slash = route.indexOf("/");
-    return slash > 0 && isListedFreeRoute(route.slice(0, slash), route.slice(slash + 1));
-  };
-  if (values.length === 0) return chain.map((entry) => ({ entry, route: entry, free: freeOf(entry) }));
+  if (values.length === 0) return chain.map((entry) => ({ entry, route: entry, free: isListedFreeEntry(entry) }));
   const seen = new Set<string>();
   return values.map((value) => {
     const at = value.lastIndexOf("=");
@@ -65,7 +61,7 @@ function candidatesOf(values: readonly string[], chain: readonly string[]): Rank
     if (harness !== undefined && !HARNESS_ID.test(harness)) fail(`candidate ${entry}: harness ${JSON.stringify(harness)} must be a lowercase id`);
     if (seen.has(entry)) fail(`candidate ${entry} appears more than once`);
     seen.add(entry);
-    return { entry, route: entry, ...(harness !== undefined ? { harness } : {}), free: freeOf(entry) };
+    return { entry, route: entry, ...(harness !== undefined ? { harness } : {}), free: isListedFreeEntry(entry) };
   // The ranker breaks ties by the order it is given: keep the operator's chain order, not the caller's.
   }).sort((a, b) => chain.indexOf(a.entry) - chain.indexOf(b.entry));
 }
@@ -125,7 +121,7 @@ export function runRoutesCli(argv: readonly string[], deps: RoutesCliDeps = {}):
     if (command === "report") {
       const classes = routingConfig().taskClasses ?? {};
       const names = values.class !== undefined ? [configuredClass(values.class).name] : Object.keys(classes);
-      const reports = names.map((name) => classReport(name, classes[name].chain, settingsOf(classes[name]), store.view(), now));
+      const reports = names.map((name) => classReport(name, classes[name].chain, settingsOf(classes[name]), store.view(), now, isListedFreeEntry));
       return { code: 0, out: values.json ? JSON.stringify(reports) : reports.map(formatClassReport).join("\n") || "no task classes are configured", err: "" };
     }
     return { code: command === undefined || command === "help" || command === "--help" ? 0 : 2, out: USAGE, err: command === undefined || command === "help" || command === "--help" ? "" : `steak-pi routes: unknown command ${JSON.stringify(command)}` };

@@ -302,6 +302,37 @@ describe("free routes come first", () => {
     expect(result.order).toEqual(["route-paid"]);
   });
 
+  it("never gates a free route against a paid route's prior", () => {
+    const result = rankClassRoutes("class-a", [FREE, PAID], settings({ priors, qualityGate: 0.95, demoteAfter: 500 }), view(many("route-free", 3, 2, { costUsd: 0.02 })), seeded(1), NOW);
+    expect(result.decision.estimates.find((item) => item.entry === "route-free")).toMatchObject({ status: "ranked" });
+    expect(result.decision.winner).toBe("route-free");
+  });
+
+  it("keeps every free route ahead of a paid one", () => {
+    const FREE2 = { entry: "route-free-2", route: "p-free2/model-free2", free: true };
+    const result = rankClassRoutes("class-a", [PAID, FREE, FREE2], settings({ priors }), view([]), seeded(1), NOW);
+    expect(result.order.slice(0, 2).sort()).toEqual(["route-free", "route-free-2"]);
+    expect(result.decision.winner).toMatch(/^route-free/);
+  });
+
+  it("keeps free first in chain order when nothing is known about any route", () => {
+    const result = rankClassRoutes("class-a", [PAID, FREE], settings(), view([]), seeded(1), NOW);
+    expect(result.decision.mode).toBe("chain-order");
+    expect(result.order).toEqual(["route-free", "route-paid"]);
+  });
+
+  it("keeps a due gated paid route at the end of the failover instead of dropping it", () => {
+    const paidGood = { entry: "route-paid-good", route: "p-good/model-good" };
+    const paidFailures = many("route-paid", 0, 30, { failureKind: "http-5xx" });
+    const last = paidFailures[paidFailures.length - 1].at;
+    const tasks = [...many("route-free", 20, 0, { costUsd: 0.01 }), ...paidFailures, ...many("route-paid-good", 20, 0, { costUsd: 0.01 })];
+    const result = rankClassRoutes("class-a", [FREE, PAID, paidGood], settings({ qualityGate: 0.95, demoteAfter: 500, priors }), view(tasks), seeded(1), last + 31 * MIN);
+    expect(result.decision.winner).toBe("route-free");
+    expect(result.order[0]).toBe("route-free");
+    expect(result.order).toContain("route-paid");
+    expect(result.excluded.find((item) => item.entry === "route-paid")?.cause).toContain("re-probe waits behind the leading routes");
+  });
+
   it("treats a route whose expected cost is zero as free without a flag or a name", () => {
     const local = { entry: "route-local", route: "p-local/model-local" };
     const result = rankClassRoutes("class-a", [PAID, local], settings({ priors: { "route-local": { pass: 10, n: 10, costUsd: 0, seconds: 20 }, ...priors } }), view([]), seeded(1), NOW);
@@ -321,5 +352,12 @@ describe("the read-only view", () => {
     expect(text).toContain("class class-a");
     expect(text).toContain("route-b: demoted");
     expect(text).toContain("quota×3");
+  });
+  it("gates peers of the same tier only, so a paid best cannot gate a free route", () => {
+    const priors = { "route-paid": { pass: 40, n: 40, costUsd: 0.0005, seconds: 30 } };
+    const tasks = many("route-free", 3, 2, { costUsd: 0.02 });
+    const freeOf = (entry: string) => entry === "route-free";
+    const report = classReport("class-a", ["route-free", "route-paid"], settings({ qualityGate: 0.95, priors }), view(tasks), clock + MIN, freeOf);
+    expect(report.routes.find((item) => item.entry === "route-free")?.health).toBe("healthy");
   });
 });

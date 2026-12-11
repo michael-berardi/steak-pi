@@ -1,8 +1,9 @@
 import type { TaskClassDecision } from "./subagents/types.ts";
+import type { RankCandidate } from "./subagents/route-ranking.ts";
 import { withCatalogExtras } from "./catalog-extras.ts";
 import { isContentFilterRefusal } from "./content-filter-refusal.ts";
 import type { ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { temporaryRouteForRegistration, ensureTemporaryFreeMetadata, FREE_PROVIDER, assertTemporaryFreeRequest, isTemporaryFreeModel, preferredFreeMetadata, selectPreferredFreePhysical, temporaryFreeOptions, withTemporaryFreeCatalog, TemporaryFreeRouteRequestError } from "./temporary-free-route.ts";
+import { temporaryRouteForRegistration, ensureTemporaryFreeMetadata, FREE_PROVIDER, assertTemporaryFreeRequest, isTemporaryFreeModel, preferredFreeMetadata, selectPreferredFreePhysical, temporaryFreeOptions, withTemporaryFreeCatalog, TemporaryFreeRouteRequestError, TemporaryFreeRouteUnavailableError } from "./temporary-free-route.ts";
 import { createAllowlistApproval, findPaidRoute } from "./explicit-paid-route.ts";
 import { curatedPickerScope } from "./harness-profiles.ts";
 import { curatedPickerModels, sharedPickerModels } from "./model-visibility.ts";
@@ -10,7 +11,7 @@ import { eligibleGoFallback, withOpenCodeGoRouting } from "./opencode-go-routing
 import { assertActiveModelIdentity, isRetiredModelSelector } from "./retired-model-selection.ts";
 import { missingConfigKey, routingConfig, routingConfigOrEmpty, RoutingConfigError, type ExpertReviewConfig, type SubscriptionRouteCheck } from "./routing-config.ts";
 import { DSH_NOT_INSTALLED, dshModelShapeBlock, resolveDshExecutable } from "./subagents/dsh-routes.ts";
-import { hasExplicitZeroPrice, isProvenFreeModel, type QuotaSnapshot } from "./subagents/provider-quota.ts";
+import { hasExplicitZeroPrice, isProvenFreeRoute, type QuotaSnapshot } from "./subagents/provider-quota.ts";
 import { authHeadersMatch, gatedMeteredStream, isSubscriptionOrLocalRoute, matchesSubscriptionCheck, subscriptionRouteChecks, SUBSCRIPTION_FIRST_KEY } from "./subscription-first-routing.ts";
 
 type Registry = ExtensionContext["modelRegistry"];
@@ -196,7 +197,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
         await ensureTemporaryFreeMetadata(model.id); assertTemporaryFreeRequest(model); return false;
       }, async () => undefined, () => provider.stream(model, context, temporaryFreeOptions(model, options)), options?.signal, () => true);
       const inner = metering && !isSubscriptionOrLocalRoute(model, false)
-        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.stream(model, context, options), options?.signal, () => approval?.(model) === true, () => approvalRefusal(approval, model))
+        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.stream(model, context, options), options?.signal, () => approval?.(model) === true || isAdmittedFreeRoute(model), () => approvalRefusal(approval, model))
         : provider.stream(model, context, options);
       return chain ? withPreOutputChainFallback(inner as unknown as NativeStream, model, options?.signal, chain,
         (target) => chainRouteStream(chain, target, options, (provider, target) => provider.stream(target, context, options))) : inner;
@@ -207,7 +208,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
         await ensureTemporaryFreeMetadata(model.id); assertTemporaryFreeRequest(model); return false;
       }, async () => undefined, () => provider.streamSimple(model, context, temporaryFreeOptions(model, options)), options?.signal, () => true);
       const inner = metering && !isSubscriptionOrLocalRoute(model, false)
-        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.streamSimple(model, context, options), options?.signal, () => approval?.(model) === true, () => approvalRefusal(approval, model))
+        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.streamSimple(model, context, options), options?.signal, () => approval?.(model) === true || isAdmittedFreeRoute(model), () => approvalRefusal(approval, model))
         : provider.streamSimple(model, context, options);
       return chain ? withPreOutputChainFallback(inner, model, options?.signal, chain,
         (target) => chainRouteStream(chain, target, options, (provider, target) => provider.streamSimple(target, context, options))) : inner;
@@ -216,7 +217,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
       check(model);
       if (isTemporaryFreeModel(model)) throw new TemporaryFreeRouteRequestError("Temporary free route denied: deferred requests are unsupported.");
       if (metering && !isSubscriptionOrLocalRoute(model, false)) {
-        return gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.fetchDeferred!(model, handle, options), options?.signal, () => approval?.(model) === true, () => approvalRefusal(approval, model));
+        return gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.fetchDeferred!(model, handle, options), options?.signal, () => approval?.(model) === true || isAdmittedFreeRoute(model), () => approvalRefusal(approval, model));
       }
       return provider.fetchDeferred!(model, handle, options);
     }) as NonNullable<Provider["fetchDeferred"]> } : {}),
@@ -478,7 +479,7 @@ export interface TaskClassWalk {
   note?: string;
   /** Ranks the steps that passed every launch check (in chain order) on the class's evidence. Absent: chain order.
    * It names no route itself: the entries are the operator's chain entries. */
-  rank?: (candidates: ReadonlyArray<{ entry: string; route: string }>) => TaskClassRanking;
+  rank?: (candidates: ReadonlyArray<RankCandidate>) => TaskClassRanking;
 }
 /** What a class ranker returns: the failover order of the routes it kept, why it chose, and who it held out. */
 export interface TaskClassRanking {
@@ -514,7 +515,7 @@ export const AUTOMATIC_CHAIN_APPROVAL: PaidApproval = createAllowlistApproval();
  * explicitly zero and its raw models.json row types every price as 0. A temporary free route is zero-price by its
  * own wire guard. This is route metadata, never a model name, and it is not billing authorization either way. */
 function isAdmittedFreeRoute(model: Model): boolean {
-  return isProvenFreeModel(model) || (isTemporaryFreeModel(model) && hasExplicitZeroPrice(model));
+  return isProvenFreeRoute(model) || (isTemporaryFreeModel(model) && hasExplicitZeroPrice(model));
 }
 
 /** Exact, authenticated, capability-matching, spendable chain route. A harness-qualified
@@ -528,6 +529,15 @@ function eligibleChainRoute(registry: ChainRegistry, step: WorkerRouteStep, requ
   if (!capable) return undefined;
   if (typeof registry.getProvider(model.provider)?.streamSimple !== "function") return undefined;
   if (!registry.hasConfiguredAuth(model)) return undefined;
+  // A temporary free step is admitted only while the operator's temporary route is active for exactly it: without
+  // that lease there is no zero-price wire guard, so the step is skipped (never admitted, never a dispatch failure).
+  if (isTemporaryFreeModel(model)) {
+    try { assertTemporaryFreeRequest(model, undefined, undefined, false); }
+    catch (error) {
+      if (error instanceof TemporaryFreeRouteUnavailableError || error instanceof TemporaryFreeRouteRequestError) return undefined;
+      throw error;
+    }
+  }
   if (step.harness === "steak-dsh") {
     // The DSH CLI reads a static API key from the child environment; an OAuth-only login
     // cannot be refreshed there, and the harness must be installed to launch at all.
@@ -758,7 +768,7 @@ export function dshStepBlockReason(registry: ChainRegistry, step: WorkerRouteSte
   if (registry.isUsingOAuth(model)) return `the inner model ${inner} is served by an OAuth-only login; the steak-dsh harness needs an API key`;
   const catalog = registry.getAll?.() ?? registry.getAvailable();
   if (!catalog.some((candidate) => candidate.provider === model.provider && candidate.id === model.id)) return `the inner model ${inner} is not in the dispatch catalog`;
-  if (!isSubscriptionOrLocalRoute(model, false) && !isAdmittedFreeRoute(model)) {
+  if (!isSubscriptionOrLocalRoute(model, false) && !isProvenFreeRoute(model)) {
     const approve = options.approvePaidRoute ?? AUTOMATIC_CHAIN_APPROVAL;
     if (!findPaidRoute(model) || !approve(model)) return `the inner model ${inner} is a paid route that is not approved in ~/.pi/agent/paid-routes.json`;
   }

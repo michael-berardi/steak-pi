@@ -287,8 +287,9 @@ resolves the configured chain:
 - **Chain selection.** The first step that is authenticated, present in the
   published dispatch catalog (`registry.getAll()`, not the curated picker),
   capability-matching, has a native streaming adapter and is spendable
-  (subscription/local per `subscriptionRouteChecks`, or reviewed **and** allowed
-  in paid-routes.json) serves the run. The receipt records `source: "chain"` and
+  (subscription/local per `subscriptionRouteChecks`, reviewed **and** allowed
+  in paid-routes.json, or proven free: listed in `freeRoutes` with an all-zero raw
+  cost row) serves the run. The receipt records `source: "chain"` and
   the ordered `chainRoutes`.
 - **Quota preflight.** For an *implicit* route (no `harness`/`model`/`profile`/`claudeAccount`)
   the dispatch reads the account router once (`ut-provider-accounts status`) when the
@@ -389,7 +390,8 @@ none. A class has an ordered `chain`, an optional `requiresTestGate` and an opti
   `thinking` and its `ensure` hook; any other step is an exact route. A route that needs a server behind it
   must therefore be named through a profile, which is where the hook lives.
 - A step is judged exactly like a `textWorkerChain` step: authenticated, present in the dispatch catalog, a native
-  streaming adapter, spendable (subscription/local, or reviewed **and** allowed in paid-routes.json), not vetoed
+  streaming adapter, spendable (subscription/local, reviewed **and** allowed in paid-routes.json, or proven free),
+  not vetoed
   by the quota preflight, and its `routeConditions` `onlyWhen` met. A retired route never serves.
 - `requiresTestGate: true` records that the class is routed on the evidence that a test gate checks its results.
   The dispatch note and receipt say so, and an editing worker on the route is told to put the outcome of its
@@ -448,13 +450,15 @@ result**:
   might be the best. On top of that, an `explore` share of dispatches (default 0.1) deliberately picks a route other
   than the expected best, so a weaker route's estimate keeps tracking model and provider changes. The route that
   would have won is the failover behind it.
-- **Free routes come first.** A candidate is free when its route metadata says so (the `freeRoutes` listing, a
-  temporary free route) or when its expected cost is exactly zero; the ranker never decides that from a model name.
+- **Free routes come first.** A candidate is free when its route metadata says so (the `freeRoutes` listing, an
+  active temporary free route) or, without that metadata, when its expected cost is zero with a prior or an observed
+  pass behind it; the ranker never decides that from a model or provider name.
   Every healthy free route ranks ahead of every paid one, and the pick (re-probe, exploit, Thompson draw or
   exploration) comes from the paid tier only when no free route can be picked: all of them held out, cooling,
   unhealthy or refused. Evidence still orders routes inside a tier, and the quality gate compares peers of the same
   tier only, so a paid route's prior cannot hold out a free route that has no evidence yet.
-- With **no priors and no evidence** the configured chain order serves. Nothing in Steak Pi names a winner.
+- With **no priors and no evidence** the configured chain order serves, free entries first. Nothing in Steak Pi
+  names a winner.
 
 Per-class keys (all optional; Steak Pi ships no class, route or number of its own beyond these defaults):
 
