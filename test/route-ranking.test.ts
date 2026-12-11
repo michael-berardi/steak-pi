@@ -279,6 +279,36 @@ describe("self-healing: the floor, demotion, re-probe and promotion", () => {
   });
 });
 
+describe("free routes come first", () => {
+  const FREE = { entry: "route-free", route: "p-free/model-free", free: true };
+  const PAID = { entry: "route-paid", route: "p-paid/model-paid" };
+  const priors = { "route-paid": { pass: 40, n: 40, costUsd: 0.0005, seconds: 30 } };
+
+  it("ranks an unproven free route ahead of a paid route with a strong prior", () => {
+    const result = rankClassRoutes("class-a", [PAID, FREE], settings({ priors }), view([]), seeded(1), NOW);
+    expect(result.decision.winner).toBe("route-free");
+    expect(result.order).toEqual(["route-free", "route-paid"]);
+  });
+
+  it("never explores onto a paid route while a healthy free route exists", () => {
+    const winners = Array.from({ length: 80 }, (_, index) => rankClassRoutes("class-a", [PAID, FREE], settings({ priors, explore: 0.5, demoteAfter: 500, window: 500 }), view(many("route-free", 3, 1)), seeded(index + 1), NOW).decision.winner);
+    expect(new Set(winners)).toEqual(new Set(["route-free"]));
+  });
+
+  it("uses the paid route once the free route is demoted", () => {
+    const tasks = many("route-free", 0, 3, { failureKind: "http-5xx" });
+    const result = rankClassRoutes("class-a", [FREE, PAID], settings({ priors, demoteAfter: 3 }), view(tasks), seeded(1), clock + MIN);
+    expect(result.decision.winner).toBe("route-paid");
+    expect(result.order).toEqual(["route-paid"]);
+  });
+
+  it("treats a route whose expected cost is zero as free without a flag or a name", () => {
+    const local = { entry: "route-local", route: "p-local/model-local" };
+    const result = rankClassRoutes("class-a", [PAID, local], settings({ priors: { "route-local": { pass: 10, n: 10, costUsd: 0, seconds: 20 }, ...priors } }), view([]), seeded(1), NOW);
+    expect(result.order[0]).toBe("route-local");
+  });
+});
+
 describe("the read-only view", () => {
   it("reports per-route estimates, health and failure kinds from the store", () => {
     const tasks = [...many("route-a", 8, 2, { costUsd: 0.02, wallSeconds: 6, source: "verification" }), ...many("route-b", 0, 3, { failureKind: "quota" })];

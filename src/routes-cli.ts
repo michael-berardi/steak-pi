@@ -10,7 +10,7 @@
 // name comes from the operator's routing.json or the caller.
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
-import { routingConfig, TASK_CLASS_PATTERN } from "./routing-config.ts";
+import { isListedFreeRoute, routingConfig, TASK_CLASS_PATTERN } from "./routing-config.ts";
 import { FAILURE_KINDS, parseEvidenceLine, RouteEvidenceStore, type TaskEvidence } from "./subagents/route-evidence.ts";
 import { classReport, describeDecision, formatClassReport, rankClassRoutes, settingsOf, type RankCandidate, type Rng } from "./subagents/route-ranking.ts";
 
@@ -49,7 +49,13 @@ function configuredClass(name: string | undefined) {
 
 /** `ENTRY` or `ENTRY=HARNESS`; the entry must be one of the class chain's own entries. */
 function candidatesOf(values: readonly string[], chain: readonly string[]): RankCandidate[] {
-  if (values.length === 0) return chain.map((entry) => ({ entry, route: entry }));
+  // Free-route metadata from the operator's own listing (routing.json `freeRoutes`): the ranker puts free routes
+  // ahead of paid ones, and a zero-cost prior or outcome covers a route that is not listed (a local route).
+  const freeOf = (route: string): boolean => {
+    const slash = route.indexOf("/");
+    return slash > 0 && isListedFreeRoute(route.slice(0, slash), route.slice(slash + 1));
+  };
+  if (values.length === 0) return chain.map((entry) => ({ entry, route: entry, free: freeOf(entry) }));
   const seen = new Set<string>();
   return values.map((value) => {
     const at = value.lastIndexOf("=");
@@ -59,7 +65,7 @@ function candidatesOf(values: readonly string[], chain: readonly string[]): Rank
     if (harness !== undefined && !HARNESS_ID.test(harness)) fail(`candidate ${entry}: harness ${JSON.stringify(harness)} must be a lowercase id`);
     if (seen.has(entry)) fail(`candidate ${entry} appears more than once`);
     seen.add(entry);
-    return { entry, route: entry, ...(harness !== undefined ? { harness } : {}) };
+    return { entry, route: entry, ...(harness !== undefined ? { harness } : {}), free: freeOf(entry) };
   // The ranker breaks ties by the order it is given: keep the operator's chain order, not the caller's.
   }).sort((a, b) => chain.indexOf(a.entry) - chain.indexOf(b.entry));
 }

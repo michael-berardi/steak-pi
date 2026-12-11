@@ -166,7 +166,8 @@ JavaScript sources, case-insensitive unless noted. Unknown keys are ignored
   // default; the raw row can. If models.json cannot be read (or has no such row) the route is NOT free (fail closed).
   // Not billing authorization. Each entry needs `route` (provider/model), `source` and `evidence`; validated by
   // `steak-pi routing check`. A free route skips plan cooldown and account leasing but keeps the canonical-endpoint
-  // check (a tier that pins `baseUrl` for its provider still binds it, with or without an account router).
+  // check (a tier that pins `baseUrl` for its provider still binds it, with or without an account router). A proven
+  // free route also needs no paid-route approval, and inside a task class it ranks ahead of every paid route.
   "freeRoutes": [
     { "route": "provider-c/model-name", "source": "provider price page", "evidence": "checked 2026-11-01, input/output 0" }
   ],
@@ -447,6 +448,12 @@ result**:
   might be the best. On top of that, an `explore` share of dispatches (default 0.1) deliberately picks a route other
   than the expected best, so a weaker route's estimate keeps tracking model and provider changes. The route that
   would have won is the failover behind it.
+- **Free routes come first.** A candidate is free when its route metadata says so (the `freeRoutes` listing, a
+  temporary free route) or when its expected cost is exactly zero; the ranker never decides that from a model name.
+  Every healthy free route ranks ahead of every paid one, and the pick (re-probe, exploit, Thompson draw or
+  exploration) comes from the paid tier only when no free route can be picked: all of them held out, cooling,
+  unhealthy or refused. Evidence still orders routes inside a tier, and the quality gate compares peers of the same
+  tier only, so a paid route's prior cannot hold out a free route that has no evidence yet.
 - With **no priors and no evidence** the configured chain order serves. Nothing in Steak Pi names a winner.
 
 Per-class keys (all optional; Steak Pi ships no class, route or number of its own beyond these defaults):

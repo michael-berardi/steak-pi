@@ -13,6 +13,13 @@
  * A route that keeps failing is demoted with a named cause, held out for a cooldown, re-probed once, and promoted
  * again by a pass. With neither priors nor evidence the configured chain order stands.
  *
+ * Free routes come first. A candidate is free when the caller's route metadata says so (the operator's free-route
+ * listing, a temporary free route) or when its expected cost is exactly zero; the ranker never reads that from a model
+ * name. Every healthy free route ranks ahead of every paid one, and the pick (re-probe, exploit, Thompson draw or
+ * exploration) comes from the paid tier only when no free route can be picked: all of them held out, cooling,
+ * unhealthy or refused. Evidence still orders routes inside a tier, and the quality gate only compares peers of the
+ * same tier, so a paid route's prior can never hold out a free route that has no evidence yet.
+ *
  * This file names no route, model or class: it only reads what the operator configured and what the store holds.
  * The random source and the clock are injected, so every decision is reproducible.
  */
@@ -218,8 +225,9 @@ export function routeHealth(tasks: readonly TaskEvidence[], probeTimes: readonly
   return { state: due ? "probe-due" : "demoted", reason: demoted.reason, cause: demoted.cause, since: heldSince, ...base };
 }
 
-/** One (harness, model route) candidate: `harness` is whatever runner the caller resolved for the entry. */
-export interface RankCandidate { entry: string; route: string; harness?: string }
+/** One (harness, model route) candidate: `harness` is whatever runner the caller resolved for the entry, and `free`
+ * is the caller's route-metadata verdict (zero price), never a model-name guess. */
+export interface RankCandidate { entry: string; route: string; harness?: string; free?: boolean }
 export interface RankResult {
   /** Launchable, non-demoted entries in failover order; empty when every route is held out. */
   order: string[];
@@ -284,8 +292,13 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
   const scoreAt = (row: (typeof rows)[number], p: number) => (costOf(row) + settings.timeWeight * secondsOf(row)) / Math.max(p, MIN_P);
   const meanScore = (row: (typeof rows)[number]) => scoreAt(row, row.stats.passRate ?? 0.5);
 
+  // A route is free when the caller's route metadata says so or its expected cost is exactly zero. Never from a name.
+  const isFree = (row: (typeof rows)[number]) => row.free === true || row.stats.costUsd === 0;
   const healthy = rows.filter((row) => row.health.state === "healthy");
-  const gate = qualityGateOf(healthy, settings);
+  // Peers only: the quality gate judges free routes against free routes and paid against paid, so a paid route's
+  // prior can never hold out a free route that has no evidence yet.
+  const gate = new Map<string, string>();
+  for (const tier of [healthy.filter(isFree), healthy.filter((row) => !isFree(row))]) for (const [entry, cause] of qualityGateOf(tier, settings)) gate.set(entry, cause);
   const estimate = (row: (typeof rows)[number], extra: Partial<TaskClassEstimate> = {}): TaskClassEstimate => {
     const gated = gate.get(row.entry) === undefined ? undefined
       : `${gate.get(row.entry)}${row.failedProbes > 0 ? `; re-probe cooldown ${Math.round(row.gatedCooldownMs / 60_000)} min after ${row.failedProbes} failed re-probe(s)` : ""}`;
@@ -331,17 +344,25 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
   const due = [...rows.filter((row) => row.health.state === "probe-due"), ...gatedDue];
   const causeOf = (row: (typeof rows)[number]) => gate.get(row.entry) ?? row.health.cause;
   const excluded = rows.filter((row) => row.health.state === "demoted").map((row) => ({ entry: row.entry, cause: `${row.health.cause}; held out until its cooldown ends` }));
+  const chainIndex = (row: (typeof rows)[number]) => candidates.findIndex((candidate) => candidate.entry === row.entry);
+  const byMean = [...ranked].sort((a, b) => meanScore(a) - meanScore(b) || chainIndex(a) - chainIndex(b));
+  // Free routes lead the failover order whatever their evidence: a paid route is only reached when no free route
+  // can be picked. Within a tier the mean score still orders the routes.
+  const tierOrder = [...byMean.filter(isFree), ...byMean.filter((row) => !isFree(row))];
+  // The pool a pick (re-probe, exploit, Thompson or exploration) may come from: the free tier when it has a route
+  // to pick, the paid tier only when every free route is held out, cooling, unhealthy or refused.
+  const freeRanked = tierOrder.filter(isFree);
+  const pool = freeRanked.length > 0 ? freeRanked : tierOrder;
   // The exploration roll comes first so the share does not depend on how many draws the posteriors consume.
   const roll = rng();
   const draws = new Map(ranked.map((row) => [row.entry, sampleBeta(row.stats.alpha, row.stats.beta, rng)] as const));
-  const byMean = [...ranked].sort((a, b) => meanScore(a) - meanScore(b) || candidates.findIndex((c) => c.entry === a.entry) - candidates.findIndex((c) => c.entry === b.entry));
-  const best = byMean[0];
+  const best = pool[0];
   let winner = best;
   let mode: TaskClassDecision["mode"] = "exploit";
-  if (ranked.length >= 2) {
-    const sampled = [...ranked].sort((a, b) => scoreAt(a, draws.get(a.entry)!) - scoreAt(b, draws.get(b.entry)!) || candidates.findIndex((c) => c.entry === a.entry) - candidates.findIndex((c) => c.entry === b.entry));
+  if (pool.length >= 2) {
+    const sampled = [...pool].sort((a, b) => scoreAt(a, draws.get(a.entry)!) - scoreAt(b, draws.get(b.entry)!) || chainIndex(a) - chainIndex(b));
     if (roll < settings.explore) {
-      const others = byMean.slice(1);
+      const others = pool.slice(1);
       winner = others[Math.min(others.length - 1, Math.floor(rng() * others.length))];
       mode = "explore";
     } else if (sampled[0].entry !== best.entry) {
@@ -350,15 +371,17 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
     }
   }
   const tail = gatedRows.filter((row) => !gatedDue.includes(row)).sort((a, b) => meanScore(a) - meanScore(b)).map((row) => row.entry);
-  const failover = [...byMean.filter((row) => row.entry !== winner?.entry).map((row) => row.entry), ...tail];
+  const failover = [...tierOrder.filter((row) => row.entry !== winner?.entry).map((row) => row.entry), ...tail];
   // A route due for its one re-probe goes first; the healthy ones behind it take over if it fails before output.
-  const probe = due[0];
+  // A paid re-probe never preempts a free route that can be picked.
+  const dueFree = due.filter(isFree);
+  const probe = dueFree[0] ?? (freeRanked.length === 0 ? due.find((row) => !isFree(row)) : undefined);
   const order = probe ? [probe.entry, ...(winner ? [winner.entry] : []), ...failover] : winner ? [winner.entry, ...failover] : [];
   const leader = probe ?? winner;
   const estimates = rows.map((row) => estimate(row, draws.has(row.entry) ? { sampledPassRate: round(draws.get(row.entry)!, 4)! } : {}));
   return {
     order,
-    excluded: [...excluded, ...due.slice(1).map((row) => ({ entry: row.entry, cause: `${causeOf(row)}; its re-probe waits for the next dispatch` }))],
+    excluded: [...excluded, ...due.filter((row) => row !== probe).map((row) => ({ entry: row.entry, cause: `${causeOf(row)}; its re-probe waits for the next dispatch` }))],
     decision: {
       mode: probe ? "probe" : leader ? mode : "exploit", winner: leader?.entry ?? "", ...harnessOf(leader?.entry),
       explored: probe !== undefined || (leader !== undefined && best !== undefined && leader.entry !== best.entry),

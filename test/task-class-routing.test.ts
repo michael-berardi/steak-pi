@@ -135,6 +135,13 @@ describe("selection ranks the launchable class routes on the store", () => {
     expect(routeOf(noAlpha)).toBe(B);
     expect(noAlpha.selection.taskClass).toMatchObject({ outcome: "served", step: B });
   });
+  it("serves a listed free route ahead of a paid route with a strong prior", () => {
+    // The free route has no evidence at all; the paid one a 98/100 prior. Free still leads: paid is the fallback.
+    const freeModel = { ...model("alpha-p", "free-model"), cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as unknown as Model;
+    configure({ ...CONFIG, freeRoutes: [{ route: "alpha-p/free-model", source: "test fixture", evidence: "synthetic zero price" }],
+      taskClasses: { ...CONFIG.taskClasses, "class-free": { chain: [A, "alpha-p/free-model"], explore: 0, demoteAfter: 50, priors: { [A]: SURE_PRIORS[A] } } } });
+    for (let draw = 1; draw <= 8; draw += 1) expect(routeOf(select("class-free", newStore(), seeded(draw), [alpha, freeModel, fallbackModel]))).toBe("alpha-p/free-model");
+  });
   it("serves the normal route, naming why, when every launchable route is held out", () => {
     configure();
     const store = newStore();

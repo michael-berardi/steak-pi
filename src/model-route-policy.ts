@@ -10,7 +10,7 @@ import { eligibleGoFallback, withOpenCodeGoRouting } from "./opencode-go-routing
 import { assertActiveModelIdentity, isRetiredModelSelector } from "./retired-model-selection.ts";
 import { missingConfigKey, routingConfig, routingConfigOrEmpty, RoutingConfigError, type ExpertReviewConfig, type SubscriptionRouteCheck } from "./routing-config.ts";
 import { DSH_NOT_INSTALLED, dshModelShapeBlock, resolveDshExecutable } from "./subagents/dsh-routes.ts";
-import type { QuotaSnapshot } from "./subagents/provider-quota.ts";
+import { hasExplicitZeroPrice, isProvenFreeModel, type QuotaSnapshot } from "./subagents/provider-quota.ts";
 import { authHeadersMatch, gatedMeteredStream, isSubscriptionOrLocalRoute, matchesSubscriptionCheck, subscriptionRouteChecks, SUBSCRIPTION_FIRST_KEY } from "./subscription-first-routing.ts";
 
 type Registry = ExtensionContext["modelRegistry"];
@@ -510,6 +510,13 @@ export type ChainOptions = {
  * flag, and it is re-read on every call so revocation takes effect immediately. */
 export const AUTOMATIC_CHAIN_APPROVAL: PaidApproval = createAllowlistApproval();
 
+/** A free route needs no paid-route approval: the operator listed it in `freeRoutes`, its registry price is
+ * explicitly zero and its raw models.json row types every price as 0. A temporary free route is zero-price by its
+ * own wire guard. This is route metadata, never a model name, and it is not billing authorization either way. */
+function isAdmittedFreeRoute(model: Model): boolean {
+  return isProvenFreeModel(model) || (isTemporaryFreeModel(model) && hasExplicitZeroPrice(model));
+}
+
 /** Exact, authenticated, capability-matching, spendable chain route. A harness-qualified
  * `steak-dsh` step additionally needs an API-key login (never OAuth-only) and a resolved
  * steak-dsh executable; its inner route passes every check a Pi-native step passes. */
@@ -549,7 +556,7 @@ function eligibleChainRoute(registry: ChainRegistry, step: WorkerRouteStep, requ
   // being a separate picker choice.
   const catalog = registry.getAll?.() ?? registry.getAvailable();
   if (!catalog.some((candidate) => candidate.provider === model.provider && candidate.id === model.id)) return undefined;
-  if (!isSubscriptionOrLocalRoute(model, registry.isUsingOAuth(model))) {
+  if (!isSubscriptionOrLocalRoute(model, registry.isUsingOAuth(model)) && !isAdmittedFreeRoute(model)) {
     if (!findPaidRoute(model) || !approve(model)) return undefined;
   }
   return model;
@@ -751,7 +758,7 @@ export function dshStepBlockReason(registry: ChainRegistry, step: WorkerRouteSte
   if (registry.isUsingOAuth(model)) return `the inner model ${inner} is served by an OAuth-only login; the steak-dsh harness needs an API key`;
   const catalog = registry.getAll?.() ?? registry.getAvailable();
   if (!catalog.some((candidate) => candidate.provider === model.provider && candidate.id === model.id)) return `the inner model ${inner} is not in the dispatch catalog`;
-  if (!isSubscriptionOrLocalRoute(model, false)) {
+  if (!isSubscriptionOrLocalRoute(model, false) && !isAdmittedFreeRoute(model)) {
     const approve = options.approvePaidRoute ?? AUTOMATIC_CHAIN_APPROVAL;
     if (!findPaidRoute(model) || !approve(model)) return `the inner model ${inner} is a paid route that is not approved in ~/.pi/agent/paid-routes.json`;
   }

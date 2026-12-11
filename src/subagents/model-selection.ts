@@ -6,9 +6,10 @@ import { assertActiveModelIdentity, assertActiveModelSelector, isRetiredRoute, r
 import type { TaskClassRanking } from "../model-route-policy.ts";
 import { NoChainRouteError, assertModelRoute, assertSubscriptionRequest, selectChainedWorkerStep, selectWorkerModel, selectWorkerThinking,
   workerChainFor, type ChainOptions, type WorkerRouteStep } from "../model-route-policy.ts";
-import { routingConfig, routingConfigOrEmpty, routingConfigPath, routeKey } from "../routing-config.ts";
+import { routingConfig, routingConfigOrEmpty, routingConfigPath, isListedFreeRoute, routeKey } from "../routing-config.ts";
 import { harnessOf, type DispatchInput, type HarnessId, type ModelSelection, type SubagentTaskInput } from "./types.ts";
 import { activeTemporaryWorkerRoute, assertTemporaryFreeRequest, isTemporaryFreeModel, PREFERRED_FREE_PROFILE } from "../temporary-free-route.ts";
+import { hasExplicitZeroPrice } from "./provider-quota.ts";
 import { isDshRoute } from "./dsh-routes.ts";
 import { CLAUDE_CODE_ROUTES, admitClaudeCodeRoute, claudeCodeModelName, claudeCodeRouteModel, claudeCodeRouteOfProfile, claudeCodeServableModel } from "./claude-code-models.ts";
 export { retiredRouteError } from "../retired-model-selection.ts";
@@ -169,6 +170,12 @@ export { CLAUDE_CODE_OPUS_MODEL, CLAUDE_CODE_SONNET_MODEL, CLAUDE_CODE_HAIKU_MOD
 
 function route(model: Model): string { return `${model.provider}/${model.id}`; }
 
+/** Free-route metadata for ranking only: the operator listed the route as free and the registry price is explicitly
+ * zero, or it is a temporary free route (zero-price by its wire guard). Never a model name. */
+function isFreeWorkerModel(model: Model): boolean {
+  return (isListedFreeRoute(model.provider, model.id) && hasExplicitZeroPrice(model)) || (isTemporaryFreeModel(model) && hasExplicitZeroPrice(model));
+}
+
 /**
  * The native Pi registry serves Pi providers only. A `claude-code/<model>` route is a subscription
  * route the Claude Code adapter serves, so it is admitted from its three sources before any registry
@@ -318,7 +325,7 @@ export function resolveWorkerSelection(
     }
     // A candidate is (harness, model route): each carries the runner that would serve it, so the decision and its
     // receipt name the harness the evidence chose. The entry string stays the ranking key.
-    classRanking = launchable.length > 0 ? classWalk.rank?.(launchable.map((item) => ({ entry: item.entry.entry, route: routeKey(item.entry.step), harness: harnessOf(item.entry.step.harness) }))) : undefined;
+    classRanking = launchable.length > 0 ? classWalk.rank?.(launchable.map((item) => ({ entry: item.entry.entry, route: routeKey(item.entry.step), harness: harnessOf(item.entry.step.harness), free: isFreeWorkerModel(item.model) }))) : undefined;
     const ordered = classRanking
       ? classRanking.order.flatMap((entry) => launchable.filter((item) => item.entry.entry === entry))
       : launchable;
