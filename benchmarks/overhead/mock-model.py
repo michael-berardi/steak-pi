@@ -135,7 +135,8 @@ class H(BaseHTTPRequestHandler):
             # Name the scripted route: on the 0.8 line an unconfigured parent resolves
             # the subscription worker chain, which fails closed without credentials.
             args = {"goal": "Create the requested files, one per worker.", "tasks": tasks,
-                    "model": "mock/mock-coder"}
+                    "model": "mock/mock-coder",
+                    "routeReason": "Benchmark harness: the scripted wave is pinned to the local mock model on purpose."}
             chunks = [dict(base, choices=[{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_fan", "type": "function",
                       "function": {"name": "ultraterm_subagents", "arguments": json.dumps(args)}}]}, "finish_reason": None}]),
                       dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], usage=usage)]

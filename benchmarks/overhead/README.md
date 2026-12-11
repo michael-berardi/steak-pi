@@ -30,6 +30,36 @@ Idle multi-session memory uses PSS, following jcode's
 `scripts/bench_memory_cli.py`: N interactive TUI sessions in pseudo-terminals,
 summed `Pss` from `/proc/<pid>/smaps_rollup` over each process tree.
 
+## Steak Pi 0.50.2 on Pi 1.0.4 (macOS)
+
+December 11, 2026, Apple silicon, macOS. Scripted local fixtures (`mock-model.py`), Pi 1.0.4 for stock Pi, the 0.50.2
+source as the package, with the `steak-pi run` Node defaults (`+run`) and the lean arm (`+lean`). Medians of five; all
+75 of 75 synthetic runs passed. This measures local harness overhead, not provider inference or model quality.
+The fan-out case needed a fix to the scripted wave: dispatches that pin a model now require a `routeReason`, which the
+mock did not send, so every fan-out run failed until `mock-model.py` supplied one.
+
+```sh
+python3 benchmarks/overhead/run.py --n 5 stock=stock cur=. run=.+run lean=.+lean
+```
+
+| Case: wall / peak RSS | Stock Pi | 0.50.2 | 0.50.2 via `steak-pi run` | 0.50.2 `+lean` |
+| --- | ---: | ---: | ---: | ---: |
+| direct | 0.286 s / 105.7 MB | 0.596 s / 172.3 MB | 0.678 s / 147.1 MB | 0.593 s / 172.1 MB |
+| modules | 0.264 s / 120.0 MB | 0.57 s / 172.4 MB | 0.551 s / 132.2 MB | 0.58 s / 172.5 MB |
+| gate | 0.258 s / 120.0 MB | 0.598 s / 157.0 MB | 0.664 s / 144.8 MB | 0.592 s / 159.9 MB |
+| fanout | 0.288 s / 120.1 MB | 1.797 s / 234.5 MB | 1.807 s / 195.6 MB | n/a |
+
+| One-shot edit (`direct`) | Stock Pi | 0.50.2 | 0.50.2 `+lean` |
+| --- | ---: | ---: | ---: |
+| Tools on the first request | 4 | 5 | 5 |
+| First request, bytes | 6,117 | 8,098 | 10,557 |
+| of which system prompt | 3,010 | 4,793 | 5,097 |
+| of which tool schemas | 2,956 | 3,169 | 5,479 |
+| All requests of the run, bytes | 12,523 | 16,485 | 21,403 |
+
+Request bytes are exact and repeatable; wall times on a shared machine are indicative. The first request is now
+8,098 bytes against stock Pi's 6,117 (adaptive tool loadout), down from 23,005 bytes on 0.27.3.
+
 ## Lean one-shot arm, Steak Pi 0.27.3 on Pi 1.0.4 (macOS)
 
 November 11, 2026, Apple silicon, macOS. `+lean` runs the package without the dispatch and todo tools
