@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Fake `agy acp`: JSON-RPC 2.0 over stdio, with real HTTP MCP tools/call round trips to the bridge.
 // A tools/call stays parked while Pi runs its own tool loop; only Pi's toolResult lets this ACP turn continue.
-// Scenarios: success | tool | parallel | missing | cancel | tool-cancel | permission | auth | prompt-auth | no-acp-help |
-// error-banner | later-error-banner (from the second prompt on) | warning-reply (a real reply with usage) | tool-warning (a tool turn, no usage).
+// Scenarios: success | tool | parallel | missing | cancel | tool-cancel | tool-drop | tool-drop-late | permission | auth |
+// prompt-auth | no-acp-help | error-banner | thinking-400 | later-error-banner (from the second prompt on) |
+// warning-reply (a real reply with usage) | tool-warning (a tool turn, no usage).
 import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -75,6 +76,24 @@ async function mcpCall(server, name, arguments_) {
   return reply?.result ? { result: reply.result } : { error: reply?.error ?? "no MCP reply" };
 }
 
+/** Streamable HTTP tools/call the client abandons: headers arrive, then the socket closes (its own deadline). */
+async function mcpCallDropped(server, name, arguments_, waitMs = 0) {
+  const id = ++mcpId;
+  const controller = new AbortController();
+  const response = await fetch(server.url, {
+    method: "POST",
+    headers: headersFor(server.headers),
+    body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: arguments_ } }),
+    signal: controller.signal,
+  });
+  log({ event: "mcp/call-headers", status: response.status, contentType: response.headers.get("content-type") });
+  if (!response.ok || !response.body) return { error: `HTTP ${response.status}` };
+  if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
+  controller.abort(); // the client's deadline expired: close the socket
+  log({ event: "mcp/drop", name });
+  return { error: "client deadline" };
+}
+
 const cancelled = [];
 let answeredPermission;
 let server;
@@ -116,6 +135,32 @@ async function handle(message) {
       return;
     }
     const chunk = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
+    if (scenario === "tool-drop") {
+      // The MCP client gives up after Pi has received the toolUse block. agy waits until Pi cancels the turn.
+      chunk({ sessionUpdate: "tool_call", toolCallId: "call_1", title: "pi_read", name: "pi_read", status: "pending" });
+      await mcpCallDropped(server, "pi_read", { path: "/tmp/agy-acp-fixture.txt" }, 120);
+      await new Promise((resolve) => cancelled.push(resolve));
+      send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+      return;
+    }
+    if (scenario === "tool-drop-late") {
+      // First call succeeds so Pi enters the second step waiting on ACP; then a second call drops immediately while waiting.
+      chunk({ sessionUpdate: "tool_call", toolCallId: "call_1", title: "pi_read", name: "pi_read", status: "pending" });
+      await mcpCall(server, "pi_read", { path: "/tmp/agy-acp-fixture.txt" });
+      chunk({ sessionUpdate: "tool_call", toolCallId: "call_2", title: "pi_read", name: "pi_read", status: "pending" });
+      await mcpCallDropped(server, "pi_read", { path: "/tmp/agy-acp-fixture.txt" }, 0);
+      await new Promise((resolve) => cancelled.push(resolve));
+      send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+      return;
+    }
+    if (scenario === "thinking-400") {
+      // Thinking and usage run before the provider rejects the request: still a failure, not an answer.
+      chunk({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking about the request" } });
+      chunk({ sessionUpdate: "usage_update", used: 70000, size: 123456, inputTokens: 70000, outputTokens: 300, totalTokens: 70000 });
+      chunk({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument." } });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
     if (scenario === "error-banner" || (scenario === "later-error-banner" && promptCount > 1)) {
       // A broken executor reported as ordinary assistant text with zero usage and a normal end_turn.
       chunk({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n" } });

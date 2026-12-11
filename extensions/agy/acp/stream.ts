@@ -90,6 +90,16 @@ export function buildAcpPrompt(messages: readonly any[], fresh: boolean, bridgeT
     if (earlier) parts.push(`[Earlier Pi conversation, for context only]\n${tailBytes(earlier, 80_000)}`);
   }
   parts.push(`[Current request]\n${current}`);
+  if (fresh) {
+    // Work Pi already did for this request belongs in a fresh session's prompt: a session recreated after a
+    // dropped MCP call would otherwise ask agy to redo tool work whose result it never sees.
+    const trailing = messages.slice(last + 1).flatMap((m) => {
+      if (m?.role === "toolResult") { const text = textOf(m.content).trim(); return text ? [`[tool result ${m.toolName ?? "tool"}]\n${tailBytes(text, 8_000)}`] : []; }
+      if (m?.role === "assistant") { const text = textOf(m.content).trim(); return text ? [`[assistant]\n${text}`] : []; }
+      return [];
+    }).join("\n\n");
+    if (trailing) parts.push(`[Pi tool work already done, for context only]\n${tailBytes(trailing, 40_000)}`);
+  }
   return tailBytes(parts.join("\n\n"), PROMPT_MAX_BYTES + 60_000);
 }
 
@@ -237,6 +247,16 @@ export function streamAgyAcp(
       };
       unsubscribe = turn.subscribe(handleUpdate, turn.consumed);
 
+      // A dropped MCP call (the client's own deadline expired) can no longer be answered: cancel the ACP prompt
+      // that was waiting on it and settle the turn, so the next Pi step opens a fresh session instead of waiting
+      // out the ACP idle timeout with a prompt that can never finish.
+      turn.setDropHandler(() => {
+        if (turn!.hasUnansweredCalls()) return;
+        session.poisoned = true;
+        session.cancelTurn("MCP client closed the tool call");
+        turn!.settle({ stopReason: "cancelled" });
+      });
+
       const callsDetected = new Promise<void>((resolve) => { wakeCalls = resolve; });
       turn.setCallHandler(() => {
         if (debounce) clearTimeout(debounce);
@@ -323,6 +343,16 @@ export function streamAgyAcp(
         return;
       }
       if (end.error) throw end.error;
+      const dropped = [...turn.calls.values()].find((call) => call.dropped);
+      if (dropped && end.stopReason === "cancelled" && !options?.signal?.aborted) {
+        // Name the real cause: the ACP turn was cancelled because the MCP client closed a parked call.
+        endBlocks();
+        output.stopReason = "error";
+        output.errorMessage = `MCP client closed the tool call (${dropped.name}); the ACP turn was cancelled`;
+        stream.push({ type: "error", reason: "error", error: output });
+        stream.end();
+        return;
+      }
       if (options?.signal?.aborted || end.stopReason === "cancelled") {
         endBlocks();
         output.stopReason = "aborted";
@@ -341,8 +371,11 @@ export function streamAgyAcp(
       else if (end.stopReason === "end_turn" || end.stopReason === "stop") {
         // A turn that used tokens changes the occupancy; an unchanged total is only the last turn's, reported again.
         const turnTokens = finalUsage && finalUsage.totalTokens !== occupancyBefore ? finalUsage.totalTokens : 0;
-        const modelRan = turn.calls.size > 0 || output.content.some((part) => part.type !== "text");
-        const banner = agyErrorBanner(textOf(output.content), turnTokens, modelRan);
+        // Thinking alone does not suppress banner detection: thinking can run before a provider 400/429/500
+        // banner and must not let the poisoned session survive to fail the next turn with `ACP turn cancelled`.
+        // Only an executed tool call (`toolCall` block / parked calls) means the model delivered work.
+        const hasToolCalls = turn.calls.size > 0 || output.content.some((part) => part.type === "toolCall");
+        const banner = agyErrorBanner(textOf(output.content), turnTokens, hasToolCalls);
         if (banner) {
           // agy's executor is broken: close this session so the next turn starts a fresh one, and report the banner as
           // the error only, so it is not replayed to that session as an earlier reply.

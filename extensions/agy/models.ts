@@ -131,7 +131,7 @@ export function toPiModel(m: AgyModel, env: Record<string, string | undefined> =
     api: API_ID,
     provider: PROVIDER_ID,
     baseUrl: "process://agy",
-    input: ["text"],
+    input: ["text", "image"],
     reasoning: true,
     // Used through the signed-in account's plan, not billed per token by Steak Pi.
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

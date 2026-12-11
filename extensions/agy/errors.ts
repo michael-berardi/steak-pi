@@ -42,13 +42,30 @@ export function errorFromResult(text: string, model: string): AgyError {
   return new AgyError("failed", `agy reported an error: ${first || "no message"}`);
 }
 
+/** Explicit provider/executor status banner: `⚠ <UPPER_CODE> (code <NNN>): ...` or `⚠ failed to construct executor: ...`. */
+export const EXPLICIT_ERROR_BANNER = /^\u26a0\s+(?:[A-Z][A-Z0-9_]+\s*\(code\s+\d+\):|failed to construct executor:)/i;
+
 /**
- * agy's CLI reports some failures as ordinary assistant text: a `⚠ ...` banner (e.g. "⚠ failed to construct executor:
- * plan model not specified; you must specify a valid model") with zero token usage and a normal end of turn. That is an
- * error, not an answer: return the banner text so the caller can name it through {@link errorFromResult}.
- * When the turn used tokens, thought or ran a tool (`modelRan`), the model spoke: its reply may start with whatever it likes.
+ * agy's CLI/ACP reports some failures as ordinary assistant text: a `⚠ ...` banner (e.g. "⚠ failed to construct executor:
+ * plan model not specified; you must specify a valid model") with a normal end of turn. That is an error, not an answer:
+ * return the banner text (from the banner line on) so the caller can name it through {@link errorFromResult}.
+ * A generic `⚠ ...` banner counts only with zero turn tokens and no tool calls. An explicit status banner
+ * (`⚠ INVALID_ARGUMENT (code 400): ...`, `⚠ failed to construct executor: ...`) counts whenever no tool ran
+ * (`hasToolCalls` false), even if thinking/tokens ran before the failure — thinking alone is not the model
+ * delivering an answer, and treating it as one left the poisoned session to fail the next turn.
  */
-export function agyErrorBanner(text: string, turnTokens: number, modelRan = false): string | undefined {
-  const banner = text.trim();
-  return !modelRan && turnTokens === 0 && banner.startsWith("\u26a0") ? banner : undefined;
+export function agyErrorBanner(text: string, turnTokens: number, hasToolCalls = false): string | undefined {
+  if (hasToolCalls) return undefined;
+  const lines = text.split("\n");
+  let firstNonEmpty = true;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    // Explicit banners may follow thinking lines captured before the failure.
+    if (EXPLICIT_ERROR_BANNER.test(line)) return lines.slice(i).join("\n").trim();
+    // A generic banner counts only as the first non-empty line, with zero turn tokens.
+    if (firstNonEmpty && line.startsWith("\u26a0")) return turnTokens === 0 ? lines.slice(i).join("\n").trim() : undefined;
+    firstNonEmpty = false;
+  }
+  return undefined;
 }

@@ -43,7 +43,8 @@ export default function finishGuardExtension(pi: ExtensionAPI): void {
   const rememberReply = (message: any) => {
     const text = textOf(message.content);
     replyTokens = usageTokensOf(message.usage);
-    // Thinking or tool calls show that the model ran, so its text is no banner even when the provider reports no usage.
+    // Thinking or tool calls show that the model ran, so a generic zero-usage banner is ignored; explicit API
+    // status-code banners (`⚠ INVALID_ARGUMENT (code 400): ...`) still match in `isProviderErrorBanner`.
     const modelRan = Array.isArray(message.content) && message.content.some((part: any) => part?.type !== "text");
     const failed = isErrorTurn({ lastStopReason: message.stopReason, errorMessage: message.errorMessage, usageTokens: modelRan ? undefined : replyTokens, finalText: text });
     reply = failed ? "failed" : "given";

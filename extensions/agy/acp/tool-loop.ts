@@ -1,6 +1,6 @@
 // The ACP prompt turn outlives individual Pi provider steps. A parked MCP call is handed to the active step as a
 // normal Pi toolCall; the toolResult that Pi appends on the next step is what finally answers that MCP request.
-import type { BridgeCallRequest, BridgeTool, BridgeToolResult, BridgeToolSource } from "./mcp-bridge.ts";
+import { McpClientClosedError, type BridgeCallRequest, type BridgeTool, type BridgeToolResult, type BridgeToolSource } from "./mcp-bridge.ts";
 
 export interface TurnUpdate { sessionUpdate: string; [key: string]: unknown }
 
@@ -8,6 +8,8 @@ export interface ParkedCall extends BridgeCallRequest {
   step: number;
   emitted: boolean;
   answered: boolean;
+  /** The MCP client closed the request before Pi answered it (its own call deadline expired). */
+  dropped: boolean;
   resolve(result: BridgeToolResult): void;
   reject(error: unknown): void;
 }
@@ -26,6 +28,7 @@ export class AcpTurn {
   private readonly pendingCalls: ParkedCall[] = [];
   private callHandler?: (call: ParkedCall) => void;
   private activityHandler?: () => void;
+  private dropHandler?: (call: ParkedCall) => void;
   private readonly listeners = new Set<(update: TurnUpdate) => void>();
   private resolveEnd!: (result: { stopReason?: string; error?: unknown }) => void;
   private readonly end = new Promise<{ stopReason?: string; error?: unknown }>((resolve) => { this.resolveEnd = resolve; });
@@ -37,6 +40,7 @@ export class AcpTurn {
   }
   setCallHandler(handler: (call: ParkedCall) => void | undefined): void { this.callHandler = handler; }
   setActivityHandler(handler: (() => void) | undefined): void { this.activityHandler = handler; }
+  setDropHandler(handler: ((call: ParkedCall) => void) | undefined): void { this.dropHandler = handler; }
   emit(update: TurnUpdate): void {
     this.updates.push(update);
     for (const listener of this.listeners) listener(update);
@@ -51,6 +55,14 @@ export class AcpTurn {
   /** Answer every still-parked MCP request with a tool error, so agy's HTTP client is never left hanging. */
   failCalls(message: string): void {
     for (const call of this.calls.values()) if (!call.answered) call.resolve(toolError(message));
+  }
+  /** Unpark a call whose MCP client left, and let the turn stop waiting for a result it can no longer deliver. */
+  drop(id: string, reason: unknown): void {
+    const call = this.calls.get(id);
+    if (!call || call.answered) return;
+    call.dropped = true;
+    call.reject(reason);
+    this.dropHandler?.(call);
   }
   hasUnansweredCalls(): boolean { return [...this.calls.values()].some((call) => !call.answered); }
   answer(id: string, result: BridgeToolResult): boolean {
@@ -68,11 +80,16 @@ export class AcpToolLoop {
   turn?: AcpTurn;
   private cancelTurn?: () => void;
   private activityHook?: () => void;
+  private dropHook?: (call: ParkedCall) => void;
 
   setCanceller(cancel: () => void): void { this.cancelTurn = cancel; }
   setActivityHook(hook: (() => void) | undefined): void {
     this.activityHook = hook;
     this.turn?.setActivityHandler(hook);
+  }
+  setDropHandler(hook: ((call: ParkedCall) => void) | undefined): void {
+    this.dropHook = hook;
+    this.turn?.setDropHandler(hook);
   }
   setTools(tools: BridgeTool[]): void { this.tools = tools; }
   source(): BridgeToolSource {
@@ -81,6 +98,7 @@ export class AcpToolLoop {
   startTurn(): AcpTurn {
     const turn = new AcpTurn();
     turn.setActivityHandler(this.activityHook);
+    turn.setDropHandler(this.dropHook);
     this.turn = turn;
     return turn;
   }
@@ -104,11 +122,20 @@ export class AcpToolLoop {
         step: turn.step,
         emitted: false,
         answered: false,
+        dropped: false,
         resolve: (result) => { if (call.answered) return; call.answered = true; resolve(result); },
         reject: (error) => { if (call.answered) return; call.answered = true; reject(error); },
       };
-      call.signal.addEventListener("abort", () => call.reject(call.signal.reason ?? new Error("MCP client closed the tool call")), { once: true });
+      const onAbort = () => {
+        const reason = call.signal.reason;
+        // The client gave up on this call: unpark it and let the turn cancel the ACP prompt waiting for its result.
+        if (reason instanceof McpClientClosedError) turn.drop(call.id, reason);
+        else call.reject(reason ?? new Error("MCP client closed the tool call"));
+      };
       turn.calls.set(call.id, call);
+      // An abort that already fired never replays its event, so check before listening.
+      if (call.signal.aborted) { onAbort(); return; }
+      call.signal.addEventListener("abort", onAbort, { once: true });
       turn.onCall(call);
     });
   }

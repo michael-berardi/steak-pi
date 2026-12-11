@@ -134,9 +134,15 @@ export function finishVerdict(opts: {
  * since some providers report zero instead of unknown, wording an agent uses itself ("Failed to ...") is not one either.
  */
 const PROVIDER_BANNER = /^(?:⚠|error:)/i;
+/** Explicit API/gRPC status-code banner (e.g. `⚠ INVALID_ARGUMENT (code 400): ...`): an error whatever the usage. */
+const EXPLICIT_PROVIDER_BANNER = /^⚠\s+[A-Z][A-Z0-9_]{2,}\s*\(code\s+\d+\):/;
 export function isProviderErrorBanner(text: string, usageTokens?: number): boolean {
+  const trimmed = (text ?? "").trim();
+  // Explicit status banners count even when tokens/thinking ran before the failure (usage nonzero or unknown):
+  // thinking before a 400/429/500 banner is not the model delivering an answer.
+  if (EXPLICIT_PROVIDER_BANNER.test(trimmed)) return true;
   if (usageTokens !== 0) return false;
-  return PROVIDER_BANNER.test((text ?? "").trim());
+  return PROVIDER_BANNER.test(trimmed);
 }
 
 /**

@@ -28,7 +28,7 @@ const waitFor = async (cond: () => boolean, ms = 6000) => {
 
 const context = () => normalizeContext({ messages: [user("read the file")], tools: TOOLS as never }) as never;
 const continuation = (assistant: any, results: any[]) => normalizeContext({
-  messages: [{ role: "system" as const, content: "Pi", timestamp: 0, toolsAdded: TOOLS as never }, assistant, ...results],
+  messages: [{ role: "system" as const, content: "Pi", timestamp: 0, toolsAdded: TOOLS as never }, user("read the file"), assistant, ...results],
 }) as never;
 const toolResults = (assistant: any, contents = ["fixture text", "written"]) => assistant.content
   .filter((block: any) => block.type === "toolCall")
@@ -177,6 +177,35 @@ describe("the provider tool loop", () => {
     await reader.read();
     await bridge.close();
     await expect(reader.read()).resolves.toMatchObject({ done: true }).catch(() => { /* a destroyed socket is also a release */ });
+  });
+
+  it("cancels a turn whose MCP client dropped a parked call, then re-prompts a fresh session for the next Pi step", async () => {
+    process.env.FAKE_ACP_SCENARIO = "tool-drop";
+    const signal = new AbortController().signal;
+    const first = await collect(streamAgyAcp(model(), context(), { signal } as never));
+    expect(first.message.stopReason).toBe("toolUse");
+    // The client gave up: the ACP turn is cancelled at once instead of waiting out the idle timeout.
+    await waitFor(() => entries().some((e) => e.event === "cancel"));
+    process.env.FAKE_ACP_SCENARIO = "success";
+    const second = await collect(streamAgyAcp(model(), continuation(first.message, toolResults(first.message)), { signal } as never));
+    expect(second.message.errorMessage).toBeUndefined();
+    expect(second.message.stopReason).toBe("stop");
+    expect(entries().filter((e) => e.event === "session/new")).toHaveLength(2);
+    const prompts = entries().filter((e) => e.event === "prompt").map((e) => e.params.prompt[0].text);
+    // The work Pi already did is replayed into the fresh session instead of being lost with the dropped call.
+    expect(prompts.at(-1)).toContain("fixture text");
+  });
+
+  it("names a dropped MCP call when the step that waits for it is cancelled", async () => {
+    process.env.FAKE_ACP_SCENARIO = "tool-drop-late";
+    const signal = new AbortController().signal;
+    const first = await collect(streamAgyAcp(model(), context(), { signal } as never));
+    expect(first.message.stopReason).toBe("toolUse");
+    // The drop lands while the next step is already waiting on the ACP prompt.
+    const second = await collect(streamAgyAcp(model(), continuation(first.message, toolResults(first.message)), { signal } as never));
+    expect(second.message.stopReason).toBe("error");
+    expect(second.message.errorMessage).toContain("MCP client closed the tool call");
+    expect(second.message.errorMessage).not.toBe("ACP turn cancelled");
   });
 
   it("resets a live session while a call is parked: the call gets an error and the next turn creates a fresh session", async () => {

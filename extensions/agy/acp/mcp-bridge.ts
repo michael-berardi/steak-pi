@@ -28,6 +28,14 @@ export interface McpBridge {
   close(): Promise<void>;
 }
 
+/** The MCP client closed the HTTP request of a parked `tools/call` (e.g. its own call deadline expired). */
+export class McpClientClosedError extends Error {
+  constructor(message = "MCP client closed the tool call") {
+    super(message);
+    this.name = "McpClientClosedError";
+  }
+}
+
 const PREFIX = "pi_";
 const MAX_BODY = 1_048_576;
 const KEEPALIVE_MS = 15_000;
@@ -275,10 +283,25 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
             const name = String(request.params?.name ?? "");
             if (!name.startsWith(PREFIX)) { json(res, 200, { jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "unknown tool" } }); return; }
             const real = name.slice(PREFIX.length);
+            // A client that timed out on a slow call closes the socket while the call is still being prepared or
+            // parked. Watch for that from the start: `close` fires once, so a listener attached after it (as when it
+            // was attached only once the SSE response existed) would never cancel the call and the tool loop would
+            // wait for a result that can no longer be delivered.
+            const controller = new AbortController();
+            let keepAlive: ReturnType<typeof setInterval> | undefined;
+            const onClose = () => {
+              if (keepAlive) { clearInterval(keepAlive); keepAlive = undefined; }
+              if (res.writableEnded) return;
+              if (!controller.signal.aborted) controller.abort(new McpClientClosedError());
+            };
+            // A write to a socket the client already destroyed reports an error event, not an exception.
+            res.on("error", () => { /* the client is gone; there is nobody to report it to */ });
+            if (res.destroyed || res.socket?.destroyed) onClose();
+            else res.once("close", onClose);
             const allowed = await source.list();
             if (!allowed.some((tool) => tool.name === real)) { json(res, 200, { jsonrpc: "2.0", id: request.id, error: { code: -32602, message: `unknown tool ${name}` } }); return; }
+            if (controller.signal.aborted) { res.destroy(); return; }
             const args = (request.params?.arguments && typeof request.params.arguments === "object" && !Array.isArray(request.params.arguments)) ? request.params.arguments as Record<string, unknown> : {};
-            const controller = new AbortController();
             const progressToken = request.params?._meta?.progressToken;
             let parked: Promise<BridgeToolResult>;
             try {
@@ -287,24 +310,6 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
               json(res, 200, { jsonrpc: "2.0", id: request.id, error: { code: -32000, message: messageOf(error) } });
               return;
             }
-            // SSE, not a buffered JSON response: headers now, keepalives while parked, result when Pi is done.
-            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive" });
-            res.flushHeaders();
-            open.add(res);
-            let ticks = 0;
-            const keepAlive = setInterval(() => {
-              if (res.writableEnded || res.destroyed) return;
-              ticks++;
-              try {
-                res.write(": keepalive\n\n");
-                if (typeof progressToken === "string" || typeof progressToken === "number") {
-                  sse(res, { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken, progress: ticks, message: "Pi is running the tool" } });
-                }
-              } catch { clearInterval(keepAlive); }
-            }, keepAliveMs);
-            keepAlive.unref?.();
-            const onClose = () => { clearInterval(keepAlive); if (!controller.signal.aborted) controller.abort(); };
-            res.once("close", onClose);
             void parked.then(
               (outcome) => sse(res, { jsonrpc: "2.0", id: request.id, result: {
                 content: outcome.content.map((part) => part.type === "image"
@@ -314,11 +319,29 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
               } }),
               (error) => sse(res, { jsonrpc: "2.0", id: request.id, error: { code: -32000, message: messageOf(error) } }),
             ).finally(() => {
-              clearInterval(keepAlive);
+              if (keepAlive) clearInterval(keepAlive);
               open.delete(res);
               res.off("close", onClose);
               if (!res.writableEnded && !res.destroyed) res.end();
             });
+            // The client left while the call was being prepared: the abort already unparked it.
+            if (controller.signal.aborted || res.destroyed) { res.destroy(); return; }
+            // SSE, not a buffered JSON response: headers now, keepalives while parked, result when Pi is done.
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive" });
+            res.flushHeaders();
+            open.add(res);
+            let ticks = 0;
+            keepAlive = setInterval(() => {
+              if (res.writableEnded || res.destroyed) { clearInterval(keepAlive); keepAlive = undefined; return; }
+              ticks++;
+              try {
+                res.write(": keepalive\n\n");
+                if (typeof progressToken === "string" || typeof progressToken === "number") {
+                  sse(res, { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken, progress: ticks, message: "Pi is running the tool" } });
+                }
+              } catch { clearInterval(keepAlive); keepAlive = undefined; }
+            }, keepAliveMs);
+            keepAlive.unref?.();
             return;
           }
           default:
