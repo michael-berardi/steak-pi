@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.50.7 (2026-12-11)
+
+Third-pass review fixes.
+
+- **A free route's exemption is harness-aware, and its zero-price proof binds every endpoint level (`src/model-route-policy.ts`, `src/raw-model-cost.ts`).** A temporary free route is exempt from paid-route approval only on the Pi harness whose wire enforces the zero price; a proven free route compares the model's endpoint with the raw entry's model or provider endpoint. A malformed lease file is skipped like an inactive one for a chain step.
+- **Free-tier ordering and evidence stay honest (`src/subagents/route-ranking.ts`, `src/subagents/model-selection.ts`).** Free rows are ordered at a nominal cost so pass rate and the Thompson draw decide among them even when every cost is zero; a recorded zero cost counts as free only with an operator prior that asserts it; a due route kept as failover is no longer also listed as held out.
+- **The plan-only paid predicate and the dispatch cause line treat a proven free route as free (`extensions/ultraterm-subagents.ts`).** A plan-only project is never refused a proven free route, and a class step skipped for an inactive temporary lease says so in its cause.
+
+Tests: endpoint mismatch (model and provider level), temporary-lease skip, the request gate, per-tier quality gating, free-first no-evidence order, two free routes, due-route failover, and ranking through the dispatch resolver.
+
 ## 0.50.6 (2026-12-11)
 
 Review fixes for 0.50.5.

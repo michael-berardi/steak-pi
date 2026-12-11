@@ -21,6 +21,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { rawModelHasZeroCostRow } from "./raw-model-cost.ts";
 
 export const ROUTING_CONFIG_ENV = "STEAK_PI_ROUTING_CONFIG";
 export const PAID_ROUTES_ENV = "STEAK_PI_PAID_ROUTES";
@@ -800,15 +801,19 @@ export function isListedFreeRoute(provider: string, id: string): boolean {
 }
 
 /** Free-route metadata for one configured chain entry, from `freeRoutes`: a profile id resolves to its model and a
- * `steak-dsh/` entry to its inner route. True when the operator listed it; undefined otherwise, because a caller that
- * cannot price the route must not call it paid (it falls back to zero-cost evidence). Never a model name. */
+ * `steak-dsh/` entry to its inner route. True when the operator listed it AND its raw models.json row types every price
+ * as 0; undefined otherwise, because a caller that cannot price the route must not call it paid (it falls back to a
+ * zero-cost prior). Never a model name. */
 export function isListedFreeEntry(entry: string): true | undefined {
   const config = routingConfigOrEmpty();
   const profile = (config.workerProfiles ?? []).find((item) => item.id === entry || (!entry.includes("/") && item.id === `steak-pi/${entry}`));
-  const route = profile?.model ?? (entry.startsWith(DSH_ROUTE_PREFIX) ? entry.slice(DSH_ROUTE_PREFIX.length) : entry);
+  const named = profile?.model ?? entry;
+  const route = named.startsWith(DSH_ROUTE_PREFIX) ? named.slice(DSH_ROUTE_PREFIX.length) : named;
   const slash = route.indexOf("/");
   if (slash < 1 || slash === route.length - 1) return undefined;
-  return config.freeRoutes?.some((item) => item.route === route) === true ? true : undefined;
+  if (config.freeRoutes?.some((item) => item.route === route) !== true) return undefined;
+  // The listing is the gate, and the raw row must type every price as 0 (the same proof the launch check needs).
+  return rawModelHasZeroCostRow(route.slice(0, slash), route.slice(slash + 1)) ? true : undefined;
 }
 
 /** Operator-chosen display label for a route, falling back to the route itself. */

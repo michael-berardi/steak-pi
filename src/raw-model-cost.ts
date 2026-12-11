@@ -21,9 +21,10 @@ function readModelsJson(path: string): unknown {
   return config;
 }
 
-/** The baseUrl the operator's raw models.json entry for exactly this provider/model declares, or undefined when it has
- * none (a provider-level endpoint) or the file cannot be read. Used to bind a free-price exemption to the endpoint the
- * entry describes, so a listed id cannot point at another (paid) endpoint. */
+/** The baseUrl Pi resolves for exactly this provider/model from the operator's raw models.json: the model entry's own
+ * `baseUrl`, else its provider entry's. Undefined when neither declares one (then there is nothing to bind to) or the
+ * file cannot be read. Used to bind a free-price exemption to the endpoint the entry describes, so a listed id cannot
+ * point at another (paid) endpoint. */
 export function rawModelBaseUrl(provider: string, id: string): string | undefined {
   try {
     const config = readModelsJson(rawModelsPath());
@@ -32,7 +33,8 @@ export function rawModelBaseUrl(provider: string, id: string): string | undefine
     if (!isRecord(entry) || !Array.isArray(entry.models)) return undefined;
     const matches = entry.models.filter((model): model is Record<string, unknown> => isRecord(model) && model.id === id);
     if (matches.length !== 1) return undefined;
-    const baseUrl = matches[0]!.baseUrl;
+    // Pi resolves a model's endpoint as its own baseUrl, else the provider entry's.
+    const baseUrl = matches[0]!.baseUrl ?? entry.baseUrl;
     return typeof baseUrl === "string" && baseUrl ? baseUrl : undefined;
   } catch { return undefined; }
 }

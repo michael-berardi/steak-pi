@@ -451,8 +451,9 @@ result**:
   than the expected best, so a weaker route's estimate keeps tracking model and provider changes. The route that
   would have won is the failover behind it.
 - **Free routes come first.** A candidate is free when its route metadata says so (the `freeRoutes` listing, an
-  active temporary free route) or, without that metadata, when its expected cost is zero with a prior or an observed
-  pass behind it; the ranker never decides that from a model or provider name.
+  active temporary free route) or, without that metadata, when a prior asserts a zero expected cost; a recorded zero
+  cost alone is not proof (an uncosted attempt records 0). The ranker never decides that from a model or provider
+  name.
   Every healthy free route ranks ahead of every paid one, and the pick (re-probe, exploit, Thompson draw or
   exploration) comes from the paid tier only when no free route can be picked: all of them held out, cooling,
   unhealthy or refused. Evidence still orders routes inside a tier, and the quality gate compares peers of the same

@@ -6,10 +6,10 @@ import { assertActiveModelIdentity, assertActiveModelSelector, isRetiredRoute, r
 import type { TaskClassRanking } from "../model-route-policy.ts";
 import { NoChainRouteError, assertModelRoute, assertSubscriptionRequest, selectChainedWorkerStep, selectWorkerModel, selectWorkerThinking,
   workerChainFor, type ChainOptions, type WorkerRouteStep } from "../model-route-policy.ts";
-import { routingConfig, routingConfigOrEmpty, routingConfigPath, isListedFreeRoute, routeKey } from "../routing-config.ts";
+import { routingConfig, routingConfigOrEmpty, routingConfigPath, routeKey } from "../routing-config.ts";
 import { harnessOf, type DispatchInput, type HarnessId, type ModelSelection, type SubagentTaskInput } from "./types.ts";
 import { activeTemporaryWorkerRoute, assertTemporaryFreeRequest, isTemporaryFreeModel, PREFERRED_FREE_PROFILE } from "../temporary-free-route.ts";
-import { hasExplicitZeroPrice } from "./provider-quota.ts";
+import { hasExplicitZeroPrice, isProvenFreeRoute } from "./provider-quota.ts";
 import { isDshRoute } from "./dsh-routes.ts";
 import { CLAUDE_CODE_ROUTES, admitClaudeCodeRoute, claudeCodeModelName, claudeCodeRouteModel, claudeCodeRouteOfProfile, claudeCodeServableModel } from "./claude-code-models.ts";
 export { retiredRouteError } from "../retired-model-selection.ts";
@@ -172,11 +172,14 @@ function route(model: Model): string { return `${model.provider}/${model.id}`; }
 
 /** Free-route metadata for ranking only: the operator listed the route as free and the registry price is explicitly
  * zero, or it is a temporary free route (zero-price by its wire guard). Never a model name. */
-function isFreeWorkerModel(model: Model, temporaryRoute: string | undefined, harness: HarnessId | undefined): boolean {
-  if (isListedFreeRoute(model.provider, model.id) && hasExplicitZeroPrice(model)) return true;
+function isFreeWorkerModel(model: Model, temporaryRoute: string | undefined, harness: HarnessId | undefined): true | undefined {
+  // A proven free route: operator-listed, explicitly zero registry price and an all-zero raw models.json row.
+  if (isProvenFreeRoute(model)) return true;
   // A temporary free route is free only while the operator's temporary route names exactly it, and never on the
   // steak-dsh harness, whose wire carries no zero-price guard.
-  return harness !== "steak-dsh" && temporaryRoute === route(model) && hasExplicitZeroPrice(model);
+  if (harness !== "steak-dsh" && temporaryRoute === route(model) && hasExplicitZeroPrice(model)) return true;
+  // Unknown, not paid: the ranker then falls back to zero-cost evidence.
+  return undefined;
 }
 
 /**

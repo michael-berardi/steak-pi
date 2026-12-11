@@ -32,8 +32,6 @@ class CliError extends Error {}
 const HARNESS_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const fail = (message: string): never => { throw new CliError(message); };
 
-
-
 function number(value: string | undefined, name: string): number | undefined {
   if (value === undefined) return undefined;
   const parsed = Number(value);

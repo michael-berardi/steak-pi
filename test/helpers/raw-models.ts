@@ -8,14 +8,19 @@ let dir: string | undefined;
 let previous: string | undefined;
 export const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 
-/** Write models.json with these custom models (an entry without `cost` models a model defined with no price). */
-export function writeRawModels(models: readonly { provider: string; id: string; cost?: unknown }[]): void {
+/** Write models.json with these custom models (an entry without `cost` models a model defined with no price; an
+ * entry's `baseUrl` or its provider's `providerBaseUrl` models the endpoint Pi would resolve). */
+export function writeRawModels(models: readonly { provider: string; id: string; cost?: unknown; baseUrl?: string; providerBaseUrl?: string }[]): void {
   clearRawModels();
   dir = mkdtempSync(join(tmpdir(), "steak-raw-models-"));
   previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
-  const providers: Record<string, { models: unknown[] }> = {};
-  for (const model of models) (providers[model.provider] ??= { models: [] }).models.push({ id: model.id, ...(model.cost !== undefined ? { cost: model.cost } : {}) });
+  const providers: Record<string, { models: unknown[]; baseUrl?: string }> = {};
+  for (const model of models) {
+    const entry = (providers[model.provider] ??= { models: [] });
+    if (model.providerBaseUrl !== undefined) entry.baseUrl = model.providerBaseUrl;
+    entry.models.push({ id: model.id, ...(model.cost !== undefined ? { cost: model.cost } : {}), ...(model.baseUrl !== undefined ? { baseUrl: model.baseUrl } : {}) });
+  }
   writeFileSync(join(dir, "models.json"), JSON.stringify({ providers }));
 }
 

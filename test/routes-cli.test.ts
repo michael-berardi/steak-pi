@@ -7,10 +7,11 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { runRoutesCli } from "../src/routes-cli.ts";
 import { RouteEvidenceStore } from "../src/subagents/route-evidence.ts";
+import { clearRawModels, writeRawModels, ZERO_COST } from "./helpers/raw-models.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "steak-pi-routes-cli-"));
 let files = 0;
-afterEach(() => { vi.unstubAllEnvs(); });
+afterEach(() => { vi.unstubAllEnvs(); clearRawModels(); });
 afterAll(() => { rmSync(dir, { recursive: true, force: true }); });
 
 const PANE_A = "harness-a/profile-x";
@@ -56,6 +57,22 @@ describe("rank", () => {
     expect(body.decision.estimates.find((item: { entry: string }) => item.entry === PANE_A).status).toBe("gated");
     expect(body.decision.estimates.map((item: { entry: string }) => item.entry)).not.toContain(PANE_C);
     expect(body.why).toMatch(/on harness harness-b/);
+  });
+  it("treats listed zero-price routes as free even when several are listed", () => {
+    const file = join(dir, `routing-${++files}.json`);
+    writeFileSync(file, JSON.stringify({
+      freeRoutes: [
+        { route: PANE_A, source: "synthetic", evidence: "synthetic" },
+        { route: PANE_B, source: "synthetic", evidence: "synthetic" },
+      ],
+      taskClasses: { "class-q": { chain: [PANE_A, PANE_B, PANE_C], requiresTestGate: false, explore: 0,
+        priors: { [PANE_C]: { pass: 40, n: 40, costUsd: 0.0005, seconds: 30 } } } },
+    }));
+    vi.stubEnv("STEAK_PI_ROUTING_CONFIG", file);
+    writeRawModels([{ provider: "harness-a", id: "profile-x", cost: ZERO_COST }, { provider: "harness-b", id: "profile-x", cost: ZERO_COST }]);
+    const body = JSON.parse(cli(["rank", "--class", "class-q", "--json"], newStore()).out);
+    // The paid entry has a strong prior, but both free entries still lead.
+    expect(body.order.slice(0, 2).sort()).toEqual([PANE_A, PANE_B]);
   });
   it("writes the re-probe marker only when the caller commits to launching the pick (--no-probe-marker)", () => {
     // Opus review run-0fc250e1 finding 4: rank wrote the marker even when the caller did not launch the pick.

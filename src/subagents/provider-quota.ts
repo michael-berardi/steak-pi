@@ -307,7 +307,8 @@ export function isProvenFreeModel(model: { provider?: string; id?: string; cost?
 }
 
 /** {@link isProvenFreeModel} bound to the endpoint the operator's raw entry describes: a listed id pointed at another
- * (paid) endpoint is not free. A provider-level baseUrl (the entry has none) keeps the registry's. */
+ * (paid) endpoint is not free. When the raw entry and its provider declare no baseUrl there is nothing to bind to, so
+ * the registry's endpoint stands. */
 export function isProvenFreeRoute(model: { provider?: string; id?: string; cost?: unknown; baseUrl?: string } | undefined): boolean {
   if (!isProvenFreeModel(model) || typeof model?.provider !== "string" || typeof model.id !== "string") return false;
   const raw = rawModelBaseUrl(model.provider, model.id);

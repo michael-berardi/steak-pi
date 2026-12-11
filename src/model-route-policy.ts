@@ -3,7 +3,7 @@ import type { RankCandidate } from "./subagents/route-ranking.ts";
 import { withCatalogExtras } from "./catalog-extras.ts";
 import { isContentFilterRefusal } from "./content-filter-refusal.ts";
 import type { ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { temporaryRouteForRegistration, ensureTemporaryFreeMetadata, FREE_PROVIDER, assertTemporaryFreeRequest, isTemporaryFreeModel, preferredFreeMetadata, selectPreferredFreePhysical, temporaryFreeOptions, withTemporaryFreeCatalog, TemporaryFreeRouteRequestError, TemporaryFreeRouteUnavailableError } from "./temporary-free-route.ts";
+import { temporaryRouteForRegistration, ensureTemporaryFreeMetadata, FREE_PROVIDER, assertTemporaryFreeRequest, isTemporaryFreeModel, preferredFreeMetadata, selectPreferredFreePhysical, temporaryFreeOptions, withTemporaryFreeCatalog, TemporaryFreeRouteConfigError, TemporaryFreeRouteRequestError, TemporaryFreeRouteUnavailableError } from "./temporary-free-route.ts";
 import { createAllowlistApproval, findPaidRoute } from "./explicit-paid-route.ts";
 import { curatedPickerScope } from "./harness-profiles.ts";
 import { curatedPickerModels, sharedPickerModels } from "./model-visibility.ts";
@@ -197,7 +197,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
         await ensureTemporaryFreeMetadata(model.id); assertTemporaryFreeRequest(model); return false;
       }, async () => undefined, () => provider.stream(model, context, temporaryFreeOptions(model, options)), options?.signal, () => true);
       const inner = metering && !isSubscriptionOrLocalRoute(model, false)
-        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.stream(model, context, options), options?.signal, () => approval?.(model) === true || isAdmittedFreeRoute(model), () => approvalRefusal(approval, model))
+        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.stream(model, context, options), options?.signal, () => approval?.(model) === true || isProvenFreeRoute(model), () => approvalRefusal(approval, model))
         : provider.stream(model, context, options);
       return chain ? withPreOutputChainFallback(inner as unknown as NativeStream, model, options?.signal, chain,
         (target) => chainRouteStream(chain, target, options, (provider, target) => provider.stream(target, context, options))) : inner;
@@ -208,7 +208,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
         await ensureTemporaryFreeMetadata(model.id); assertTemporaryFreeRequest(model); return false;
       }, async () => undefined, () => provider.streamSimple(model, context, temporaryFreeOptions(model, options)), options?.signal, () => true);
       const inner = metering && !isSubscriptionOrLocalRoute(model, false)
-        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.streamSimple(model, context, options), options?.signal, () => approval?.(model) === true || isAdmittedFreeRoute(model), () => approvalRefusal(approval, model))
+        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.streamSimple(model, context, options), options?.signal, () => approval?.(model) === true || isProvenFreeRoute(model), () => approvalRefusal(approval, model))
         : provider.streamSimple(model, context, options);
       return chain ? withPreOutputChainFallback(inner, model, options?.signal, chain,
         (target) => chainRouteStream(chain, target, options, (provider, target) => provider.streamSimple(target, context, options))) : inner;
@@ -217,7 +217,7 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
       check(model);
       if (isTemporaryFreeModel(model)) throw new TemporaryFreeRouteRequestError("Temporary free route denied: deferred requests are unsupported.");
       if (metering && !isSubscriptionOrLocalRoute(model, false)) {
-        return gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.fetchDeferred!(model, handle, options), options?.signal, () => approval?.(model) === true || isAdmittedFreeRoute(model), () => approvalRefusal(approval, model));
+        return gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.fetchDeferred!(model, handle, options), options?.signal, () => approval?.(model) === true || isProvenFreeRoute(model), () => approvalRefusal(approval, model));
       }
       return provider.fetchDeferred!(model, handle, options);
     }) as NonNullable<Provider["fetchDeferred"]> } : {}),
@@ -511,11 +511,10 @@ export type ChainOptions = {
  * flag, and it is re-read on every call so revocation takes effect immediately. */
 export const AUTOMATIC_CHAIN_APPROVAL: PaidApproval = createAllowlistApproval();
 
-/** A free route needs no paid-route approval: the operator listed it in `freeRoutes`, its registry price is
- * explicitly zero and its raw models.json row types every price as 0. A temporary free route is zero-price by its
- * own wire guard. This is route metadata, never a model name, and it is not billing authorization either way. */
-function isAdmittedFreeRoute(model: Model): boolean {
-  return isProvenFreeRoute(model) || (isTemporaryFreeModel(model) && hasExplicitZeroPrice(model));
+/** The free admission for one chain step: a proven free route, or a temporary free route on the Pi harness whose
+ * wire enforces the zero price (a separate CLI harness, steak-dsh, has no such guard, so only proof is exempt there). */
+export function isAdmittedFreeStep(model: Model, step: { harness?: string }): boolean {
+  return isProvenFreeRoute(model) || (step.harness !== "steak-dsh" && isTemporaryFreeModel(model) && hasExplicitZeroPrice(model));
 }
 
 /** Exact, authenticated, capability-matching, spendable chain route. A harness-qualified
@@ -529,12 +528,13 @@ function eligibleChainRoute(registry: ChainRegistry, step: WorkerRouteStep, requ
   if (!capable) return undefined;
   if (typeof registry.getProvider(model.provider)?.streamSimple !== "function") return undefined;
   if (!registry.hasConfiguredAuth(model)) return undefined;
-  // A temporary free step is admitted only while the operator's temporary route is active for exactly it: without
-  // that lease there is no zero-price wire guard, so the step is skipped (never admitted, never a dispatch failure).
-  if (isTemporaryFreeModel(model)) {
+  // On the Pi harness a temporary free step is admitted only while the operator's temporary route is active for
+  // exactly it: without that lease there is no zero-price wire guard, so this step is skipped.
+  if (isTemporaryFreeModel(model) && step.harness !== "steak-dsh") {
     try { assertTemporaryFreeRequest(model, undefined, undefined, false); }
     catch (error) {
-      if (error instanceof TemporaryFreeRouteUnavailableError || error instanceof TemporaryFreeRouteRequestError) return undefined;
+      // Inactive, mismatched or malformed lease: unlaunchable now, and the next step serves (never a dispatch failure).
+      if (error instanceof TemporaryFreeRouteUnavailableError || error instanceof TemporaryFreeRouteRequestError || error instanceof TemporaryFreeRouteConfigError) return undefined;
       throw error;
     }
   }
@@ -566,7 +566,7 @@ function eligibleChainRoute(registry: ChainRegistry, step: WorkerRouteStep, requ
   // being a separate picker choice.
   const catalog = registry.getAll?.() ?? registry.getAvailable();
   if (!catalog.some((candidate) => candidate.provider === model.provider && candidate.id === model.id)) return undefined;
-  if (!isSubscriptionOrLocalRoute(model, registry.isUsingOAuth(model)) && !isAdmittedFreeRoute(model)) {
+  if (!isSubscriptionOrLocalRoute(model, registry.isUsingOAuth(model)) && !isAdmittedFreeStep(model, step)) {
     if (!findPaidRoute(model) || !approve(model)) return undefined;
   }
   return model;

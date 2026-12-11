@@ -26,7 +26,7 @@ import { assertKnownClaudeAccount, resolveClaudeAccount } from "../src/subagents
 import { assertActiveModelSelector } from "../src/retired-model-selection.ts";
 import { loadWorkerProfiles, resolveWorkerSelection, resolveClaudeCodeSelection, assertClaudeCodeImageAdmission, admitClaudeCodeRoute, claudeCodeModelName, claudeCodeRouteModel, claudeCodeRouteOfProfile, claudeFallbackTier, defaultClaudeCodeRoute, isClaudeCodeEffort, resolveClaudeCodeEffortDetail, CLAUDE_CODE_EFFORTS, CLAUDE_CODE_ROUTES, type ClaudeFallbackTier, type ResolvedClaudeCodeEffort, type WorkerProfile } from "../src/subagents/model-selection.ts";
 import { admitClaudeApiRoute, claudeApiConcurrency, claudeApiModelOf, CLAUDE_API_ROUTES, formatClaudeApiReceipt, isClaudeApiRoute, resolveClaudeApiSelection, stampClaudeApiRun } from "../src/subagents/claude-api-route.ts";
-import { AUTOMATIC_CHAIN_APPROVAL, NoChainRouteError, defaultWorkerChain, dshStepBlockReason, isDefaultChainExhausted, onlyWhenSkipReason, type ChainOptions, type TaskClassStep, type TaskClassWalk, type WorkerRouteStep } from "../src/model-route-policy.ts";
+import { AUTOMATIC_CHAIN_APPROVAL, NoChainRouteError, defaultWorkerChain, dshStepBlockReason, isAdmittedFreeStep, isDefaultChainExhausted, onlyWhenSkipReason, type ChainOptions, type TaskClassStep, type TaskClassWalk, type WorkerRouteStep } from "../src/model-route-policy.ts";
 import { admitDshRoute, dshEffortOf, dshRouteModel, dshRouteOf, dshRouteShapeRefusal, resolveDshEffort } from "../src/subagents/dsh-routes.ts";
 import { analyzeWaveClasses, applyInferredTaskClasses, configuredTaskClass, ignoredTaskClass, resolveTaskClassWalk, type WaveTaskClass } from "../src/subagents/task-class.ts";
 import { RouteEvidenceStore, routeEvidencePath, recordSettledTask } from "../src/subagents/route-evidence.ts";
@@ -736,7 +736,7 @@ async function resolveImplicitWorkerRoute(
   const classStepCause = (entry: TaskClassStep): string =>
     entry.blocked ?? policyBlock(entry.step) ?? tierBlock(quota, entry.step)
       ?? dshStepBlockReason(ctx.modelRegistry, entry.step, automaticChainOptions(dependencies))
-      ?? "not launchable in this session (not authenticated, not in the dispatch catalog, or a reviewed paid route that is not approved in ~/.pi/agent/paid-routes.json)";
+      ?? "not launchable in this session (not authenticated, not in the dispatch catalog, a reviewed paid route that is not approved in ~/.pi/agent/paid-routes.json, or a temporary free route with no active lease)";
   const classStepName = (entry: TaskClassStep): string => entry.profile ? entry.entry : routeStepLabel(entry.step);
   /** The receipt for the wave's class: which step served it, or why none did. */
   const withClass = (route: ImplicitWorkerRoute): ImplicitWorkerRoute => {
@@ -869,7 +869,7 @@ function paidStepPredicate(ctx: ExtensionContext): (step: WorkerRouteStep) => bo
     try {
       const registry = ctx.modelRegistry;
       const model = (registry.getAll?.() ?? registry.getAvailable()).find((candidate) => candidate.provider === step.provider && candidate.id === step.id);
-      return model !== undefined && !isSubscriptionOrLocalRoute(model, registry.isUsingOAuth(model));
+      return model !== undefined && !isSubscriptionOrLocalRoute(model, registry.isUsingOAuth(model)) && !isAdmittedFreeStep(model, step);
     } catch { return false; }
   };
 }

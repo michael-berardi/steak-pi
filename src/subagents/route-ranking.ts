@@ -14,8 +14,8 @@
  * again by a pass. With neither priors nor evidence the configured chain order stands.
  *
  * Free routes come first. A candidate is free when the caller's route metadata says so (the operator's free-route
- * listing, a temporary free route) or when its expected cost is exactly zero; the ranker never reads that from a model
- * name. Every healthy free route ranks ahead of every paid one, and the pick (re-probe, exploit, Thompson draw or
+ * listing, a temporary free route) or when a prior asserts a zero expected cost; the ranker never reads that from a
+ * model or provider name. Every healthy free route ranks ahead of every paid one, and the pick (re-probe, exploit, Thompson draw or
  * exploration) comes from the paid tier only when no free route can be picked: all of them held out, cooling,
  * unhealthy or refused. Evidence still orders routes inside a tier, and the quality gate only compares peers of the
  * same tier, so a paid route's prior can never hold out a free route that has no evidence yet.
@@ -55,6 +55,12 @@ export const GATED_BACKOFF_MAX_DOUBLINGS = 6;
 export const FLOOR_MIN_SAMPLES = 5;
 /** A Thompson draw is never allowed to make a route look free. */
 const MIN_P = 0.01;
+
+/** A zero expected cost is free only when an operator prior asserts it: a recorded zero proves nothing (an uncosted
+ * attempt, or a failure before output, records cost 0). */
+function freeByPrior(stats: RouteStats, prior: RoutePrior | undefined): boolean {
+  return stats.costUsd === 0 && (prior?.n ?? 0) > 0 && prior?.costUsd === 0;
+}
 
 export function settingsOf(config: Pick<TaskClassConfig, "timeWeight" | "minPassRate" | "explore" | "demoteAfter" | "window" | "cooldownMinutes" | "qualityGate" | "selfReportWeight" | "priors">): RankSettings {
   return {
@@ -291,18 +297,17 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
   const secondsOf = (row: (typeof rows)[number]) => row.stats.seconds ?? poolSeconds;
   const scoreAt = (row: (typeof rows)[number], p: number) => (costOf(row) + settings.timeWeight * secondsOf(row)) / Math.max(p, MIN_P);
   const meanScore = (row: (typeof rows)[number]) => scoreAt(row, row.stats.passRate ?? 0.5);
+  // A route is free when the caller's route metadata says so; without that metadata, only a prior that asserts a
+  // zero cost makes it free (a recorded zero is not proof: an uncosted attempt, or a failure before output, records
+  // cost 0). Never from a model or provider name.
+  const isFree = (row: (typeof rows)[number]) => row.free ?? freeByPrior(row.stats, settings.priors[row.entry]);
   // A zero cost would make every route score 0 at timeWeight 0, so pass rate could never order them and a Thompson
-  // draw would always tie. A nominal cost only for ordering keeps 1/p (and time) decisive; the reported estimates
-  // keep the real zero.
+  // draw would always tie. Free rows are ordered at a nominal cost (their premise is that money does not separate
+  // them), which keeps 1/p and time decisive; the reported estimates keep the real zero.
   const NOMINAL_ZERO_COST = 1e-6;
-  const orderCost = (row: (typeof rows)[number]) => { const cost = costOf(row); return cost === 0 ? NOMINAL_ZERO_COST : cost; };
+  const orderCost = (row: (typeof rows)[number]) => { const cost = isFree(row) ? 0 : costOf(row); return cost === 0 ? NOMINAL_ZERO_COST : cost; };
   const orderScoreAt = (row: (typeof rows)[number], p: number) => (orderCost(row) + settings.timeWeight * secondsOf(row)) / Math.max(p, MIN_P);
   const orderScore = (row: (typeof rows)[number]) => orderScoreAt(row, row.stats.passRate ?? 0.5);
-
-  // A route is free when the caller's route metadata says so; without that metadata, a route with a zero expected
-  // cost is free only when something supports the zero: a prior, or at least one observed pass (a paid route's
-  // pre-output failures record no cost, so failures alone prove nothing). Never from a model or provider name.
-  const isFree = (row: (typeof rows)[number]) => row.free ?? (row.stats.costUsd === 0 && (row.stats.pass > 0 || row.stats.priorN > 0));
   const healthy = rows.filter((row) => row.health.state === "healthy");
   // Peers only: the quality gate judges free routes against free routes and paid against paid, so a paid route's
   // prior can never hold out a free route that has no evidence yet.
@@ -397,7 +402,7 @@ export function rankClassRoutes(taskClass: string, candidates: readonly RankCand
   const estimates = rows.map((row) => estimate(row, draws.has(row.entry) ? { sampledPassRate: round(draws.get(row.entry)!, 4)! } : {}));
   return {
     order,
-    excluded: [...excluded, ...unpickedDue.map((row) => ({ entry: row.entry, cause: `${causeOf(row)}; its re-probe waits behind the leading routes` }))],
+    excluded,
     decision: {
       mode: probe ? "probe" : leader ? mode : "exploit", winner: leader?.entry ?? "", ...harnessOf(leader?.entry),
       explored: probe !== undefined || (leader !== undefined && best !== undefined && leader.entry !== best.entry),
@@ -436,8 +441,8 @@ export interface RouteReportRow {
 export interface ClassReport { taskClass: string; settings: Omit<RankSettings, "priors">; routes: RouteReportRow[] }
 
 /** The read-only per-class estimate table the hub prints: no draws, no exploration, just the store. `freeOf` is the
- * caller's route metadata for the free tier (undefined when it cannot tell); without it a zero cost with a prior or
- * an observed pass counts as free, exactly as the ranker judges it. */
+ * caller's route metadata for the free tier (undefined when it cannot tell); without it a zero cost with an operator
+ * prior that asserts it counts as free, exactly as the ranker judges it. */
 export function classReport(taskClass: string, entries: readonly string[], settings: RankSettings, view: EvidenceView, now: number, freeOf?: (entry: string) => boolean | undefined): ClassReport {
   const classTasks = view.tasks.filter((task) => task.taskClass === taskClass);
   const configuredSet = new Set(entries);
@@ -451,7 +456,7 @@ export function classReport(taskClass: string, entries: readonly string[], setti
     const harnesses = [...new Set(tasks.flatMap((task) => task.harness === undefined ? [] : [task.harness]).reverse())].reverse();
     return { entry, harnesses, stats: routeStats(tasks, settings.priors[entry], settings.selfReportWeight), health: routeHealth(tasks, probes, settings, now) };
   });
-  const isFreeRow = (row: (typeof rows)[number]) => freeOf?.(row.entry) ?? (row.stats.costUsd === 0 && (row.stats.pass > 0 || row.stats.priorN > 0));
+  const isFreeRow = (row: (typeof rows)[number]) => freeOf?.(row.entry) ?? freeByPrior(row.stats, settings.priors[row.entry]);
   const gate = new Map<string, string>();
   const healthyRows = rows.filter((row) => row.health.state === "healthy");
   for (const tier of [healthyRows.filter(isFreeRow), healthyRows.filter((row) => !isFreeRow(row))]) for (const [entry, cause] of qualityGateOf(tier, settings)) gate.set(entry, cause);

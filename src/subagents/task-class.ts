@@ -19,7 +19,7 @@ import { dshRouteModel, dshRouteShapeRefusal } from "./dsh-routes.ts";
 import type { TaskClassRanking, TaskClassStep, TaskClassWalk } from "../model-route-policy.ts";
 import type { WorkerProfile } from "./model-selection.ts";
 import type { RouteEvidenceStore } from "./route-evidence.ts";
-import { rankClassRoutes, settingsOf, type Rng } from "./route-ranking.ts";
+import { rankClassRoutes, settingsOf, type RankCandidate, type Rng } from "./route-ranking.ts";
 import type { ModelSelection, SubagentTaskInput, TaskClassSelection } from "./types.ts";
 
 export class TaskClassConflictError extends Error { override name = "TaskClassConflictError"; }
@@ -121,7 +121,7 @@ export function analyzeWaveClasses(tasks: readonly (Pick<SubagentTaskInput, "lab
 /** What ranks a class on evidence: the store, a random source and a clock, each injectable. */
 export interface ClassRankingDeps { store: RouteEvidenceStore; rng?: Rng; now?: () => number }
 
-function rankClass(name: string, config: TaskClassConfig, deps: ClassRankingDeps, candidates: ReadonlyArray<{ entry: string; route: string }>): TaskClassRanking {
+function rankClass(name: string, config: TaskClassConfig, deps: ClassRankingDeps, candidates: ReadonlyArray<RankCandidate>): TaskClassRanking {
   const now = (deps.now ?? Date.now)();
   const result = rankClassRoutes(name, candidates, settingsOf(config), deps.store.view(), deps.rng ?? Math.random, now);
   // A re-probe is one pick: the marker starts the cooldown again, so the next dispatch does not probe too.
@@ -172,7 +172,7 @@ export function resolveTaskClassWalk(name: string, config: TaskClassConfig, prof
   });
   return {
     name, steps, requiresTestGate: config.requiresTestGate, ...(config.note ? { note: config.note } : {}),
-    ...(ranking ? { rank: (candidates: ReadonlyArray<{ entry: string; route: string }>) => rankClass(name, config, ranking, candidates) } : {}),
+    ...(ranking ? { rank: (candidates: ReadonlyArray<RankCandidate>) => rankClass(name, config, ranking, candidates) } : {}),
   };
 }
 

@@ -14,10 +14,11 @@ import { RouteEvidenceStore, type TaskEvidence } from "../src/subagents/route-ev
 import type { Rng } from "../src/subagents/route-ranking.ts";
 import { RelayBroker } from "../src/subagents/relay.ts";
 import { USAP_VERSION, emptyUsage, type DispatchInput, type RunRecord, type TaskRecord, type WorkerRunner, type WorkerRunContext } from "../src/subagents/types.ts";
+import { clearRawModels, writeRawModels, ZERO_COST } from "./helpers/raw-models.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "steak-pi-class-routing-"));
 let files = 0;
-afterEach(() => { vi.unstubAllEnvs(); });
+afterEach(() => { vi.unstubAllEnvs(); clearRawModels(); });
 afterAll(() => { rmSync(dir, { recursive: true, force: true }); });
 
 const A = "alpha-p/alpha-model";
@@ -138,6 +139,7 @@ describe("selection ranks the launchable class routes on the store", () => {
   it("serves a listed free route ahead of a paid route with a strong prior", () => {
     // The free route has no evidence at all; the paid one a 98/100 prior. Free still leads: paid is the fallback.
     const freeModel = { ...model("alpha-p", "free-model"), cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as unknown as Model;
+    writeRawModels([{ provider: "alpha-p", id: "free-model", cost: ZERO_COST }]);
     configure({ ...CONFIG, freeRoutes: [{ route: "alpha-p/free-model", source: "test fixture", evidence: "synthetic zero price" }],
       taskClasses: { ...CONFIG.taskClasses, "class-free": { chain: [A, "alpha-p/free-model"], explore: 0, demoteAfter: 50, priors: { [A]: SURE_PRIORS[A] } } } });
     for (let draw = 1; draw <= 8; draw += 1) expect(routeOf(select("class-free", newStore(), seeded(draw), [alpha, freeModel, fallbackModel]))).toBe("alpha-p/free-model");

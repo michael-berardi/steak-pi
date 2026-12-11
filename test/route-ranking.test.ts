@@ -302,6 +302,20 @@ describe("free routes come first", () => {
     expect(result.order).toEqual(["route-paid"]);
   });
 
+  it("orders free routes by pass rate when every cost is zero", () => {
+    const FREE2 = { entry: "route-free-2", route: "p-free2/model-free2", free: true };
+    const tasks = many("route-free", 18, 2, { costUsd: 0.1 });
+    expect(rankClassRoutes("class-a", [PAID, FREE2, FREE], settings({ priors }), view(tasks), seeded(1), NOW).order[0]).toBe("route-free");
+  });
+
+  it("does not take a recorded zero cost for a free route without a prior", () => {
+    const zero = { entry: "route-zero", route: "p-zero/model-zero" };
+    // One uncosted pass and four fails: a recorded zero is not proof, so it stays in the paid tier and is gated there.
+    const tasks = many("route-zero", 1, 4, { costUsd: 0 });
+    const result = rankClassRoutes("class-a", [zero, PAID], settings({ priors, qualityGate: 0.95, demoteAfter: 500 }), view(tasks), seeded(1), NOW);
+    expect(result.decision.estimates.find((item) => item.entry === "route-zero")).toMatchObject({ status: "gated" });
+  });
+
   it("never gates a free route against a paid route's prior", () => {
     const result = rankClassRoutes("class-a", [FREE, PAID], settings({ priors, qualityGate: 0.95, demoteAfter: 500 }), view(many("route-free", 3, 2, { costUsd: 0.02 })), seeded(1), NOW);
     expect(result.decision.estimates.find((item) => item.entry === "route-free")).toMatchObject({ status: "ranked" });
@@ -330,7 +344,8 @@ describe("free routes come first", () => {
     expect(result.decision.winner).toBe("route-free");
     expect(result.order[0]).toBe("route-free");
     expect(result.order).toContain("route-paid");
-    expect(result.excluded.find((item) => item.entry === "route-paid")?.cause).toContain("re-probe waits behind the leading routes");
+    // It is a failover target now, so it is not also reported as held out.
+    expect(result.excluded.some((item) => item.entry === "route-paid")).toBe(false);
   });
 
   it("treats a route whose expected cost is zero as free without a flag or a name", () => {

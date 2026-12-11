@@ -2,7 +2,7 @@
 // is explicitly zero and its raw models.json row types every price as 0. A metered route without that proof is still
 // refused exactly as before. Every name here is synthetic.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { guardProvider, NoChainRouteError, selectChainedWorkerModel } from "../src/model-route-policy.ts";
@@ -46,6 +46,20 @@ describe("a free chain route needs no paid-route approval", () => {
     writeRawModels([{ provider: "prov-free", id: "m1", cost: ZERO_COST }]);
     expect(() => selectChainedWorkerModel(registry, [{ provider: "prov-free", id: "m1" }])).toThrow(NoChainRouteError);
   });
+  it("accepts a listed free route whose raw entry names the same endpoint", () => {
+    emptyPaidRoutes();
+    setRoutingConfigOverride(listed);
+    writeRawModels([{ provider: "prov-free", id: "m1", cost: ZERO_COST, baseUrl: "https://free.example/v1" }]);
+    expect(selectChainedWorkerModel(registry, [{ provider: "prov-free", id: "m1" }])).toBe(model);
+  });
+  it("refuses a listed free route pointed at another endpoint, at the model or provider level", () => {
+    emptyPaidRoutes();
+    setRoutingConfigOverride(listed);
+    writeRawModels([{ provider: "prov-free", id: "m1", cost: ZERO_COST, baseUrl: "https://other.example/v1" }]);
+    expect(() => selectChainedWorkerModel(registry, [{ provider: "prov-free", id: "m1" }])).toThrow(NoChainRouteError);
+    writeRawModels([{ provider: "prov-free", id: "m1", cost: ZERO_COST, providerBaseUrl: "https://other.example/v1" }]);
+    expect(() => selectChainedWorkerModel(registry, [{ provider: "prov-free", id: "m1" }])).toThrow(NoChainRouteError);
+  });
   it("still refuses a listed route whose raw models.json entry has no cost row", () => {
     emptyPaidRoutes();
     setRoutingConfigOverride(listed);
@@ -69,12 +83,49 @@ describe("a free chain route needs no paid-route approval", () => {
   });
   it("skips an OpenRouter :free chain step when no temporary free route is active", () => {
     emptyPaidRoutes();
-    const emptyHome = mkdtempSync(join(tmpdir(), "free-home-")); dirs.push(emptyHome);
+    const emptyHome = mkdtempSync(join(realpathSync(tmpdir()), "free-home-")); dirs.push(emptyHome);
     vi.stubEnv("HOME", emptyHome);
     setRoutingConfigOverride({ freeRoutes: [{ route: "openrouter/free/model:free", source: "test fixture", evidence: "synthetic zero price" }] });
     writeRawModels([{ provider: "openrouter", id: "free/model:free", cost: ZERO_COST }]);
     const orModel = { ...(model as unknown as Record<string, unknown>), provider: "openrouter", id: "free/model:free", baseUrl: "https://openrouter.ai/api/v1" };
     // Skipped like any unlaunchable step (the zero-price wire guard has no lease), never a dispatch failure.
     expect(() => selectChainedWorkerModel(registryOf(orModel), [{ provider: "openrouter", id: "free/model:free" }])).toThrow(NoChainRouteError);
+  });
+
+  const FREE_MODEL_ID = "free/model:free";
+  const freeUrl = "https://openrouter.ai/api/v1";
+  const orModel = { ...(model as unknown as Record<string, unknown>), provider: "openrouter", id: FREE_MODEL_ID, baseUrl: freeUrl, cost: { ...ZERO_COST }, contextWindow: 128_000, maxTokens: 8_000 };
+  const temporaryConfig = { temporaryFreeExclusions: [], workerProfiles: [{ id: "steak-pi/preferred-free", model: `openrouter/${FREE_MODEL_ID}` }] };
+  const lease = () => ({
+    schemaVersion: 1, provider: "openrouter", model: FREE_MODEL_ID, harness: "steak-pi", profile: "preferred-free",
+    startsAt: new Date(Date.now() - 3_600_000).toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    fallbackHarness: "steak-pi", fallbackProfile: "preferred-free", zeroPriceOnly: true,
+    source: "synthetic test", evidence: "synthetic test",
+  });
+  /** A private HOME whose temporary-worker-route.json holds this text (a lease, or a malformed file). */
+  function leaseHome(text: string): void {
+    const home = mkdtempSync(join(realpathSync(tmpdir()), "free-lease-")); dirs.push(home);
+    const directory = join(home, ".config", "ultraterm"); mkdirSync(directory, { recursive: true, mode: 0o700 });
+    writeFileSync(join(directory, "temporary-worker-route.json"), text, { mode: 0o600 });
+    vi.stubEnv("HOME", home);
+  }
+  it("admits a temporary free step on the Pi harness but not on steak-dsh", () => {
+    emptyPaidRoutes();
+    leaseHome(JSON.stringify(lease()));
+    vi.stubEnv("STEAK_DSH_BIN", process.execPath);
+    setRoutingConfigOverride(temporaryConfig);
+    const reg = registryOf(orModel);
+    expect(selectChainedWorkerModel(reg, [{ provider: "openrouter", id: FREE_MODEL_ID }])).toBe(orModel);
+    // The separate CLI harness has no zero-price wire guard, so only a proven free route is exempt there.
+    expect(() => selectChainedWorkerModel(reg, [{ provider: "openrouter", id: FREE_MODEL_ID, harness: "steak-dsh" }])).toThrow(NoChainRouteError);
+    setRoutingConfigOverride({ ...temporaryConfig, freeRoutes: [{ route: `openrouter/${FREE_MODEL_ID}`, source: "synthetic", evidence: "synthetic" }] });
+    writeRawModels([{ provider: "openrouter", id: FREE_MODEL_ID, cost: ZERO_COST }]);
+    expect(selectChainedWorkerModel(reg, [{ provider: "openrouter", id: FREE_MODEL_ID, harness: "steak-dsh" }])).toBe(orModel);
+  });
+  it("skips a chain step when the temporary lease file is malformed", () => {
+    emptyPaidRoutes();
+    leaseHome("{ not json");
+    setRoutingConfigOverride(temporaryConfig);
+    expect(() => selectChainedWorkerModel(registryOf(orModel), [{ provider: "openrouter", id: FREE_MODEL_ID }])).toThrow(NoChainRouteError);
   });
 });

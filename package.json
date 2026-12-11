@@ -1,6 +1,6 @@
 {
   "name": "steak-pi",
-  "version": "0.50.6",
+  "version": "0.50.7",
   "bin": {
     "steak-pi": "bin/steak-pi"
   },
