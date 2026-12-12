@@ -6,7 +6,7 @@ import { AgyError, cleanAgyText, missingMessage } from "../errors.ts";
 import { spawnAgyChild, stopChild } from "../process.ts";
 import { AcpRpcError, createJsonRpcPeer, type AcpPeer } from "./jsonrpc.ts";
 import { startMcpBridge, type BridgeTool, type BridgeToolResult, type McpBridge } from "./mcp-bridge.ts";
-import { contextWindowFromOptions, effortForAcp, normalizeAcpUsage, readAgyTranscriptUsageDelta, thinkingLevelMapFromOptions, type AcpConfigOption, type RawAcpUsage, type TranscriptUsageCursor } from "./options.ts";
+import { acpModelSelection, contextWindowFromOptions, effortForAcp, normalizeAcpUsage, readAgyTranscriptUsageDelta, thinkingLevelMapFromOptions, type AcpConfigOption, type RawAcpUsage, type TranscriptUsageCursor } from "./options.ts";
 import { AcpToolLoop, type TurnUpdate } from "./tool-loop.ts";
 import type { TodoItem, TodoState, TodoStatus } from "../../../src/todo-core.ts";
 
@@ -319,13 +319,28 @@ export class AcpSession {
   private async configure(modelId: string | undefined, reasoning: string | undefined): Promise<void> {
     const sets: [string, string][] = [];
     const modelOption = this.options.find((o) => o.id === "model" || o.category === "model");
-    if (modelId && modelOption?.currentValue !== modelId && modelOption?.options?.some((o) => o.value === modelId)) sets.push([modelOption.id, modelId]);
+    const selection = acpModelSelection(modelId, modelOption?.options?.map((o) => o.value) ?? []);
+    if (modelId && modelOption && !selection) {
+      // Never run a turn on whatever model the session happens to hold: that silently spends another quota bucket
+      // (an effort-suffixed id the session does not offer used to fall through to the session's default model).
+      throw new Error(`agy has no model ${modelId} in this session (offered: ${(modelOption.options ?? []).map((o) => o.value).join(", ") || "none"})`);
+    }
+    if (selection && modelOption?.currentValue !== selection.model) sets.push([modelOption!.id, selection.model]);
     const levelOption = this.options.find((o) => o.category === "thought_level" || /thought|reason|effort/i.test(o.id));
-    const effort = effortForAcp(reasoning ?? "medium", this.options);
+    const effort = selection?.effort ?? effortForAcp(reasoning ?? "medium", this.options);
     if (levelOption && effort && levelOption.currentValue !== effort) sets.push([levelOption.id, effort]);
     for (const [configId, value] of sets) {
       const result = await this.peer.request<{ configOptions?: AcpConfigOption[] }>("session/set_config_option", { sessionId: this.sessionId, configId, value }, { timeoutMs: 15_000 });
       if (result?.configOptions) this.options = result.configOptions;
+    }
+    // The effort list depends on the model (some models offer fewer levels): re-pick the effort after a model switch.
+    if (selection && sets.some(([id]) => id === modelOption?.id)) {
+      const level = this.options.find((o) => o.category === "thought_level" || /thought|reason|effort/i.test(o.id));
+      const want = selection.effort && level?.options?.some((o) => o.value === selection.effort) ? selection.effort : effortForAcp(selection.effort ?? reasoning ?? "medium", this.options);
+      if (level && want && level.currentValue !== want) {
+        const result = await this.peer.request<{ configOptions?: AcpConfigOption[] }>("session/set_config_option", { sessionId: this.sessionId, configId: level.id, value: want }, { timeoutMs: 15_000 });
+        if (result?.configOptions) this.options = result.configOptions;
+      }
     }
   }
 

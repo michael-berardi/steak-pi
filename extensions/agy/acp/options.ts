@@ -216,3 +216,18 @@ export function readAgyTranscriptUsageDelta(
     }
   }
 }
+
+const EFFORT_SUFFIX = /^(.*)-(none|minimal|low|medium|high|xhigh|max)$/i;
+
+/**
+ * Map a listed agy model id onto the ACP session's model option. `agy models` lists effort variants
+ * (`<base>-high`, `<base>-xhigh`) while the ACP session offers the base model (`<base>`) and a
+ * separate thought_level. Returns the exact offered value, or the base plus the effort; undefined when neither is offered.
+ */
+export function acpModelSelection(modelId: string | undefined, offered: readonly string[]): { model: string; effort?: string } | undefined {
+  if (!modelId) return undefined;
+  if (offered.includes(modelId)) return { model: modelId };
+  const match = EFFORT_SUFFIX.exec(modelId);
+  if (match && offered.includes(match[1])) return { model: match[1], effort: match[2].toLowerCase() };
+  return undefined;
+}

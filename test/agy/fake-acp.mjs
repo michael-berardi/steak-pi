@@ -31,7 +31,7 @@ if (args[1] === "--help") {
 
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 const OPTIONS = [
-  { id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-x-high", options: [{ value: "gemini-x-high", name: "Gemini X (High)" }, { value: "gemini-x-low", name: "Gemini X (Low)" }] },
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-x-high", options: [{ value: "gemini-x-high", name: "Gemini X (High)" }, { value: "gemini-x-low", name: "Gemini X (Low)" }, { value: "claude-y", name: "Claude Y" }] },
   { id: "thought_level", name: "Thinking level", category: "thought_level", type: "select", currentValue: "Medium", options: ["Low", "Medium", "High", "Extra", "Max"].map((v) => ({ value: v, name: v })) },
 ];
 let mcpId = 100;

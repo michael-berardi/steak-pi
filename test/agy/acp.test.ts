@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearModelCache } from "../../extensions/agy/models.ts";
 import { AcpSession, resetAcpSessions, setAcpPermissionHandler } from "../../extensions/agy/acp/session.ts";
 import { constantTimeEqual, startMcpBridge } from "../../extensions/agy/acp/mcp-bridge.ts";
-import { effortForAcp, learnedContextWindows, normalizeAcpUsage, readAgyTranscriptUsageDelta } from "../../extensions/agy/acp/options.ts";
+import { acpModelSelection, effortForAcp, learnedContextWindows, normalizeAcpUsage, readAgyTranscriptUsageDelta } from "../../extensions/agy/acp/options.ts";
 import { forgetInProcessProbes, MODELS_CACHE_ENV, readCachedContextWindows, recordLearnedContextWindow, resolveAgyBinary } from "../../extensions/agy/probe-cache.ts";
 import { toPiModel } from "../../extensions/agy/models.ts";
 import { acpLogs, clearAcpLog, forgetAcpProbes, probeAcpSupport, probeAcpSupportDetailed, resolveTransport, setAcpLog } from "../../extensions/agy/acp/transport.ts";
@@ -125,6 +125,23 @@ describe("an ACP turn", () => {
     const m = model(); m.id = "gemini-x-low";
     await collect(m);
     expect(entries().filter((e) => e.event === "config").map((e) => [e.configId, e.value])).toContainEqual(["model", "gemini-x-low"]);
+  });
+  it("maps a listed effort variant (claude-y-high) to the session's base model plus its effort (2026-12-11)", async () => {
+    expect(acpModelSelection("claude-opus-5-5-high", ["gemini-4-neon", "claude-opus-5-5"])).toEqual({ model: "claude-opus-5-5", effort: "high" });
+    expect(acpModelSelection("gemini-4-neon", ["gemini-4-neon"])).toEqual({ model: "gemini-4-neon" });
+    expect(acpModelSelection("nope-high", ["gemini-4-neon"])).toBeUndefined();
+    const m = model(); m.id = "claude-y-high";
+    await collect(m, [user("hello")], { reasoning: "high" });
+    const configs = entries().filter((e) => e.event === "config").map((e) => [e.configId, e.value]);
+    expect(configs).toContainEqual(["model", "claude-y"]);
+    expect(configs).toContainEqual(["thought_level", "High"]);
+  });
+  it("refuses a model the session does not offer instead of running on the default model", async () => {
+    const m = model(); m.id = "claude-z-high";
+    const { message } = await collect(m);
+    expect(message.stopReason).toBe("error");
+    expect(String(message.errorMessage)).toMatch(/no model claude-z-high/);
+    expect(entries().filter((e) => e.event === "prompt")).toHaveLength(0);
   });
   it("uses the server's real effort values instead of inventing levels", () => {
     const options = [{ id: "thought_level", name: "Thinking level", category: "thought_level", type: "select", currentValue: "Medium", options: ["Low", "Medium", "High", "Extra", "Max"].map((value) => ({ value, name: value })) }];

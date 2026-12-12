@@ -99,7 +99,7 @@ describe("Antigravity ACP per-session isolation for concurrent USAP workers", ()
 
   it("streams cleanly with a frozen Model object (as USAP freezes worker runtimes)", async () => {
     const frozenModel = Object.freeze({
-      id: "synthetic-frozen-1",
+      id: "gemini-x-low",
       name: "Synthetic Frozen 1",
       api: "agy-stream-json" as const,
       provider: "agy",
