@@ -70,18 +70,26 @@ export function removalCause(provider: string, message: string, id?: string): Ca
   return;
 }
 
+// Keep this window in sync with UltraTerm's coordinator and native picker. An
+// expired observation permits a retry subject to the normal approval checks.
+const RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
+const active = (row: RecordEntry, now: number) => row.status === "active" &&
+  now - Math.max(row.at, row.absentAt ?? 0) < RETRY_AFTER_MS;
+const timestamp = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
 const MAX_BYTES = 1024 * 1024;
 function loadState(path: string): State {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat) return { v: 1, routes: {} };
   if (!stat.isFile() || stat.size > MAX_BYTES) throw new Error("unsafe retirement file");
-  const value: unknown = JSON.parse(readFileSync(path, "utf8"));
+  const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(path)));
   if (!object(value) || value.v !== 1 || !object(value.routes)) throw new Error("unknown retirement file");
   const routes: State["routes"] = {};
   for (const [route, row] of Object.entries(value.routes)) {
-    if (!validRoute(route) || !object(row) || !causes.includes(row.cause as Cause) || !Number.isSafeInteger(row.at) ||
+    if (!validRoute(route) || !object(row) || !causes.includes(row.cause as Cause) || !timestamp(row.at) ||
+        (row.absentAt !== undefined && !timestamp(row.absentAt)) || (row.restoredAt !== undefined && !timestamp(row.restoredAt)) ||
         (row.status !== "active" && row.status !== "restored")) throw new Error("invalid retirement record");
-    routes[route] = { cause: row.cause as Cause, at: row.at as number, status: row.status,
+    routes[route] = { cause: row.cause as Cause, at: row.at, status: row.status,
       ...(typeof row.absentAt === "number" ? { absentAt: row.absentAt } : {}),
       ...(typeof row.restoredAt === "number" ? { restoredAt: row.restoredAt } : {}) };
   }
@@ -90,8 +98,9 @@ function loadState(path: string): State {
 
 export function retiredRoutes(): Set<string> {
   try {
+    const now = Date.now();
     if (retirementEnabled()) return new Set(Object.entries(loadState(retirementStatePath()).routes)
-      .filter(([, row]) => row.status === "active").map(([route]) => route));
+      .filter(([, row]) => active(row, now)).map(([route]) => route));
   } catch { /* A corrupt file never hides a working model or authorizes an overwrite. */ }
   return new Set();
 }
@@ -136,7 +145,7 @@ export function recordProviderError(provider: string, id: string, message: strin
   const at = Date.now();
   return update(routes => {
     const old = routes[route];
-    if (old?.status === "active" || (old?.restoredAt ?? 0) > at) return;
+    if ((old && active(old, at)) || (old?.restoredAt ?? 0) > at) return;
     // Persist only a closed cause code. Provider bodies can contain credentials or private prompts.
     routes[route] = { cause, at, status: "active" };
   });
@@ -154,17 +163,18 @@ export async function reconcileProviderCatalog(provider: string, ids: readonly s
   await update(routes => {
     for (const id of missing) {
       const old = routes[prefix + id];
-      if (old?.status === "active" || (old?.restoredAt ?? 0) > startedAt) continue;
+      if ((old && active(old, startedAt)) || (old?.restoredAt ?? 0) > startedAt) continue;
       routes[prefix + id] = { cause: "missing-from-catalog", at: startedAt, absentAt: startedAt, status: "active" };
     }
     for (const [route, row] of Object.entries(routes)) {
       if (!route.startsWith(prefix) || row.status !== "active" || row.at > startedAt || (row.absentAt ?? 0) > startedAt) continue;
       if (!listed.has(route.slice(prefix.length))) {
-        if (!subscription.test(provider)) row.absentAt ??= startedAt;
+        // Only a fresh, complete absence can extend the retry window.
+        if (!subscription.test(provider)) row.absentAt = startedAt;
       } else {
-        // A free promotion may end with the paid ID still listed. Require a real absence before
-        // re-admitting that route. Other fresh provider acknowledgements can recover immediately.
-        if (row.cause === "free-tier-ended" && row.absentAt === undefined) continue;
+        // A failed endpoint can remain advertised. Presence alone cannot undo
+        // a provider error. Catalog withdrawals already record their absence.
+        if (row.absentAt === undefined) continue;
         row.status = "restored";
         row.restoredAt = startedAt;
       }

@@ -647,7 +647,7 @@ export function withPreOutputChainFallback(
           if (event.type === "error" && !emitted && !signal?.aborted && event.error.stopReason !== "aborted" &&
               (eligibleChainFallback(event.error.errorMessage ?? "") ||
                 (event.error.provider === current.provider && event.error.model === current.id &&
-                  removalCause(current.provider, event.error.errorMessage ?? "", current.id) && isProviderRetired(current)))) {
+                  event.error.stopReason === "error" && removalCause(current.provider, event.error.errorMessage ?? "", current.id)))) {
             // Trust the error's own identity: a same-provider retry inside a provider
             // wrapper must not make the chain hop back to the route that just failed.
             const failed: WorkerRouteStep = { provider: event.error.provider ?? current.provider, id: event.error.model ?? current.id };

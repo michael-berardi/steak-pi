@@ -171,6 +171,7 @@ describe("provider → routing → picker", () => {
     expect(retiredRoutes()).toEqual(new Set(["alpha/vendor/one:free", "alpha/other"]));
     const manual = JSON.stringify({ hiddenProfiles: ["steak-pi/other", "steak-pi/beam"] });
     writeFileSync(config, manual);
+    await reconcileProviderCatalog("alpha", ["vendor/one"], [], Date.now());
     await reconcileProviderCatalog("alpha", ["vendor/one", "other"], [], Date.now());
     expect(retiredRoutes()).toEqual(new Set(["alpha/vendor/one:free"]));
     expect(guardProvider(fakeProvider(""), () => false).filterModels!(models, undefined)).toEqual([beam]);
@@ -260,5 +261,87 @@ describe("live catalogs", () => {
     vi.stubEnv("PI_OFFLINE", "1");
     await checkPublicListings(fetcher);
     expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("withdrawal recovery regressions", () => {
+  it("F1 retries an unlisted provider on expiry, invalidates the picker and can withdraw again", async () => {
+    const start = Date.now(), clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    await recordProviderError("alpha", beam.id, missing);
+    const revision = configRevision(dir, []);
+    clock.mockReturnValue(start + 86_400_000 - 1);
+    expect(retiredRoutes().has(route)).toBe(true);
+    clock.mockReturnValue(start + 86_400_000);
+    expect(retiredRoutes().has(route)).toBe(false);
+    expect(configRevision(dir, [])).not.toBe(revision);
+    expect(selectChainedWorkerModel(registry, [beam, paid])).toBe(beam);
+    await recordProviderError("alpha", beam.id, missing);
+    expect(read()[route].at).toBe(Date.now());
+    expect(retiredRoutes().has(route)).toBe(true);
+  });
+
+  it("F1 renews the timeout on fresh absence but never on an older observation", async () => {
+    const start = Date.now(), clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    await reconcileProviderCatalog("alpha", [paid.id], [beam.id], start);
+    clock.mockReturnValue(start + 80_000_000);
+    await reconcileProviderCatalog("alpha", [paid.id], [beam.id], Date.now());
+    await reconcileProviderCatalog("alpha", [beam.id], [], start + 100);
+    clock.mockReturnValue(start + 86_400_000);
+    expect(retiredRoutes().has(route)).toBe(true);
+    clock.mockReturnValue(start + 166_400_000);
+    expect(retiredRoutes().has(route)).toBe(false);
+    await reconcileProviderCatalog("alpha", [paid.id], [beam.id], Date.now());
+    expect(retiredRoutes().has(route)).toBe(true);
+  });
+
+  it.each([missing, deprecated, "This model was removed", "404 No endpoints found", "Free period ended"])(
+    "F2 requires absence then return for %s", async message => {
+      await recordProviderError("alpha", beam.id, message);
+      const start = read()[route].at;
+      await reconcileProviderCatalog("alpha", [beam.id], [], start + 1);
+      expect(retiredRoutes().has(route)).toBe(true);
+      await reconcileProviderCatalog("alpha", [paid.id], [], start + 3);
+      await reconcileProviderCatalog("alpha", [beam.id], [], start + 2);
+      expect(retiredRoutes().has(route)).toBe(true);
+      await reconcileProviderCatalog("alpha", [beam.id], [], start + 4);
+      expect(retiredRoutes().has(route)).toBe(false);
+    });
+
+  it("F4 takes an exact pre-output hop despite a failed write and rejects unrelated evidence", async () => {
+    writeFileSync(retirementStatePath(), "broken");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const onFallback = vi.fn();
+    const chain = { registry: { ...registry, getProvider: () => fakeProvider("terminal", paid) }, chain: [beam, paid], onFallback };
+    for (const source of [fakeProvider(missing, other), fakeProvider(missing, { ...beam, provider: "beta" }),
+      fakeProvider(deprecated, beam, true), fakeProvider("404 model vendor/other not found")]) {
+      await guardProvider(source, () => false, undefined, undefined, undefined, undefined, chain).streamSimple(beam, {} as never).result();
+    }
+    expect(onFallback).not.toHaveBeenCalled();
+    const source = guardProvider(fakeProvider(deprecated), () => false, undefined, undefined, undefined, undefined, chain);
+    expect((await source.streamSimple(beam, {} as never).result()).model).toBe(paid.id);
+    expect(onFallback).toHaveBeenCalledOnce();
+    expect(readFileSync(retirementStatePath(), "utf8")).toBe("broken");
+  });
+
+  it("F4 retries an exact interactive error without a persisted record", async () => {
+    const interactive = createInteractiveChainRoute({ registry, config: routingConfig().interactiveChainModel });
+    const retry = (model: Model) => interactive({ reason: "retry", failed: { model: beam, message: {
+      provider: model.provider, model: model.id, stopReason: "error", errorMessage: deprecated } } } as never);
+    expect((await retry(other)).model).toBe(beam);
+    expect((await retry(beam)).model).toBe(paid);
+  });
+
+  it("F6 rejects the whole mixed file and preserves its bytes on a write", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const active = { cause: "model-not-found", status: "active", at: Date.now() };
+    for (const [key, row] of [["bad", active], ["a/b", { ...active, at: -1 }], ["a/b", { ...active, at: true }],
+      ["a/b", { ...active, absentAt: "bad" }], ["a/b", { ...active, status: "restored", restoredAt: -1 }],
+      ["a/b", { ...active, cause: "other" }], ["a/b", { ...active, at: 2 ** 53 }]] as const) {
+      const body = JSON.stringify({ v: 1, routes: { [route]: active, [key]: row } });
+      writeFileSync(retirementStatePath(), body);
+      expect(retiredRoutes(), body).toEqual(new Set());
+      await recordProviderError("beta", "other", missing);
+      expect(readFileSync(retirementStatePath(), "utf8")).toBe(body);
+    }
   });
 });

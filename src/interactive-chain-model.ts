@@ -23,7 +23,7 @@
  */
 import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import { eligibleChainFallback, nextChainRoute, selectChainedWorkerModel, type ChainFallbackOptions, type ChainRegistry, type WorkerRouteStep } from "./model-route-policy.ts";
-import { isProviderRetired } from "./model-retirement.ts";
+import { isProviderRetired, removalCause } from "./model-retirement.ts";
 import { routingConfigOrEmpty, type InteractiveChainModelConfig } from "./routing-config.ts";
 import { readProviderQuota, type QuotaSnapshot } from "./subagents/provider-quota.ts";
 
@@ -90,7 +90,10 @@ export function createInteractiveChainRoute(options: InteractiveChainRouteOption
       const thinkingLevel = failed.thinkingLevel ?? request.thinkingLevel;
       const cause = failed.message.errorMessage ?? "";
       const withdrawn = isProviderRetired(failed.model);
-      if (withdrawn || eligibleChainFallback(cause)) {
+      // A locked or unwritable state file must not prevent this request's hop.
+      const confirmed = failed.message.stopReason === "error" && failed.message.provider === failed.model.provider &&
+        failed.message.model === failed.model.id && removalCause(failed.model.provider, cause, failed.model.id);
+      if (withdrawn || confirmed || eligibleChainFallback(cause)) {
         const next = nextChainRoute(options.registry, chain, { provider: failed.model.provider, id: failed.model.id }, { requireImages });
         if (next && (next.provider !== failed.model.provider || next.id !== failed.model.id)) {
           options.onHop?.({ provider: failed.model.provider, id: failed.model.id }, next, cause);

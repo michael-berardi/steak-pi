@@ -6,7 +6,7 @@ import { isAbsolute, resolve, relative, join } from "node:path";
 import { getPrimaryHostIdentity } from "../src/primary-host.ts";
 import { activeHarnessId, harnessManifestPaths, harnessProfileDirs, levels, readHarnessProfiles, type HarnessProfile, type Thinking } from "../src/harness-profiles.ts";
 import { isModelRouteAllowed } from "../src/model-route-policy.ts";
-import { retirementStatePath } from "../src/model-retirement.ts";
+import { retirementStatePath, retiredRoutes } from "../src/model-retirement.ts";
 import { curatedPickerModels, sharedPickerModels } from "../src/model-visibility.ts";
 import { assertActiveModelIdentity, RetiredModelSelectionError } from "../src/retired-model-selection.ts";
 import { createUiStream } from "../src/ui-stream.ts";
@@ -94,7 +94,8 @@ export function configRevision(directory = nativeConfigDir(), manifests: readonl
       return `harness:${path}:unreadable`;
     }
   })];
-  return [...native, ...curated].join("|");
+  // A withdrawal may expire without changing the file.
+  return [...native, ...curated, ...retiredRoutes()].join("|");
 }
 export interface ConfigRefresh {
   /** Whether the on-disk native config differs from the last applied/attempted revision. */
