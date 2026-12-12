@@ -8,16 +8,26 @@
  * request. One recorded session on a local route re-evaluated 20,504 to 32,736 prompt tokens per ordinary turn for
  * exactly this reason: only the fixed prefix was reusable.
  *
- * This module moves exactly those blocks, and only for a route that asks for it, to the end of the request, after the
- * conversation. Everything stable then comes first and everything that changes per turn comes last, so a change to
- * either block can no longer invalidate a single conversation token. A request without one of these blocks is returned
- * untouched, by identity, so a large-context or hosted route is byte-identical to what Pi built.
+ * Direct Responses can move an updated instruction to a user boundary while keeping its original role.
+ * The first change to an existing head instruction can still invalidate history. Stable prompts stay untouched.
  *
- * The blocks are merged into the last user message, not appended as a new system message. The chat template of the
- * local model (Swift-1.5 / Qwen3.8, read from the GGUF header) rejects any system message that is not the first one
- * ("System message must be at the beginning."), so a trailing system message would fail every request that carried a
- * moved block. A user message is accepted anywhere in the conversation.
+ * Local routes merge the blocks into the last user message because some chat templates require a single
+ * leading system message.
  */
+
+/**
+ * Agent-facing maintenance contract, injected only while an unfinished plan
+ * exists. It states the recording duties and never the current status, so the
+ * prompt cannot fabricate progress: the model still has to read the tool.
+ */
+export const TODO_GUIDANCE = [
+  "## Active todo plan",
+  "",
+  'Unfinished plan tracked by `todo` (`op:"view"` is the only checklist): mark `op:"start"` before work, `op:"done"` only after you verified the result yourself, `op:"block"` only for concrete external blockers (2FA, credential, approval, payment, sign-off). Do not move to a later phase while an earlier item is unfinished. Before your final response, run `op:"view"` once and reconcile every item; do not re-view or re-mark the same step.',
+].join("\n");
+
+/** Shared with the renderer so a similar heading in project instructions is insufficient to move it. */
+export const AVAILABILITY_RULE = "Omit model, profile and harness on ultraterm_subagents and let the router choose; never pin a COOLING, HELD BACK, UNAVAILABLE or NOT ALLOWED route.";
 
 /** The first line of each per-turn block Steak Pi appends to a session's fixed prompt. */
 export const PER_TURN_MARKERS = ["USAP route availability", "## Active todo plan"] as const;
@@ -51,7 +61,7 @@ function blockEnd(text: string, marker: (typeof PER_TURN_MARKERS)[number], start
  * A block is moved only when its marker occurs exactly once in the whole prompt after a blank line — the shape both
  * append sites produce. Anything else is left alone: this never guesses.
  */
-export function splitPerTurnTail(head: string): { stable: string; tail?: string } {
+export function splitPerTurnTail(head: string, accept?: (block: string) => boolean): { stable: string; tail?: string } {
   const spans: Array<{ marker: (typeof PER_TURN_MARKERS)[number]; cutStart: number; blockStart: number; blockEnd: number }> = [];
   for (const marker of PER_TURN_MARKERS) {
     if (countOf(head, marker) !== 1) continue;
@@ -71,10 +81,13 @@ export function splitPerTurnTail(head: string): { stable: string; tail?: string 
   let cursor = 0;
   const moved: string[] = [];
   for (const span of spans) {
+    const block = head.slice(span.blockStart, span.blockEnd);
+    if (accept && !accept(block)) continue;
     stable += head.slice(cursor, span.cutStart);
-    moved.push(head.slice(span.blockStart, span.blockEnd));
+    moved.push(block);
     cursor = span.blockEnd;
   }
+  if (!moved.length) return { stable: head };
   stable += head.slice(cursor);
   return { stable, tail: moved.join(SEPARATOR) };
 }

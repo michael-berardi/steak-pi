@@ -14,6 +14,7 @@ import {
 import { createTodoPanel, hasTodoPlan, hasUnfinishedTodo } from "../src/todo-render.ts";
 import { setPinnedPanel } from "../src/tui/pinned-panels.ts";
 import { hideSkill, toolIsOffered } from "../src/skill-visibility.ts";
+import { TODO_GUIDANCE } from "../src/prompt-order.ts";
 import { signalStart } from "../src/adaptive-tools.ts";
 
 import { canonicalSessionFile } from "../src/subagents/checkpoints.ts";
@@ -249,17 +250,6 @@ function enrichTodoError(error: unknown, state: TodoState): TodoError {
   }
   return new TodoError(`${failure.message} — ${suffix}`);
 }
-
-/**
- * Agent-facing maintenance contract, injected only while an unfinished plan
- * exists. It states the recording duties and never the current status, so the
- * prompt cannot fabricate progress: the model still has to read the tool.
- */
-const TODO_GUIDANCE = [
-  "## Active todo plan",
-  "",
-  'Unfinished plan tracked by `todo` (`op:"view"` is the only checklist): mark `op:"start"` before work, `op:"done"` only after you verified the result yourself, `op:"block"` only for concrete external blockers (2FA, credential, approval, payment, sign-off). Do not move to a later phase while an earlier item is unfinished. Before your final response, run `op:"view"` once and reconcile every item; do not re-view or re-mark the same step.',
-].join("\n");
 
 /** Guidance for the session that owns this context; never another session's plan. */
 async function loadGuidance(ctx: ExtensionContext): Promise<string | undefined> {

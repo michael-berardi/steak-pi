@@ -1,3 +1,4 @@
+import { AVAILABILITY_RULE } from "../prompt-order.ts";
 import { onlyWhenSkipReason, type WorkerRouteStep } from "../model-route-policy.ts";
 import { dshRouteModel } from "./dsh-routes.ts";
 import { DEFAULT_FREE_ROUTE_COOLDOWN_MINUTES, routeKey, type RouteStep, routeLabel, routingConfigOrEmpty } from "../routing-config.ts";
@@ -165,7 +166,7 @@ function renderAvailability(steps: readonly AvailabilityStep[], next: string | u
     : `${step.label}: NOT ALLOWED (project policy)`);
   return `USAP route availability${known ? "" : " (router unreadable, treat as unknown)"}: ${parts.join("; ")}. `
     + (next !== undefined ? `Next usable route: ${next}. ` : "No route is usable now; the implicit dispatch refuses once and names when each returns. ")
-    + "Omit model, profile and harness on ultraterm_subagents and let the router choose; never pin a COOLING, HELD BACK, UNAVAILABLE or NOT ALLOWED route.";
+    + AVAILABILITY_RULE;
 }
 
 /** The one-shot refusal for an implicit wave with no allowed, available step: every skipped step and when it returns. */

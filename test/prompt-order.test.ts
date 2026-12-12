@@ -1,7 +1,9 @@
 // Per-turn content belongs at the end of a request: a local server reuses its prompt cache only for an identical
 // prefix, so a block that changes between turns must not sit in front of the conversation.
 import { describe, expect, it } from "vitest";
-import { movePerTurnTail, PER_TURN_MARKERS, splitPerTurnTail } from "../src/prompt-order.ts";
+import register from "../extensions/prompt-order.ts";
+import { computeAvailability } from "../src/subagents/route-availability.ts";
+import { movePerTurnTail, PER_TURN_MARKERS, splitPerTurnTail, TODO_GUIDANCE } from "../src/prompt-order.ts";
 
 const AVAILABILITY = "USAP route availability: route-a: up; route-b: COOLING until Mon 03:42. Next usable route: route-a. Omit model, profile and harness on ultraterm_subagents and let the router choose.";
 const TODO = "## Active todo plan\n\nThis session has an unfinished plan tracked by the `todo` tool; its `view` op is the only checklist.\n- Before starting an item, record it with `op:\"start\"`.";
@@ -114,6 +116,112 @@ describe("a per-turn block is moved behind the conversation", () => {
       const result = movePerTurnTail(payload);
       expect(result.payload).toBe(payload);
       expect(result.moved).toEqual([]);
+    }
+  });
+});
+
+describe("direct Responses prompt order", () => {
+  const model = { provider: "openai", api: "openai-responses", baseUrl: "https://api.openai.com/v1", id: "sample" };
+  const imageUser = { role: "user", content: [{ type: "input_text", text: "work" }, { type: "input_image", image_url: "data:example" }] };
+  const toolItems = [
+    { type: "reasoning", encrypted_content: "opaque" },
+    { type: "function_call", call_id: "call", name: "sample", arguments: "{}" },
+    { type: "function_call_output", call_id: "call", output: "result" },
+  ];
+  const stable = "rules\n\nFiles: read first.";
+  const body = (notice: string, role = "developer") => ({
+    model: model.id, store: false, prompt_cache_key: "session", tools: [{ name: "sample" }],
+    input: [{ role, content: `rules\n\n${notice}\n\nFiles: read first.` }, imageUser],
+  });
+  function harness() {
+    const notice = (known: boolean) => computeAvailability({
+      snapshot: { known, providers: {} }, chain: [{ provider: "sample", id: "route" }], policy: {},
+    }).line;
+    let run!: (payload: any, route?: typeof model) => any;
+    register({ on: (event: string, handler: (...args: any[]) => any) => {
+      expect(event).toBe("before_provider_request");
+      run = (payload, route = model) => handler({ payload }, { model: route }) ?? payload;
+    } } as never);
+    return { run, notice };
+  }
+
+  it("keeps a stable notice exactly in place, including growing tool history", () => {
+    const { run, notice } = harness();
+    const original = body([TODO_GUIDANCE, notice(true)].join("\n\n"));
+    expect(run(original)).toBe(original);
+    const next = { ...original, input: [...original.input, ...toolItems, user("continue")] };
+    expect(run(next)).toBe(next);
+    expect(run(next)).toBe(next);
+  });
+
+  it.each(["developer", "system"])("anchors only a changed notice before the current user with role %s", role => {
+    const { run, notice } = harness();
+    const original = body(notice(true), role);
+    expect(run(original)).toBe(original);
+    const history = [imageUser, ...toolItems];
+    const payload = (line: string, items: unknown[]) => {
+      const base = body(line, role);
+      return { ...base, input: [base.input[0], ...items] };
+    };
+    const second = user("second");
+    const activated = payload([TODO_GUIDANCE, notice(true)].join("\n\n"), [...history, second]);
+    const saved = structuredClone(activated);
+    const withPlan = run(activated);
+    expect(activated).toEqual(saved);
+    expect(withPlan.input).toEqual([original.input[0], ...history, { role, content: TODO_GUIDANCE }, second]);
+    expect(withPlan.tools).toBe(activated.tools);
+    expect(withPlan.prompt_cache_key).toBe(activated.prompt_cache_key);
+    expect(run(withPlan)).toBe(withPlan);
+    expect(run(activated)).toEqual(withPlan);
+    const third = user("third");
+    const grown = { ...activated, input: [...activated.input, ...toolItems, third] };
+    expect(run(grown).input).toEqual([...withPlan.input, ...toolItems, third]);
+
+    const updated = payload([TODO_GUIDANCE, notice(false)].join("\n\n"), [...history, second, ...toolItems, third]);
+    const moved = run(updated);
+    expect(moved.input).toEqual([{ role, content: stable }, ...history, { role, content: TODO_GUIDANCE },
+      second, ...toolItems, { role, content: notice(false) }, third]);
+    const recovered = payload(notice(true), [...history, second, ...toolItems, third, ...toolItems, user("fourth")]);
+    const current = run(recovered);
+    expect(current.input).toEqual([{ role, content: stable }, ...history, second, ...toolItems, third,
+      ...toolItems, { role, content: notice(true) }, user("fourth")]);
+    expect(JSON.stringify(current)).not.toContain("Active todo plan");
+    expect(JSON.stringify(current)).not.toContain("router unreadable");
+  });
+
+  it("keeps placement local to the current cache key and recovers from shorter or branched history", () => {
+    const { run, notice } = harness();
+    run(body(notice(true)));
+    const fresh = body(notice(false));
+    const longer = { ...fresh, input: [...fresh.input, ...toolItems, user("new")] };
+    expect(run(longer).input.at(-2).content).toEqual(notice(false));
+    const shortened = { ...fresh, input: [...fresh.input, ...toolItems] };
+    expect(run(shortened)).toBe(shortened);
+    const other = { ...longer, prompt_cache_key: "unrelated" };
+    expect(run(other)).toBe(other);
+    const absent = { ...other, input: [{ role: "developer", content: stable }, imageUser, ...toolItems] };
+    expect(run(absent)).toBe(absent);
+    const both = body([TODO_GUIDANCE, notice(true)].join("\n\n"));
+    const input = [{ ...both.input[0] }, imageUser, ...toolItems, user("again")];
+    expect(run({ ...other, input }).input.at(-2)).toEqual({ role: "developer", content: [TODO_GUIDANCE, notice(true)].join("\n\n") });
+  });
+
+  it("leaves unrelated prompts, unsupported formats, other routes and opt-outs alone", () => {
+    const { run, notice } = harness();
+    // Warm this key first so an accidentally accepted notice would actually move.
+    run(body("plain"));
+    const event = body(notice(true));
+    for (const route of [{ ...model, provider: "other" }, { ...model, api: "openai-completions" },
+      { ...model, baseUrl: "https://api.openai.com.other/v1" }, { ...model, id: "different" }]) {
+      expect(run(event, route)).toBe(event);
+    }
+    for (const payload of [null, {}, { ...event, store: true }, { ...event, prompt_cache_key: undefined }, { ...event, prompt_cache_key: 42 },
+      { ...event, previous_response_id: "previous" }, { ...event, conversation: "existing" }, { ...event, instructions: "other" },
+      { ...event, input: [event.input[0]] }, { ...event, input: [null, imageUser] },
+      { ...event, input: [imageUser, ...toolItems] }, { ...event, input: [...event.input, system("later rules")] },
+      body("nothing dynamic"), body("## Active todo plan\n\nProject instructions."), body("USAP route availability: my notes"),
+      body(notice(true) + "\n\n" + notice(true)), body(notice(true), "user")]) {
+      expect(run(payload)).toBe(payload);
     }
   });
 });
