@@ -809,6 +809,32 @@ describe("content-filter refusal at the classed-run boundary", () => {
     await coordinator.shutdown();
   });
 
+  it("skips a newly withdrawn alternate without changing the surviving profile index", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { recordProviderError } = await import("../src/model-retirement.ts");
+    const dir = mkdtempSync(join(tmpdir(), "pi-withdrawn-"));
+    vi.stubEnv("STEAK_PI_MODEL_RETIREMENT", join(dir, "state.json"));
+    const replies: Array<WorkerRunContextReply> = [];
+    const coordinator = new Coordinator(async ({ reply }) => {
+      replies.push(reply);
+      if (reply) return result("done", 1, "Evidence: next route");
+      await recordProviderError("p", "b", "HTTP 410: Model has been retired");
+      return { state: "failed", output: "", error: REFUSAL, turns: 1, usage: usage(1) };
+    }, { scheduler: new Scheduler(1), replyPolicy: () => ({ alternates: ["p/b", "p/c"] }) });
+    try {
+      coordinator.start(run("withdrawn-hop", 1, 1, 600_000));
+      const settled = await coordinator.wait("withdrawn-hop", "all");
+      expect(replies).toEqual([undefined, { alternate: 1 }]);
+      expect(settled.tasks[0]).toMatchObject({ state: "done", routeFallbacks: ["fake->p/c (content-filter refusal)"] });
+    } finally {
+      await coordinator.shutdown();
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("never reroutes an explicit route after output began: the run fails with the named cause and the rerun guidance", async () => {
     const replies: Array<WorkerRunContextReply> = [];
     const coordinator = new Coordinator(async ({ reply, onProgress }) => {

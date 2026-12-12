@@ -5,6 +5,7 @@ import { interactiveChainFallback, registerInteractiveChainModel } from "../src/
 import { temporaryRouteForRegistration, preferredFreeMetadata, selectPreferredFreePhysical, temporaryFreeStartupProvider } from "../src/temporary-free-route.ts";
 import { createExplicitPaidApproval, createSelectedRouteApproval, isAllowlistedPaidRoute, PAID_ROUTE_FLAG } from "../src/explicit-paid-route.ts";
 import { catalogStartupProviders } from "../src/catalog-extras.ts";
+import { checkPublicListings } from "../src/model-retirement-catalog.ts";
 import { providerSessionCleanup } from "../src/provider-session-cleanup.ts";
 
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -68,7 +69,14 @@ export default function modelRoutePolicy(pi: ExtensionAPI): void {
     if (chain !== installedChain) { installedChain = chain; install = createRegistryGuard(approval, chain); }
     return install;
   };
+  let nextListingCheck = 0;
+  const checkListings = () => {
+    if (Date.now() < nextListingCheck) return;
+    nextListingCheck = Date.now() + 30 * 60_000;
+    void checkPublicListings();
+  };
   pi.on("session_start", (_event, ctx) => {
+    checkListings();
     selected = ctx.model;
     currentUi = ctx.ui;
     launch = createExplicitPaidApproval(pi.getFlag(PAID_ROUTE_FLAG), ctx.model);
@@ -87,6 +95,7 @@ export default function modelRoutePolicy(pi: ExtensionAPI): void {
     if (selected) assertActiveModelIdentity(selected);
   });
   const refresh = (_event: unknown, ctx: ExtensionContext) => {
+    checkListings();
     guardFor(ctx.model, ctx.modelRegistry)(ctx.modelRegistry, ctx.model);
     if (ctx.model) assertActiveModelIdentity(ctx.model);
   };

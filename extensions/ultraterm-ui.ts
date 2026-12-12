@@ -6,6 +6,7 @@ import { isAbsolute, resolve, relative, join } from "node:path";
 import { getPrimaryHostIdentity } from "../src/primary-host.ts";
 import { activeHarnessId, harnessManifestPaths, harnessProfileDirs, levels, readHarnessProfiles, type HarnessProfile, type Thinking } from "../src/harness-profiles.ts";
 import { isModelRouteAllowed } from "../src/model-route-policy.ts";
+import { retirementStatePath } from "../src/model-retirement.ts";
 import { curatedPickerModels, sharedPickerModels } from "../src/model-visibility.ts";
 import { assertActiveModelIdentity, RetiredModelSelectionError } from "../src/retired-model-selection.ts";
 import { createUiStream } from "../src/ui-stream.ts";
@@ -85,10 +86,10 @@ export function configRevision(directory = nativeConfigDir(), manifests: readonl
   // The selected harness manifest is part of the picker's input, so a profile
   // add, rename or removal must be observable as a new revision and reach both
   // pickers on the same bounded offline reload as a native config change.
-  const curated = [`harness:${activeHarnessId()}`, ...manifests.map(path => {
+  const curated = [`harness:${activeHarnessId()}`, ...[...manifests, retirementStatePath()].map(path => {
     try {
       const stat = statSync(path, { throwIfNoEntry: false });
-      return `harness:${path}:${stat ? `${stat.mtimeMs}:${stat.size}` : "absent"}`;
+      return `harness:${path}:${stat ? `${stat.ino}:${stat.mtimeMs}:${stat.size}` : "absent"}`;
     } catch {
       return `harness:${path}:unreadable`;
     }

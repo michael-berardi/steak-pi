@@ -28,6 +28,7 @@ import {
 import { abortError, sessionScheduler, type SessionScheduler } from "./scheduler.ts";
 import { MIN_RESUME_BUDGET_MS, transientFailure } from "./auto-resume.ts";
 import { MAX_LOCAL_CONTINUATIONS, isLocalRoute } from "./local-budget.ts";
+import { retiredRoutes } from "../model-retirement.ts";
 import { classifyFailure } from "./route-evidence.ts";
 import { defaultMachineSlots, type MachineCapacitySnapshot, type MachineSlots, type NoopSlots } from "./machine-slots.ts";
 import { resolveTaskDependencies } from "./policy.ts";
@@ -782,7 +783,9 @@ export class SubagentCoordinator {
               }
             }
             let nextAlternateIndex = alternateIndex + 1;
-            while (policy && nextAlternateIndex < policy.alternates.length && visitedRoutes.has(policy.alternates[nextAlternateIndex])) {
+            const retired = policy && nextAlternateIndex < policy.alternates.length ? retiredRoutes() : undefined;
+            while (policy && nextAlternateIndex < policy.alternates.length &&
+              (visitedRoutes.has(policy.alternates[nextAlternateIndex]) || retired?.has(policy.alternates[nextAlternateIndex]))) {
               nextAlternateIndex += 1;
             }
             const candidateAlternate = policy?.alternates[nextAlternateIndex];

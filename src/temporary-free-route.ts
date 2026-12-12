@@ -5,6 +5,8 @@ import { dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRetiredModelSelector } from "./retired-model-selection.ts";
+import { isProviderRetired } from "./model-retirement.ts";
+import { completeListingResponse, observePublicListing } from "./model-retirement-catalog.ts";
 import { isHiddenModel } from "./model-visibility.ts";
 import { routingConfig, routingConfigPath, RoutingConfigError } from "./routing-config.ts";
 
@@ -136,6 +138,7 @@ export function activeTemporaryWorkerRoute(path = temporaryRoutePath(), now = Da
   if (status.state !== "active") return undefined;
   // A previously expired cached route may become active if the clock moves backwards.
   if (!isSupportedTemporaryFreeIdentity(status.config!.provider, status.config!.model)) return failConfig();
+  if (isProviderRetired({ provider: status.config!.provider, id: status.config!.model })) return undefined;
   return status.config;
 }
 /** A rejected temporary route must not prevent the independent model guards from loading. */
@@ -164,7 +167,8 @@ function zeroPrices(value: any): boolean {
     Object.values(value).every(p => (typeof p === "string" && /^(?:0+(?:\.0+)?)(?:e[+-]?\d+)?$/i.test(p)) || p === 0);
 }
 const capable = (p: unknown): boolean => Array.isArray(p) && ["tools", "tool_choice"].every(k => p.includes(k)) && (p.includes("reasoning") || p.includes("reasoning_effort"));
-async function officialJSON(url: string, fetcher: typeof fetch, limit: number): Promise<any> {
+async function officialJSON(url: string, fetcher: typeof fetch, limit: number,
+  onListing?: (body: unknown) => Promise<void>): Promise<any> {
   let response: Response;
   try { response = await fetcher(url, { signal: AbortSignal.timeout(10_000), redirect: "error", headers: { Accept: "application/json" } }); }
   catch { throw new TemporaryFreeRouteMetadataUnavailableError(); }
@@ -174,7 +178,9 @@ async function officialJSON(url: string, fetcher: typeof fetch, limit: number): 
   const chunks: Uint8Array[] = []; let size = 0;
   try {
     for (;;) { const { done, value } = await reader.read().catch(() => { throw new TemporaryFreeRouteMetadataUnavailableError(); }); if (done) break; size += value.length; if (size > limit) return denyMetadata(); chunks.push(value); }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (onListing && completeListingResponse(response)) await onListing(body);
+    return body;
   } finally { await reader.cancel().catch(() => {}); }
 }
 /** Lazy official metadata only, never a model call; concurrent requests share proof.
@@ -192,7 +198,9 @@ export async function ensureTemporaryFreeMetadata(id: string, fetcher: typeof fe
   }
   if (inflight.size >= 32) return denyMetadata();
   const work = (async () => {
-    const catalog = await officialJSON(`${FREE_BASE_URL}/models`, fetcher, 16 * 1024 * 1024);
+    const startedAt = Date.now();
+    const catalog = await officialJSON(`${FREE_BASE_URL}/models`, fetcher, 16 * 1024 * 1024,
+      body => observePublicListing(FREE_PROVIDER, body, [id], startedAt));
     const matches = Array.isArray(catalog?.data) ? catalog.data.filter((m: any) => m.id === id) : [];
     if (matches.length !== 1) return denyMetadata();
     const m = matches[0];

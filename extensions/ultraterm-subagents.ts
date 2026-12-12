@@ -26,6 +26,7 @@ import { assertKnownClaudeAccount, resolveClaudeAccount } from "../src/subagents
 import { assertActiveModelSelector } from "../src/retired-model-selection.ts";
 import { loadWorkerProfiles, resolveWorkerSelection, resolveClaudeCodeSelection, assertClaudeCodeImageAdmission, admitClaudeCodeRoute, claudeCodeModelName, claudeCodeRouteModel, claudeCodeRouteOfProfile, claudeFallbackTier, defaultClaudeCodeRoute, isClaudeCodeEffort, resolveClaudeCodeEffortDetail, CLAUDE_CODE_EFFORTS, CLAUDE_CODE_ROUTES, type ClaudeFallbackTier, type ResolvedClaudeCodeEffort, type WorkerProfile } from "../src/subagents/model-selection.ts";
 import { admitClaudeApiRoute, claudeApiConcurrency, claudeApiModelOf, CLAUDE_API_ROUTES, formatClaudeApiReceipt, isClaudeApiRoute, resolveClaudeApiSelection, stampClaudeApiRun } from "../src/subagents/claude-api-route.ts";
+import { isProviderRetired } from "../src/model-retirement.ts";
 import { AUTOMATIC_CHAIN_APPROVAL, NoChainRouteError, defaultWorkerChain, dshStepBlockReason, isAdmittedFreeStep, isDefaultChainExhausted, onlyWhenSkipReason, type ChainOptions, type TaskClassStep, type TaskClassWalk, type WorkerRouteStep } from "../src/model-route-policy.ts";
 import { admitDshRoute, dshEffortOf, dshRouteModel, dshRouteOf, dshRouteShapeRefusal, resolveDshEffort } from "../src/subagents/dsh-routes.ts";
 import { analyzeWaveClasses, applyInferredTaskClasses, configuredTaskClass, ignoredTaskClass, resolveTaskClassWalk, type WaveTaskClass } from "../src/subagents/task-class.ts";
@@ -691,6 +692,7 @@ async function resolveImplicitWorkerRoute(
   const held = heldRoutes(fallThroughs);
   const isFree = freeStepPredicate(ctx);
   const heldBlock = (step: WorkerRouteStep): string | undefined => {
+    if (isProviderRetired(step)) return "the provider withdrew this model";
     const routeName = step.harness === "steak-dsh" ? dshRouteOf(step) : routeOfStep(step);
     const nowMs = dependencies.now?.() ?? Date.now();
     // A free route that refused with a rate limit stays out for a short cooldown across dispatches.

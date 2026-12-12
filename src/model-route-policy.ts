@@ -1,5 +1,7 @@
 import type { TaskClassDecision } from "./subagents/types.ts";
 import type { RankCandidate } from "./subagents/route-ranking.ts";
+import { isProviderRetired, recordProviderError, removalCause } from "./model-retirement.ts";
+import { observeCatalog } from "./model-retirement-catalog.ts";
 import { withCatalogExtras } from "./catalog-extras.ts";
 import { isContentFilterRefusal } from "./content-filter-refusal.ts";
 import type { ExtensionContext, ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -129,6 +131,7 @@ export function assertModelRoute(model: { id: string; name?: string; provider: s
 
 export function assertSubscriptionRequest(model: Model, usingOAuth: boolean): void {
   assertModelRoute(model);
+  if (isProviderRetired(model)) throw new Error(`The provider withdrew ${model.provider}/${model.id}. Choose another model until it returns.`);
   const pinned = pinnedRouteChecks(model, true);
   if (pinned.length === 0) return;
   const served = pinned.some((check) => (!check.oauth || usingOAuth) && (!check.api || model.api === check.api) &&
@@ -175,13 +178,25 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
     assertSubscriptionRequest(model, oauth);
     return oauth;
   };
+  // Observe the original SDK terminal result without consuming or replaying its iterator.
+  // A hop may swallow that error before it reaches a worker or interactive message.
+  const observe = <T extends NativeStream>(model: Model, stream: T): T => {
+    if (typeof stream?.result === "function") {
+      void stream.result().then(message => {
+        if (message?.stopReason === "error" && message.provider === model.provider && message.model === model.id && message.errorMessage) {
+          return recordProviderError(model.provider, model.id, message.errorMessage);
+        }
+      }).catch(() => { /* Retirement is advisory and never replaces a transport result. */ });
+    }
+    return stream;
+  };
   const guarded: Provider = {
     ...provider,
     // Pi's composer uses the base catalog to decide whether to call this
     // provider or bypass it through a global API implementation. Preserve real
     // API coverage here; filter availability below, never dispatch coverage.
     getModels: () => provider.getModels(),
-    ...(provider.refreshModels ? { refreshModels: provider.refreshModels.bind(provider) } : {}),
+    ...(provider.refreshModels ? { refreshModels: observeCatalog(provider) } : {}),
     filterModels(models, credential) {
       const filtered = provider.filterModels ? provider.filterModels(models, credential) : models;
       // This snapshot is the choice source native `/model` renders and the one
@@ -195,10 +210,10 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
       check(model);
       if (isTemporaryFreeModel(model)) return gatedMeteredStream(model, async () => {
         await ensureTemporaryFreeMetadata(model.id); assertTemporaryFreeRequest(model); return false;
-      }, async () => undefined, () => provider.stream(model, context, temporaryFreeOptions(model, options)), options?.signal, () => true);
+      }, async () => undefined, () => observe(model, provider.stream(model, context, temporaryFreeOptions(model, options))), options?.signal, () => true);
       const inner = metering && !isSubscriptionOrLocalRoute(model, false)
-        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.stream(model, context, options), options?.signal, () => approval?.(model) === true || isProvenFreeRoute(model), () => approvalRefusal(approval, model))
-        : provider.stream(model, context, options);
+        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => observe(model, provider.stream(model, context, options)), options?.signal, () => approval?.(model) === true || isProvenFreeRoute(model), () => approvalRefusal(approval, model))
+        : observe(model, provider.stream(model, context, options));
       return chain ? withPreOutputChainFallback(inner as unknown as NativeStream, model, options?.signal, chain,
         (target) => chainRouteStream(chain, target, options, (provider, target) => provider.stream(target, context, options))) : inner;
     },
@@ -206,10 +221,10 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
       check(model);
       if (isTemporaryFreeModel(model)) return gatedMeteredStream(model, async () => {
         await ensureTemporaryFreeMetadata(model.id); assertTemporaryFreeRequest(model); return false;
-      }, async () => undefined, () => provider.streamSimple(model, context, temporaryFreeOptions(model, options)), options?.signal, () => true);
+      }, async () => undefined, () => observe(model, provider.streamSimple(model, context, temporaryFreeOptions(model, options))), options?.signal, () => true);
       const inner = metering && !isSubscriptionOrLocalRoute(model, false)
-        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.streamSimple(model, context, options), options?.signal, () => approval?.(model) === true || isProvenFreeRoute(model), () => approvalRefusal(approval, model))
-        : provider.streamSimple(model, context, options);
+        ? gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => observe(model, provider.streamSimple(model, context, options)), options?.signal, () => approval?.(model) === true || isProvenFreeRoute(model), () => approvalRefusal(approval, model))
+        : observe(model, provider.streamSimple(model, context, options));
       return chain ? withPreOutputChainFallback(inner, model, options?.signal, chain,
         (target) => chainRouteStream(chain, target, options, (provider, target) => provider.streamSimple(target, context, options))) : inner;
     },
@@ -217,9 +232,9 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
       check(model);
       if (isTemporaryFreeModel(model)) throw new TemporaryFreeRouteRequestError("Temporary free route denied: deferred requests are unsupported.");
       if (metering && !isSubscriptionOrLocalRoute(model, false)) {
-        return gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => provider.fetchDeferred!(model, handle, options), options?.signal, () => approval?.(model) === true || isProvenFreeRoute(model), () => approvalRefusal(approval, model));
+        return gatedMeteredStream(model, () => requestOAuth(model, options), metering, () => observe(model, provider.fetchDeferred!(model, handle, options)), options?.signal, () => approval?.(model) === true || isProvenFreeRoute(model), () => approvalRefusal(approval, model));
       }
-      return provider.fetchDeferred!(model, handle, options);
+      return observe(model, provider.fetchDeferred!(model, handle, options));
     }) as NonNullable<Provider["fetchDeferred"]> } : {}),
     ...(provider.cancelDeferred ? { cancelDeferred: (async (model, handle, options) => {
       check(model);
@@ -521,6 +536,7 @@ export function isAdmittedFreeStep(model: Model, step: { harness?: string }): bo
  * `steak-dsh` step additionally needs an API-key login (never OAuth-only) and a resolved
  * steak-dsh executable; its inner route passes every check a Pi-native step passes. */
 function eligibleChainRoute(registry: ChainRegistry, step: WorkerRouteStep, requireImages: boolean, approve: PaidApproval): Model | undefined {
+  if (isProviderRetired(step)) return undefined;
   const model = registry.find(step.provider, step.id);
   // Exact route identity only: a fake/collapsed registry must not satisfy a step.
   if (!model || model.provider !== step.provider || model.id !== step.id) return undefined;
@@ -600,7 +616,7 @@ function chainRouteStream(chain: ChainFallbackOptions, target: Model, options: {
  * Pre-output-only hop to the next authenticated route of one ordered chain. It fires
  * only when the attempt failed before any content/tool event with a class
  * {@link eligibleChainFallback} accepts (transient transport plus a proven exhausted
- * subscription plan), so nothing observed or executed is ever replayed. Each
+ * subscription plan) or a confirmed provider withdrawal. Nothing observed or executed is ever replayed. Each
  * forwarded event keeps the real answering provider/model, and the wrapper never
  * revisits a route. This is the runtime half of the automatic chain, not a selection
  * shortcut: a route absent from the registry is skipped at selection instead.
@@ -627,7 +643,9 @@ export function withPreOutputChainFallback(
           // A start event is only metadata; content/tool starts permanently end fallback.
           if (event.type !== "start" && event.type !== "error") emitted = true;
           if (event.type === "error" && !emitted && !signal?.aborted && event.error.stopReason !== "aborted" &&
-              eligibleChainFallback(event.error.errorMessage ?? "")) {
+              (eligibleChainFallback(event.error.errorMessage ?? "") ||
+                (event.error.provider === current.provider && event.error.model === current.id &&
+                  removalCause(current.provider, event.error.errorMessage ?? "", current.id) && isProviderRetired(current)))) {
             // Trust the error's own identity: a same-provider retry inside a provider
             // wrapper must not make the chain hop back to the route that just failed.
             const failed: WorkerRouteStep = { provider: event.error.provider ?? current.provider, id: event.error.model ?? current.id };
@@ -758,6 +776,7 @@ export function selectChainedWorkerModel(registry: ChainRegistry, chain: readonl
 export function dshStepBlockReason(registry: ChainRegistry, step: WorkerRouteStep, options: ChainOptions = {}): string | undefined {
   if (step.harness !== "steak-dsh") return undefined;
   const inner = `${step.provider}/${step.id}`;
+  if (isProviderRetired(step)) return `the provider withdrew ${inner}`;
   const model = registry.find(step.provider, step.id);
   if (!model || model.provider !== step.provider || model.id !== step.id) return `the Pi model registry does not know the inner model ${inner}`;
   if (model.input?.includes("text") !== true) return `the inner model ${inner} does not advertise text input`;

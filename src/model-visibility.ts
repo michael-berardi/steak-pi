@@ -1,3 +1,4 @@
+import { retiredRoutes } from "./model-retirement.ts";
 import { routingConfigOrEmpty } from "./routing-config.ts";
 
 /**
@@ -40,10 +41,11 @@ export const isRemovedOpenRouterFlash = isHiddenModel;
 /**
  * Shared availability filter: the single source native `/model` and the
  * UltraTerm composer list render. Preserves the caller's order and drops only
- * the operator's hidden routes.
+ * manual hides and exact, reversible provider withdrawals.
  */
 export function sharedPickerModels<T extends Route>(models: readonly T[]): T[] {
-  return models.filter(model => !isHiddenModel(model));
+  const retired = retiredRoutes();
+  return models.filter(model => !retired.has(`${model.provider}/${model.id}`) && !isHiddenModel(model));
 }
 
 /**

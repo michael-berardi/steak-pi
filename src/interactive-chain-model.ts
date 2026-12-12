@@ -23,6 +23,7 @@
  */
 import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import { eligibleChainFallback, nextChainRoute, selectChainedWorkerModel, type ChainFallbackOptions, type ChainRegistry, type WorkerRouteStep } from "./model-route-policy.ts";
+import { isProviderRetired } from "./model-retirement.ts";
 import { routingConfigOrEmpty, type InteractiveChainModelConfig } from "./routing-config.ts";
 import { readProviderQuota, type QuotaSnapshot } from "./subagents/provider-quota.ts";
 
@@ -81,21 +82,22 @@ export function createInteractiveChainRoute(options: InteractiveChainRouteOption
     const config = options.config ?? interactiveChainModelConfig();
     const chain = interactiveChainSteps(config);
     const requireImages = config?.chain === "multimodalWorkerChain";
-    if (request.reason === "continuation" && request.previous) {
+    if (request.reason === "continuation" && request.previous && !isProviderRetired(request.previous.model)) {
       return { model: request.previous.model, thinkingLevel: request.previous.thinkingLevel ?? request.thinkingLevel };
     }
     if (request.reason === "retry" && request.failed) {
       const failed = request.failed;
       const thinkingLevel = failed.thinkingLevel ?? request.thinkingLevel;
       const cause = failed.message.errorMessage ?? "";
-      if (eligibleChainFallback(cause)) {
+      const withdrawn = isProviderRetired(failed.model);
+      if (withdrawn || eligibleChainFallback(cause)) {
         const next = nextChainRoute(options.registry, chain, { provider: failed.model.provider, id: failed.model.id }, { requireImages });
         if (next && (next.provider !== failed.model.provider || next.id !== failed.model.id)) {
           options.onHop?.({ provider: failed.model.provider, id: failed.model.id }, next, cause);
           return { model: next, thinkingLevel };
         }
       }
-      return { model: failed.model, thinkingLevel };
+      if (!withdrawn) return { model: failed.model, thinkingLevel };
     }
     // A quota snapshot is only needed when a step carries an `onlyWhen` condition;
     // otherwise the router is never asked (unknown usage skips nothing, as for workers).
