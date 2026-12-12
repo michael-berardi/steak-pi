@@ -13,27 +13,7 @@ Steak Pi also ships inside [UltraTerm](https://paretocybernetics.com/software/).
 
 ## Measured
 
-ParetoBench harness runs on 2026-12-11: 20 small Python tasks, two repeats, hidden deterministic checkers, paired on (task, repeat), Steak Pi 0.50.2 on Pi 1.0.4. Small Python tasks, not a claim about every workload; cost is list price applied to token counts.
-
-**Claude Sonnet 5.5** (one Claude Code login):
-
-| Harness | Correct | Cost per run | Median time | Cost vs Claude Code (95%) | Time vs Claude Code (95%) |
-|---|---|---|---|---|---|
-| Claude Code 2.1.345 | 40/40 | $0.0192 | 11.1 s | 1.00 | 1.00 |
-| Gauss 0.4.2 | 40/40 | $0.0094 | 10.8 s | 0.49 (0.45 to 0.53) | 0.94 (0.85 to 1.05) |
-| Steak Pi 0.50.2 | 40/40 | $0.0099 | 14.9 s | 0.52 (0.46 to 0.58) | 1.29 (1.17 to 1.43) |
-
-**DeepSeek V4.1 Flash** (OpenRouter route):
-
-| Harness | Correct | Cost per run | Median time | Cost vs stock DSH (95%) | Time vs stock DSH (95%) |
-|---|---|---|---|---|---|
-| DeepSeek Harness 0.2.2-rc.1 (stock) | 40/40 | $0.00104 | 33.6 s | 1.00 | 1.00 |
-| Gauss 0.4.2 | 40/40 | $0.00078 | 23.4 s | 0.75 (0.57 to 0.95) | 0.69 (0.58 to 0.82) |
-| Pi 1.0.4 (stock) | 40/40 | $0.00073 | 25.8 s | 0.71 (0.57 to 0.84) | 0.78 (0.66 to 0.90) |
-| Steak DSH 0.22.0 | 40/40 | $0.00056 | 31.6 s | 0.54 (0.45 to 0.67) | 0.83 (0.70 to 0.99) |
-| Steak Pi 0.50.2 | 40/40 | $0.00058 | 27.5 s | 0.56 (0.45 to 0.72) | 0.71 (0.60 to 0.83) |
-
-Steak Pi cost less than Claude Code in 39 of 40 paired Sonnet runs and sent 0.19x the input tokens, but ran 1.29x Claude Code's time on these 10 to 15 second tasks: its workers, compaction and checks are built for long sessions. Harness overhead on the scripted fixtures (startup, memory, first-request size) is in [benchmarks/overhead](benchmarks/overhead/README.md). Full rows: [ParetoBench results](https://github.com/michael-berardi/paretobench/tree/main/benchmarks).
+ParetoBench harness runs on 2026-12-11 (20 small Python tasks, two repeats, hidden deterministic checkers, paired on task and repeat; Steak Pi 0.50.2 on Pi 1.0.4, every harness stock): on a frontier subscription model Steak Pi solved 40/40 at 0.52x the reference harness's cost (95% CI 0.46 to 0.58) and 1.29x its time; on a low-cost API model it solved 40/40 at 0.56x the stock reference harness's cost (0.45 to 0.72) and 0.71x its time (0.60 to 0.83). Small tasks, not a claim about every workload; cost is list price applied to token counts. Its workers, compaction and checks are built for long sessions, which costs time on 10 to 15 second tasks. Per-model tables and full rows are published with ParetoBench. Harness overhead on the scripted fixtures (startup, memory, first-request size) is in [benchmarks/overhead](benchmarks/overhead/README.md).
 
 ## Install
 

@@ -2,6 +2,8 @@
 
 ## 0.50.8 (2026-12-11)
 
+- **agy (Gemini subscription) runs the model you picked, including the subscription's Claude models (`extensions/agy/acp/options.ts`, `extensions/agy/acp/session.ts`).** `agy models` lists effort variants (`<base>-high`) while an ACP session offers base models plus a separate thinking level, so an effort-suffixed id never matched and the turn silently ran on the session's default model, spending another quota bucket. The id now maps to the base model and its effort (re-picked after the switch, since models offer different levels), and a model the session does not offer is refused by name before any prompt is sent.
+- **README benchmark summary is model-neutral**, so the shipped-file neutrality test passes again (it failed on main since the 0.50.2 benchmark refresh).
 - **An empty or malformed `ultraterm_subagents` call is refused by name as a normal tool error result, never as an opaque host failure (`extensions/ultraterm-subagents.ts`).** A parent called the tool twice with no arguments, got only `[Tool result missing due to internal error]`, nothing launched, and believed it had dispatched. The call is now validated before any of its fields are read: `goal` and a non-empty `tasks` array are required, every task needs `label` and `task`, and each refusal names the missing or invalid fields and says `nothing was launched`. The same check runs from `prepareArguments`, so it fires before the host's own schema validation, and a `ToolArgumentError` from anywhere in the handler becomes an error result naming its cause instead of escaping. Regression tests cover `{}`, `undefined`, partial calls, malformed tasks, `prepareArguments`, and a valid dispatch that still runs.
 
 ## 0.50.7 (2026-12-11)
