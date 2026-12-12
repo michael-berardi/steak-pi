@@ -309,6 +309,9 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         context: contextSnapshot(ctx, pi),
         planRoute,
         proratedCost,
+        weeklySpend: planRoute && proratedCost == null && effectiveProvider
+          ? spendTracker.weeklySpend(effectiveProvider) : undefined,
+        gptMeterPending: planRoute && !!effectiveProvider && planPool(effectiveProvider) === "codex",
         suppressActiveStatus: isCompactBurstActive(ctx.sessionManager as object | undefined),
       };
     };

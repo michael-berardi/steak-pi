@@ -82,6 +82,8 @@ export interface FooterSnapshot {
   planRoute?: boolean;
   /** Prorated USD share of the active subscription plan consumed by this session (null/undefined when unknown). */
   proratedCost?: number | null;
+  weeklySpend?: number;
+  gptMeterPending?: boolean;
   /** Suppress duplicate footer `thinking`/`tool` badge while an active compact burst already renders it above. */
   suppressActiveStatus?: boolean;
   extensionStatuses?: readonly string[];
@@ -453,7 +455,12 @@ function composerMetrics(
       metrics.push({ text: formatDollars(cost), paint: palette.muted });
       return metrics;
     }
-    metrics.push({ text: "plan", paint: palette.muted });
+    // A labeled weekly value is an account reading. Never sum it with session costs.
+    const week = snapshot.weeklySpend;
+    const text = typeof week === "number" && Number.isFinite(week) && week >= 0
+      ? `week ${formatDollars(week)}`
+      : snapshot.gptMeterPending ? "meter pending" : "plan";
+    metrics.push({ text, paint: palette.muted });
     return metrics;
   }
   metrics.push({ text: formatDollars(cost), paint: palette.muted });

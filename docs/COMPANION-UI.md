@@ -159,7 +159,9 @@ session's prorated USD share (`$0.036`) computed from operator-configured plan
 pricing (`~/.ultraterm/spend.json` and optional `~/.config/ultraterm/spend-plans.json`)
 and local quota/telemetry snapshots (combined with any metered spend in mixed
 sessions without double-counting OAuth list costs, or falling back honestly to
-`plan` when pricing or quota data is unavailable). Session token totals sum
+`plan` when pricing or quota data is unavailable). While GPT session indexing
+catches up, `week $4.600` shows the account's prorated weekly consumption.
+A missing or stale GPT reading shows `meter pending`. Session token totals sum
 granular buckets when present and fall back to a high-water `usage.totalTokens`
 watermark only when no granular buckets exist, `agy acp` records per-step usage
 on both tool-use and final turns, and server-learned ACP context windows persist

@@ -1051,6 +1051,20 @@ export class ProratedSpendTracker {
     return state;
   }
 
+  /** A labeled account total while telemetry is still indexing this session. */
+  weeklySpend(provider: string): number | undefined {
+    if (this.disposed || planPool(provider) !== "codex") return;
+    const state = this.cache.get("codex");
+    const quota = state?.quota;
+    const nowSeconds = Math.floor(this.now() / 1000);
+    if (!state?.plan || !quota || quota.windowSeconds !== WEEK_SECONDS
+        || quota.capturedAt > nowSeconds || !quota.resetsAt || quota.resetsAt <= nowSeconds) return;
+    return computeProratedSessionSpend({
+      plan: state.plan, quota, nowSeconds,
+      sessionTokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    })?.windowSpendUsd;
+  }
+
   /** Trigger a bounded background refresh of plan config, quota snapshot, and window usage. */
   refresh(provider: string, force = false, sessionFile?: string): void {
     if (this.disposed || !provider) return;

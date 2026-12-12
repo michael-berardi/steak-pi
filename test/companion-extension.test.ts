@@ -381,7 +381,9 @@ describe("companion extension OAuth flat-plan classification", () => {
       });
       const entries = [turn(model, 900, reset - 604801), turn(model, 60, now - 3), turn(legacy, 40, now - 2)];
       const options = { model, registryModels: [model, legacy], entries, sessionFile: "/a", isUsingOAuth: () => true };
-      expect(await renderBandFor(options)).toMatch(/\bplan\b/); // no telemetry database
+      // The weekly meter is already known while the per-session index catches up.
+      expect(await renderBandFor(options)).toContain("week $4.600");
+      expect(await renderBandFor(options)).not.toContain("plan");
       execFileSync("sqlite3", [join(root, "telemetry.sqlite3"), `
         CREATE TABLE telemetry_files(path TEXT PRIMARY KEY, source_session_id TEXT, device INTEGER, inode INTEGER);
         CREATE TABLE telemetry_records(file_path TEXT, timestamp INTEGER, provider TEXT, model TEXT, input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER);
