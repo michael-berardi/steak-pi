@@ -567,8 +567,8 @@ export function resolvePlanForProvider(
   const home = options.homeDir ?? homedir();
   const env = options.env ?? process.env;
 
-  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan" || normalized === "google-gemini-cli") {
-    const plan = plans.find((p) => p.provider === "antigravity" || p.provider === "agy" || p.provider === "google-ai-plan" || p.provider === "google-gemini-cli");
+  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-gemini-cli") {
+    const plan = plans.find((p) => p.provider === "antigravity" || p.provider === "agy" || p.provider === "google-gemini-cli");
     return { plan };
   }
 
@@ -618,7 +618,10 @@ export function readQuotaWindow(
   const home = options.homeDir ?? homedir();
   const env = options.env ?? process.env;
 
-  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan" || normalized === "google-gemini-cli") {
+  // Eligible coding apps share a separate monthly allowance. Neither Antigravity's weekly
+  // status nor an unverified ledger sample proves the remaining direct-plan balance.
+  if (normalized === "google-ai-ultra" || normalized === "google-ai-plan") return null;
+  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-gemini-cli") {
     const snap = readJsonFile(join(home, ".ultraterm", "antigravity", "usage.json")) as {
       available?: unknown;
       capturedAt?: unknown;
@@ -727,7 +730,7 @@ export function readQuotaWindow(
 /** Ordered list of `telemetry_records.provider` values representing a Steak Pi provider's pool. */
 export function telemetryProvidersFor(provider: string): string[] {
   const normalized = provider.trim().toLowerCase();
-  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan" || normalized === "google-gemini-cli") {
+  if (normalized === "agy" || normalized === "antigravity" || normalized === "google-gemini-cli") {
     // Prefer the canonical Antigravity CLI transcript stream (which captures both direct
     // and Steak Pi `agy acp` sessions without double-counting); fall back to Pi's `agy`
     // (and `google-gemini-cli` when queried for Gemini CLI OAuth).
@@ -742,7 +745,7 @@ export function telemetryProvidersFor(provider: string): string[] {
 
 function usesExternalTranscripts(provider: string): boolean {
   const normalized = provider.trim().toLowerCase();
-  return normalized === "agy" || normalized === "antigravity" || normalized === "google-ai-plan" || normalized === "claude-code";
+  return normalized === "agy" || normalized === "antigravity" || normalized === "claude-code";
 }
 
 function escapeSqlLiteral(value: string): string {

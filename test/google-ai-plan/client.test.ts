@@ -41,13 +41,45 @@ describe("Google AI Ultra plan OAuth client", () => {
   });
 });
 
-import { piShipsGoogleAiPlan } from "../../extensions/google-ai-plan/index.ts";
-describe("step-aside when Pi ships the provider", () => {
-  it("steps aside only when pi-ai exports googleAiPlanProvider", async () => {
-    expect(await piShipsGoogleAiPlan(async () => ({ googleAiPlanProvider: () => ({}) }))).toBe(true);
-    expect(await piShipsGoogleAiPlan(async () => { throw new Error("Cannot find module"); })).toBe(false);
-    expect(await piShipsGoogleAiPlan(async () => ({}))).toBe(false);
-    // The pinned Pi does not ship it yet, so the port registers.
-    expect(await piShipsGoogleAiPlan()).toBe(false);
+import googlePlan from "../../extensions/google-ai-plan/index.ts";
+
+describe("official Pi owns Google AI Ultra", () => {
+  function status(models: unknown[], entries: unknown[] = [], oauth = true) {
+    let command: ((args: string, ctx: unknown) => void) | undefined;
+    const messages: string[] = [];
+    googlePlan({
+      registerProvider() { throw new Error("must not add a port or replace the native provider"); },
+      registerCommand(name: string, options: { handler: typeof command }) {
+        expect(name).toBe("google-ai-ultra-status");
+        command = options.handler;
+      },
+    } as never);
+    expect(command).toBeDefined();
+    command!("", {
+      modelRegistry: { getAll: () => models, isUsingOAuth: () => oauth },
+      sessionManager: { getEntries: () => entries },
+      ui: { notify: (s: string) => messages.push(s) },
+    });
+    return messages.join("\n");
+  }
+  const direct = { provider: "google-ai-ultra", id: "sample", api: "google-interactions", baseUrl: "https://generativelanguage.googleapis.com/v1beta" };
+  it("does not substitute AGY, the legacy port, the API-key provider or a proxy for a native route", () => {
+    for (const models of [[], [{ ...direct, provider: "agy" }], [{ ...direct, provider: "google" }],
+      [{ ...direct, provider: "google-ai-plan" }], [{ ...direct, api: "other" }], [{ ...direct, baseUrl: "https://example.org" }]]) {
+      expect(status(models)).toContain("not available");
+    }
+    expect(status([direct], [], false)).toContain("OAuth not confirmed");
+  });
+  it("reports only direct local session usage, never a balance based on AGY or token counts", () => {
+    const entry = (provider: string, model: string, api = direct.api) => ({ type: "message", message: {
+      role: "assistant", provider, model, api, usage: { input: 10, output: 2, cacheRead: 5, cacheWrite: 1 },
+    } });
+    const result = status([direct, { ...direct, id: "second" }], [entry(direct.provider, "sample"), entry(direct.provider, "sample"),
+      entry(direct.provider, "second"), entry("agy", "sample"), entry("google", "sample"), entry("google-ai-plan", "sample"),
+      entry(direct.provider, "sample", "other"), entry(direct.provider, "unknown")]);
+    expect(result).toContain("sample: 36");
+    expect(result).toContain("second: 18");
+    expect(result).toContain("remaining: unknown");
+    expect(result).not.toContain("%");
   });
 });

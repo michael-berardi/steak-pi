@@ -81,6 +81,19 @@ export function toolPaletteFor(theme: Theme | undefined): ToolPalette {
 
 export type ToolStepStatus = "preparing" | "running" | "done" | "error" | "interrupted";
 
+// Pi 1.10 supplies these to native renderers. Older hosts and replayed records lack them.
+// Retain only the hints, never the original component, arguments or renderer state.
+const defaultRenderHints = {
+  durationMs: undefined,
+  outputPad: 0,
+  keyText: () => "",
+  keyHint: (_key: string, description: string) => description,
+};
+function renderHints(context: ToolRenderContext) {
+  const { durationMs, outputPad, keyText, keyHint } = { ...defaultRenderHints, ...context };
+  return { durationMs, outputPad, keyText, keyHint };
+}
+
 export interface ToolCallRecord {
   toolCallId: string;
   toolName: string;
@@ -102,6 +115,7 @@ export interface ToolCallRecord {
   invalidate?: () => void;
   fallbackRenderers?: ToolRenderers;
   fallbackState: Record<string, unknown>;
+  renderHints?: ReturnType<typeof renderHints>;
   subagentRunId?: string;
   subagentRole?: "dispatch" | "poll" | "action";
 }
@@ -812,6 +826,7 @@ function renderNativeDetail(
       }
     }
     const makeCtx = (lastComponent: Component | undefined): ToolRenderContext => ({
+      ...(call.renderHints ?? defaultRenderHints),
       args: call.args,
       toolCallId: call.toolCallId,
       invalidate: invalidateAnchor ?? call.invalidate ?? (() => {}),
@@ -1299,6 +1314,7 @@ export class ToolBurstStore {
       expanded?: boolean;
       invalidate?: () => void;
       fallbackRenderers?: ToolRenderers;
+      renderContext?: ToolRenderContext;
     } = {},
   ): ToolCallRecord {
     this.openHubGroupId = undefined;
@@ -1310,6 +1326,7 @@ export class ToolBurstStore {
       if (opts.executionStarted) existing.executionStarted = true;
       if (opts.invalidate) existing.invalidate = opts.invalidate;
       if (opts.fallbackRenderers) existing.fallbackRenderers = opts.fallbackRenderers;
+      if (opts.renderContext) existing.renderHints = renderHints(opts.renderContext);
       if (opts.expanded !== undefined && opts.expanded !== existing.expanded) {
         existing.expanded = opts.expanded;
         this.handleExpansionChange(existing);
@@ -1384,6 +1401,7 @@ export class ToolBurstStore {
       }),
       invalidate: opts.invalidate,
       fallbackRenderers: opts.fallbackRenderers,
+      renderHints: opts.renderContext && renderHints(opts.renderContext),
       fallbackState: {},
     };
     this.calls.set(toolCallId, record);

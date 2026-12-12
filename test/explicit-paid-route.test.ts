@@ -7,8 +7,8 @@ import { dirname, join } from "node:path";
 import { findPackageJSON } from "node:module";
 import { pathToFileURL } from "node:url";
 import { createAllowlistApproval, createExplicitPaidApproval, createSelectedRouteApproval, isAllowlistedPaidRoute, PAID_ROUTE_FLAG, readApprovedPaidRoutes } from "../src/explicit-paid-route.ts";
-import { guardProvider, createRegistryGuard } from "../src/model-route-policy.ts";
-import { beginGoAttempt, observeGoQuota, hasConfirmedGoExhaustion, SUBSCRIPTION_FIRST_ERROR } from "../src/subscription-first-routing.ts";
+import { assertSubscriptionRequest, guardProvider, createRegistryGuard } from "../src/model-route-policy.ts";
+import { beginGoAttempt, observeGoQuota, hasConfirmedGoExhaustion, isFlatPlanRoute, isSubscriptionOrLocalRoute, SUBSCRIPTION_FIRST_ERROR } from "../src/subscription-first-routing.ts";
 import { OPENROUTER_BASE_URL, OPENROUTER_DEEPSEEK_ID, PAID_INCO_BASE_URL, PAID_ROUTES } from "./helpers/routing-fixture.ts";
 
 const sdk = findPackageJSON(import.meta.resolve("@earendil-works/pi-coding-agent"))!;
@@ -49,6 +49,69 @@ const drain = async (stream: ReturnType<Parameters<typeof guardProvider>[0]["str
 const ALLOWLIST_DENIAL = expect.stringContaining(SUBSCRIPTION_FIRST_ERROR);
 /** A denial with no paid-route approval at all: the subscription-first veto, never blaming the unconsulted allowlist. */
 const VETO_ONLY = expect.stringMatching(/^Paid route denied for \S+: subscription-first: opencode-go is configured \(subscriptionFirstProvider in ~\/\.config\/ultraterm\/routing\.json\) and has not reported quota exhaustion in this process\. This request carried no paid-route approval, so the paid-route allowlist was not consulted/);
+describe("native Google AI Ultra subscription", () => {
+  const ultra = { ...model, id: "gemini-4-neon", name: "Gemini 4 Neon", provider: "google-ai-ultra",
+    api: "google-interactions", baseUrl: "https://generativelanguage.googleapis.com/v1beta" } as Model;
+  const headers = { Authorization: "Bearer fixture-only" };
+  const proof = { source: "OAuth", auth: { headers } };
+  function setup(target = ultra, options: { oauth?: boolean; subscription?: boolean; source?: string } = {}) {
+    const base = { ...providerFor(target), baseUrl: ultra.baseUrl,
+      auth: { oauth: { isSubscription: options.subscription ?? true } } } as Parameters<typeof guardProvider>[0];
+    let current = base;
+    const getProviderAuth = vi.fn(async (id: string) => id === ultra.provider
+      ? { ...proof, source: options.source ?? proof.source }
+      : { source: "env", auth: { apiKey: "unrelated-fixture" } });
+    const approval = vi.fn(() => false);
+    createRegistryGuard(approval)({ getAll: () => [target], getRegisteredNativeProvider: () => undefined,
+      getProvider: () => current, registerProvider: next => { current = next; },
+      getProviderAuth, isUsingOAuth: () => options.oauth ?? true });
+    return { current, base, getProviderAuth, approval };
+  }
+  it("classifies native OAuth before the paid allowlist, including Pi's header-only resolution", async () => {
+    expect(() => assertSubscriptionRequest(ultra, true)).not.toThrow();
+    expect(isSubscriptionOrLocalRoute(ultra, true)).toBe(true);
+    expect(isFlatPlanRoute(ultra, true)).toBe(true);
+    const { current, base, getProviderAuth, approval } = setup();
+    for (const method of ["stream", "streamSimple"] as const) {
+      expect((await drain(current[method](ultra, emptyContext(), { headers: { authorization: headers.Authorization } })))[0].type).toBe("done");
+    }
+    expect(base.stream).toHaveBeenCalledTimes(2);
+    expect(getProviderAuth.mock.calls.map(([id]) => id)).toEqual([ultra.provider, ultra.provider]);
+    expect(approval).not.toHaveBeenCalled();
+  });
+  it("does not infer a subscription from an id, a loopback, an API key or a different transport", () => {
+    for (const change of [{ api: "google-generative-ai" }, { api: undefined }, { provider: "google" },
+      { provider: "google-ai-plan" }, { baseUrl: ultra.baseUrl + "?proxy=1" }, { baseUrl: ultra.baseUrl + "/other" },
+      { baseUrl: "http://localhost:1234" }, { baseUrl: "https://generativelanguage.googleapis.com.example/v1beta" }]) {
+      const changed = { ...ultra, ...change };
+      expect(isSubscriptionOrLocalRoute(changed, true)).toBe(false);
+      expect(isFlatPlanRoute(changed, true)).toBe(false);
+    }
+    expect(() => assertSubscriptionRequest(ultra, false)).toThrow(/verified OAuth/);
+    expect(() => assertSubscriptionRequest({ ...ultra, headers: { "x-goog-api-key": "fixture" } }, true)).toThrow(/verified OAuth/);
+    expect(isSubscriptionOrLocalRoute(ultra, false)).toBe(false);
+    expect(isFlatPlanRoute(ultra, false)).toBe(false);
+  });
+  it("rejects missing or overridden proof without invoking the delegate, even with a claimed paid approval", async () => {
+    for (const options of [{}, { headers: { Authorization: "Bearer different" } }, { apiKey: "different", headers },
+      { headers: { ...headers, "x-goog-api-key": "different" } }, { headers: { ...headers, authorization: headers.Authorization } }]) {
+      const { base } = setup();
+      const guarded = guardProvider(base, () => true, async () => undefined, undefined, async () => proof, () => true);
+      expect((await drain(guarded.streamSimple(ultra, emptyContext(), options)))[0].type).toBe("error");
+      expect(base.streamSimple).not.toHaveBeenCalled();
+    }
+    const unproven = setup().base;
+    const legacy = guardProvider(unproven, () => true, async () => undefined);
+    expect((await drain(legacy.streamSimple(ultra, emptyContext(), { headers })))[0].type).toBe("error");
+    expect(unproven.streamSimple).not.toHaveBeenCalled();
+    for (const options of [{ source: "env" }, { oauth: false }, { subscription: false }]) {
+      const { current, base } = setup(ultra, options);
+      expect((await drain(current.streamSimple(ultra, emptyContext(), { headers })))[0].type).toBe("error");
+      expect(base.streamSimple).not.toHaveBeenCalled();
+    }
+  });
+});
+
 describe("explicit paid route permission", () => {
   it("requires launch intent, selected model and persistent exact route; revocation is immediate", () => {
     const { path, approve } = approval();

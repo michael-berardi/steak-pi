@@ -193,7 +193,7 @@ describe("plan classification reuses subscriptionRouteChecks", () => {
         { provider: "anthropic", host: "api.anthropic.com", oauth: true },
         { provider: "openai-codex", host: "chatgpt.com", pathPattern: "^/backend-api(?:/|$)", oauth: true },
         { provider: "google-gemini-cli", host: "cloudcode-pa.googleapis.com", oauth: true },
-        { provider: "google-ai-plan", host: "generativelanguage.googleapis.com", pathPattern: "^/v1beta(?:/|$)", oauth: true },
+        { provider: "google-ai-ultra", host: "generativelanguage.googleapis.com", pathPattern: "^/v1beta$", oauth: true, exact: true },
         { provider: "opencode-go", host: "opencode.ai", pathPattern: "^/zen/go(?:/|$)" },
       ],
     });
@@ -201,13 +201,15 @@ describe("plan classification reuses subscriptionRouteChecks", () => {
       { provider: "anthropic", baseUrl: "https://api.anthropic.com" },
       { provider: "openai-codex", baseUrl: "https://chatgpt.com/backend-api" },
       { provider: "google-gemini-cli", baseUrl: "https://cloudcode-pa.googleapis.com" },
-      { provider: "google-ai-plan", baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
+      { provider: "google-ai-ultra", api: "google-interactions", baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
     ];
     for (const route of oauthRoutes) {
       expect(isFlatPlanRoute(route)).toBe(false);
       expect(isFlatPlanRoute(route, false)).toBe(false);
       expect(isFlatPlanRoute(route, true)).toBe(true);
     }
+    expect(isFlatPlanRoute({ provider: "google", baseUrl: "https://generativelanguage.googleapis.com/v1beta" }, true)).toBe(false);
+    expect(isFlatPlanRoute({ provider: "google-ai-ultra", baseUrl: "https://example.org/v1beta" }, true)).toBe(false);
     const nonOAuth = { provider: "opencode-go", baseUrl: "https://opencode.ai/zen/go/v1" };
     expect(isFlatPlanRoute(nonOAuth)).toBe(true);
     expect(isFlatPlanRoute(nonOAuth, false)).toBe(true);

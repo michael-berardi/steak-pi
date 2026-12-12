@@ -229,7 +229,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
             const fallbackCtx = { ...context, lastComponent: undefined };
             let cachedQuietCall: Component | undefined;
             return {
-              render(width: number): string[] {
+              render(width: number) {
                 if (store.isCompactEnabled() && !store.isGlobalExpanded() && (!sanitizeInline(action) || isQuietHubAction(action))) {
                   return [];
                 }
@@ -252,6 +252,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
             expanded: context.expanded,
             invalidate: context.invalidate,
             fallbackRenderers: fallback,
+            renderContext: context,
           });
 
           const callId = context.toolCallId;
@@ -285,7 +286,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
           });
 
           return {
-            render(width: number): string[] {
+            render(width: number) {
               if (!store.isCompactEnabled()) {
                 const slot = verboseSlots.get(callId);
                 if (slot) {
@@ -333,7 +334,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
             const fallbackCtx = { ...context, lastComponent: undefined };
             let cachedQuietRes: Component | undefined;
             return {
-              render(width: number): string[] {
+              render(width: number) {
                 if (store.isCompactEnabled() && !options?.expanded && !failed) {
                   return [];
                 }
@@ -357,6 +358,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
             expanded: options.expanded,
             invalidate: context.invalidate,
             fallbackRenderers: fallback,
+            renderContext: context,
           });
           store.applyResult(context.toolCallId, result, {
             isError: failed,
@@ -392,7 +394,7 @@ export default function compactToolsExtension(pi: ExtensionAPI): void {
 
           let cachedFallback: Component | undefined;
           return {
-            render(width: number): string[] {
+            render(width: number) {
               // In compact mode, and in verbose mode whenever `renderCall` owns the combined slot,
               // output is rendered strictly by `renderCall` so call+result stay ordered and never double.
               if (store.isCompactEnabled()) return mountedCallIds.has(callId) ? [] : store.renderForToolCall(callId, width, activeTheme);

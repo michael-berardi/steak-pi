@@ -1,22 +1,35 @@
-// Google AI Ultra plan provider, ported from earendil-works/pi PR 12614 until the pinned Pi ships it.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createGoogleAiPlanProvider } from "./provider.ts";
+import { collectUsage } from "../../src/tui/render.ts";
+import { isGoogleUltraRoute } from "../../src/subscription-first-routing.ts";
 
-/** A variable specifier: the module exists only in a Pi that ships the provider, so typecheck must not resolve it. */
-const BUILTIN_SPECIFIER: string = "@earendil-works/pi-ai/providers/google-ai-plan";
+const DIRECT = "google-ai-ultra";
+const API = "google-interactions";
 
-/** True when the running Pi already ships the PR's provider (pi-ai `providers/google-ai-plan`). */
-export async function piShipsGoogleAiPlan(load: () => Promise<unknown> = () => import(BUILTIN_SPECIFIER)): Promise<boolean> {
-	try {
-		const module = (await load()) as { googleAiPlanProvider?: unknown } | undefined;
-		return typeof module?.googleAiPlanProvider === "function";
-	} catch {
-		return false;
-	}
-}
-
-export default async function googleAiPlanExtension(pi: ExtensionAPI): Promise<void> {
-	// Pi's own provider carries pi's Google-approved client; the port steps aside instead of replacing it.
-	if (await piShipsGoogleAiPlan()) return;
-	pi.registerProvider(createGoogleAiPlanProvider());
+/** Only official Pi owns this provider and its sign-in. Never register the draft port,
+ * import a client, query a balance endpoint, or substitute the Antigravity adapter. */
+export default function googleAiPlanExtension(pi: ExtensionAPI): void {
+  pi.registerCommand("google-ai-ultra-status", {
+    description: "Show direct Google AI Ultra models and local session tokens, not Antigravity usage",
+    handler: async (_args, ctx) => {
+      const models = ctx.modelRegistry.getAll().filter(isGoogleUltraRoute);
+      if (!models.length) {
+        ctx.ui.notify("Google AI Ultra is not available in this Pi host. Use official Pi with native Google AI Ultra support.", "warning");
+        return;
+      }
+      if (!models.every((model) => ctx.modelRegistry.isUsingOAuth(model))) {
+        ctx.ui.notify("Google AI Ultra: OAuth not confirmed. Check /login google-ai-ultra in official Pi.", "warning");
+        return;
+      }
+      const ids = new Set(models.map((model) => model.id));
+      const usage = collectUsage(ctx.sessionManager.getEntries(), {
+        isPlanMessage: ({ provider, model, api }) => provider === DIRECT && api === API && ids.has(model),
+      }).planByProvider?.[DIRECT];
+      const lines = [...ids].sort().map((id) => {
+        const row = usage?.byModel[id.toLowerCase()];
+        return `${id}: ${row ? row.input + row.output + row.cacheRead + row.cacheWrite : 0}`;
+      });
+      ctx.ui.notify(["Google AI Ultra · recorded session tokens", ...lines,
+        "Shared monthly allowance remaining: unknown. Session tokens are not a quota meter."].join("\n"), "info");
+    },
+  });
 }

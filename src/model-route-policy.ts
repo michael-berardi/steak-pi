@@ -14,7 +14,7 @@ import { assertActiveModelIdentity, isRetiredModelSelector } from "./retired-mod
 import { missingConfigKey, routingConfig, routingConfigOrEmpty, RoutingConfigError, type ExpertReviewConfig, type SubscriptionRouteCheck } from "./routing-config.ts";
 import { DSH_NOT_INSTALLED, dshModelShapeBlock, resolveDshExecutable } from "./subagents/dsh-routes.ts";
 import { hasExplicitZeroPrice, isProvenFreeRoute, type QuotaSnapshot } from "./subagents/provider-quota.ts";
-import { authHeadersMatch, gatedMeteredStream, isSubscriptionOrLocalRoute, matchesSubscriptionCheck, subscriptionRouteChecks, SUBSCRIPTION_FIRST_KEY } from "./subscription-first-routing.ts";
+import { authHeadersMatch, gatedMeteredStream, googleUltraHeadersMatch, isGoogleUltraRoute, isSubscriptionOrLocalRoute, matchesSubscriptionCheck, subscriptionRouteChecks, SUBSCRIPTION_FIRST_KEY } from "./subscription-first-routing.ts";
 
 type Registry = ExtensionContext["modelRegistry"];
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -132,6 +132,9 @@ export function assertModelRoute(model: { id: string; name?: string; provider: s
 export function assertSubscriptionRequest(model: Model, usingOAuth: boolean): void {
   assertModelRoute(model);
   if (isProviderRetired(model)) throw new Error(`The provider withdrew ${model.provider}/${model.id}. Choose another model until it returns.`);
+  if (model.provider === "google-ai-ultra" && (!usingOAuth || !isGoogleUltraRoute(model))) {
+    throw new Error("Google AI Ultra requires verified OAuth and the official Google Interactions subscription endpoint.");
+  }
   const pinned = pinnedRouteChecks(model, true);
   if (pinned.length === 0) return;
   const served = pinned.some((check) => (!check.oauth || usingOAuth) && (!check.api || model.api === check.api) &&
@@ -167,9 +170,18 @@ export function guardProvider(provider: Provider, usingOAuth: () => boolean,
         let auth: Awaited<ReturnType<NonNullable<GuardRegistry["getProviderAuth"]>>>;
         try { auth = await getProviderAuth(model.provider); }
         catch { throw new Error(`Paid route denied for ${model.provider}/${model.id}: Pi could not read ${model.provider}'s authentication to tell a subscription (OAuth) request from a metered one, so the request fails closed.`); }
-        oauth = auth?.source === "OAuth" &&
-          (options?.apiKey === auth.auth.apiKey) &&
-          authHeadersMatch(auth.auth.apiKey, model.headers, options?.headers);
+        if (model.provider === "google-ai-ultra") {
+          oauth = provider.auth.oauth?.isSubscription === true && auth?.source === "OAuth"
+            && (!auth.auth.baseUrl || auth.auth.baseUrl === model.baseUrl)
+            && auth.auth.apiKey === undefined && options?.apiKey === undefined
+            && googleUltraHeadersMatch(auth.auth.headers, options?.headers);
+        } else {
+          oauth = auth?.source === "OAuth" &&
+            (options?.apiKey === auth.auth.apiKey) &&
+            authHeadersMatch(auth.auth.apiKey, model.headers, options?.headers);
+        }
+      } else if (model.provider === "google-ai-ultra") {
+        oauth = false; // a registry flag alone cannot bind the actual request
       } else {
         // Legacy/test registries cannot prove an explicit credential override.
         oauth = options?.apiKey === undefined && authHeadersMatch(undefined, model.headers, options?.headers);

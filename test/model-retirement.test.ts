@@ -87,7 +87,7 @@ describe("confirmed provider diagnostics", () => {
     expect(removalCause("alpha", "Model beam has been removed from your request", "beam")).toBeUndefined();
   });
   it("never converts subscription 429s to retirement or reads a status from a request id", () => {
-    for (const provider of ["openai-codex", "claude-code", "agy"]) {
+    for (const provider of ["openai-codex", "claude-code", "agy", "google-ai-ultra"]) {
       expect(removalCause(provider, "429 free tier has ended")).toBeUndefined();
     }
     expect(httpStatusOf("id=resp_410abc done")).toBeUndefined();
@@ -195,7 +195,7 @@ describe("live catalogs", () => {
     await recordProviderError("alpha", beam.id, missing);
     await reconcileProviderCatalog("alpha", [beam.id], [], start);
     await reconcileProviderCatalog("beta", [beam.id], [], Date.now());
-    for (const provider of ["claude-code", "openai-codex", "agy"]) await reconcileProviderCatalog(provider, ["x"], ["y"], Date.now());
+    for (const provider of ["claude-code", "openai-codex", "agy", "google-ai-ultra"]) await reconcileProviderCatalog(provider, ["x"], ["y"], Date.now());
     for (const body of [{}, { data: [] }, { data: [{ id: beam.id }, {}] }, { data: [{ id: beam.id }], has_more: true },
       { data: [{ id: beam.id }], next_page_token: "next" }, { data: [{ id: beam.id }], links: { next: "url" } },
       { data: [{ id: beam.id }], meta: { has_more: true } }, { data: [{ id: beam.id }], success: false },

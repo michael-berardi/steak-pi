@@ -151,7 +151,7 @@ collapse into one outcome-focused block (1–3 lines) using Pi's native
 Built-in subscription CLI adapters (`claude-code` on `process://claude-code` and
 `agy` on `process://agy`) and configured `subscriptionRouteChecks` endpoints —
 including OAuth login accounts (`anthropic`, `openai`, `openai-codex`, `google-gemini-cli`,
-`google-ai-plan`) verified through `modelRegistry.isUsingOAuth(model)` and
+`google-ai-ultra`) verified through `modelRegistry.isUsingOAuth(model)` and
 virtual models routed to them (falling back to the virtual chain's first
 configured step before the first reply) — are classified as flat-plan routes.
 Instead of `$0.000` or catalog list prices, the composer band shows the
@@ -167,6 +167,10 @@ watermark only when no granular buckets exist, `agy acp` records per-step usage
 on both tool-use and final turns, and server-learned ACP context windows persist
 in the shared probe cache across new panes (and apply in the footer even on
 frozen model objects).
+
+For [Google AI Ultra in official Pi](GOOGLE-AI-PLAN.md), use `/google-ai-ultra-status`
+to see direct session token counts by model. Neither those counts nor the weekly
+Antigravity meter measure the shared monthly third-party allowance.
 
 For a ChatGPT subscription, configure the `openai` endpoint in
 `subscriptionRouteChecks` with `oauth: true`. Use the account's actual price,

@@ -423,20 +423,26 @@ describe("tool-collapse", () => {
     const s4 = new ToolBurstStore(true);
     const anchorInv = vi.fn();
     let capturedNativeInvalidate: (() => void) | undefined;
+    let hints: unknown;
     const fakeInterval = setInterval(() => {}, 60_000);
     const nativeRenderers = {
       renderCall: (_args: unknown, _theme: unknown, ctx: any) => {
         capturedNativeInvalidate = ctx.invalidate;
+        hints = [ctx.durationMs, ctx.outputPad, ctx.keyText("expand"), ctx.keyHint("expand", "details")];
         ctx.state.interval = fakeInterval;
         return { render: () => Array.from({ length: 120 }, (_, i) => `line-${i + 1}`), invalidate() {} };
       },
     };
     const fakeTheme = { fg: (_t: string, s: string) => s, bold: (s: string) => s } as any;
-    s4.registerCall("n1", "bash", { command: "echo big" }, "/repo", { argsComplete: true, executionStarted: true, expanded: true, fallbackRenderers: nativeRenderers as any });
+    s4.registerCall("n1", "bash", { command: "echo big" }, "/repo", {
+      argsComplete: true, executionStarted: true, expanded: true, fallbackRenderers: nativeRenderers as any,
+      renderContext: { durationMs: 31, outputPad: 2, keyText: () => "ctrl+o", keyHint: (_key: string, text: string) => `ctrl+o ${text}` } as any,
+    });
     s4.registerCall("n2", "bash", { command: "echo two" }, "/repo", { argsComplete: true, executionStarted: true, expanded: true, invalidate: anchorInv });
     s4.setGlobalExpanded(true, false);
     const full = s4.renderForToolCall("n2", 80, fakeTheme);
     expect(full.length).toBeGreaterThan(100);
+    expect(hints).toEqual([31, 2, "ctrl+o", "ctrl+o details"]);
     capturedNativeInvalidate?.();
     expect(anchorInv).toHaveBeenCalledTimes(1);
     s4.applyResult("n1", { content: [{ type: "text", text: "done" }] }, { isError: false, isPartial: false });

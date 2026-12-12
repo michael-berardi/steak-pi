@@ -76,10 +76,19 @@ export function matchesSubscriptionCheck(check: SubscriptionRouteCheck, model: P
   return !check.exact || (!url.search && !url.hash);
 }
 
-/** Route identity matters: provider names alone do not authorize billing exceptions.
- * Local endpoints and the built-in Claude Code CLI adapter are subscription/local by
- * construction; every other subscription endpoint is the operator's configuration. */
-export function isSubscriptionOrLocalRoute(model: Pick<Model, "provider" | "baseUrl">, oauth: boolean): boolean {
+type BillingRoute = Pick<Model, "provider" | "baseUrl"> & Partial<Pick<Model, "api" | "headers">>;
+
+/** This native API uses only the eligible app allowance. Never treat a proxy, an API-key
+ * transport or an explicit model credential as the official subscription. */
+export function isGoogleUltraRoute(model: BillingRoute): boolean {
+  return model.provider === "google-ai-ultra" && model.api === "google-interactions"
+    && model.baseUrl === "https://generativelanguage.googleapis.com/v1beta"
+    && authHeadersMatch(undefined, model.headers);
+}
+
+/** Route identity matters: provider names alone do not authorize billing exceptions. */
+export function isSubscriptionOrLocalRoute(model: BillingRoute, oauth: boolean): boolean {
+  if (model.provider === "google-ai-ultra") return oauth === true && isGoogleUltraRoute(model);
   let url: URL;
   try { url = new URL(model.baseUrl); } catch { return false; }
   if (url.username || url.password) return false;
@@ -97,7 +106,8 @@ export function isSubscriptionOrLocalRoute(model: Pick<Model, "provider" | "base
  * rather than per-token dollars. Checks marked `oauth: true` match only when the caller proves
  * the session uses OAuth (`oauth = true`); unproven routes default to `false` and keep the
  * metered `$` label. Local endpoints are free but are not plan quota, so they are excluded. */
-export function isFlatPlanRoute(model: Pick<Model, "provider" | "baseUrl">, oauth = false): boolean {
+export function isFlatPlanRoute(model: BillingRoute, oauth = false): boolean {
+  if (model.provider === "google-ai-ultra") return oauth === true && isGoogleUltraRoute(model);
   // Built-in CLI adapters spend the operator's own subscription plan by construction
   // (never per-token API keys), matching isSubscriptionOrLocalRoute above.
   if (model.provider === "claude-code" && model.baseUrl === "process://claude-code") return true;
@@ -114,6 +124,22 @@ export function authHeadersMatch(key: string | undefined, ...sets: Array<Record<
     return lower === "authorization" ? /^Bearer /i.test(value) && value.slice(7) === key
       : ["x-api-key", "api-key", "x-goog-api-key"].includes(lower) && value === key;
   }));
+}
+
+/** Pi's Google Interactions adapter receives OAuth in headers, not an API key.
+ * Match one exact authorization value from Pi's own resolution; reject other billing headers. */
+type RequestHeaders = Record<string, string | null> | undefined;
+export function googleUltraHeadersMatch(resolved: RequestHeaders, request: RequestHeaders): boolean {
+  const authorization = (headers: RequestHeaders) => {
+    const found = Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() === "authorization");
+    if (found.length !== 1) return;
+    const [name, value] = found[0]!;
+    if (typeof value !== "string" || !/^Bearer \S+$/i.test(value)) return;
+    const { [name]: _authorization, ...other } = headers!;
+    return authHeadersMatch(undefined, other) ? value : undefined;
+  };
+  const expected = authorization(resolved);
+  return expected !== undefined && authorization(request) === expected;
 }
 
 /** A fresh Go attempt revokes every outstanding grant, including credentials this
@@ -161,7 +187,7 @@ export function hasConfirmedGoExhaustion(key: string, now = Date.now()): boolean
 /** Credential lookup must not swallow errors: uncertain configuration fails closed. `approvalRefusal` is why the
  * request's paid-route approval refused it (see {@link subscriptionFirstDenial}); the denial names that cause. */
 export async function assertSubscriptionFirst(
-  model: Pick<Model, "provider" | "baseUrl"> & { id?: string },
+  model: BillingRoute & { id?: string },
   oauth: boolean,
   getGoKey: () => Promise<string | undefined>,
   approvalRefusal?: string | null,
@@ -187,7 +213,7 @@ export function gatedMeteredStream(model: Model, oauth: boolean | (() => Promise
       const effectiveOAuth = typeof oauth === "function" ? await oauth() : oauth;
       let evidenceKey: string | undefined;
       let refusal: string | null | undefined;
-      if (!explicitlyApproved()) {
+      if (!isSubscriptionOrLocalRoute(model, effectiveOAuth) && !explicitlyApproved()) {
         refusal = approvalRefusal();
         await assertSubscriptionFirst(model, effectiveOAuth, async () => {
           evidenceKey = await getGoKey();

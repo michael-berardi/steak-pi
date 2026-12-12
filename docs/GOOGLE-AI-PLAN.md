@@ -1,30 +1,22 @@
-# Google AI Ultra plan provider (`google-ai-plan`)
+# Google AI Ultra in official Pi
 
-Steak Pi ships the Google AI Ultra plan provider from [earendil-works/pi PR 12614](https://github.com/earendil-works/pi/pull/12614) as its own extension (`extensions/google-ai-plan`) until the pinned Pi includes it. The request code, error handling and sign-in are the PR's code; the port only swaps the imports and four helpers the pinned Pi does not export yet (`SseDecoder`, `ToolCallArgumentsStream`, the `xhigh` thinking level, the `User-Agent`).
+Use the native `google-ai-ultra` provider in [official Pi](https://docs.pi.dev/latest/subscriptions#google-ai-ultra-plan). The npm release `@earendil-works/pi-coding-agent@1.10.0` includes it. Pi 1.0.4 does not. Installing a plugin does not add eligibility to an older host. Steak Pi does not register the earlier `google-ai-plan` port or supply an OAuth client.
 
-## Sign in
+Google [lists eligible apps and account restrictions](https://ai.google.dev/gemini-api/docs/google-ai-plan-in-other-apps). Use only the official eligible app. Do not copy another app's client or login into a fork, extension or proxy. The pilot is scheduled through January 9, 2027. Google may log and review requests under its [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services). Do not send confidential or regulated code.
 
-Run `/login` and choose **Sign in with Google (AI Ultra)**. Google opens in the browser; on a remote machine, paste the final URL from the address bar. The sign-in uses Google OAuth with PKCE and DPoP: the refresh token is bound to a P-256 key created on this machine and stored in `~/.pi/agent/auth.json` with the credential. Google's grant lasts 7 days; after that `/login` again.
+In official Pi, `/login google-ai-ultra` connects an eligible personal Google AI Ultra account. Pi manages the sign-in. Choose the **Google AI Ultra plan** provider under `/model`. The model ID does not include the thinking level.
 
-Google approves each app's OAuth client separately and does not allow apps to share one, so Steak Pi ships none (the PR's own rule for forks and apps built on pi). Register a `Desktop app` client in your own Google Cloud project, have Google approve it for the AI Ultra plan, then add it as `~/.pi/agent/google-ai-plan-client.json` (under `PI_CODING_AGENT_DIR` when set):
-
-```json
-{ "clientId": "<client id>", "clientSecret": "<client secret>" }
-```
-
-or set both `STEAK_PI_GOOGLE_AI_PLAN_CLIENT_ID` and `STEAK_PI_GOOGLE_AI_PLAN_CLIENT_SECRET`. Without a client, `/login` stops with a named error that points here; the models still show and nothing else is affected.
-
-## Models
-
-| Model | Thinking levels |
+| Native model in Pi 1.10.0 | Thinking levels |
 | --- | --- |
-| `google-ai-plan/gemini-4-hydrogen` | low, medium, high, xhigh |
-| `google-ai-plan/gemini-4-neon` | low, medium, high, xhigh |
-| `google-ai-plan/gemini-4-carbon` | low, medium, high |
-| `google-ai-plan/gemini-3.5-flash-lite` | minimal to high |
+| `google-ai-ultra/gemini-4-neon` | low, medium, high, xhigh |
+| `google-ai-ultra/gemini-4-hydrogen` | low, medium, high, xhigh |
+| `google-ai-ultra/gemini-4-carbon` | low, medium, high |
+| `google-ai-ultra/gemini-3.5-flash-lite` | minimal, low, medium, high |
 
-The plan has no model-list endpoint, so this fixed list follows Google's partner docs. Requests go to `https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota` and spend the account's plan quota. Cost shows as 0.
+## Allowance and local usage
 
-## Errors
+All four models and all connected eligible third-party apps share **one monthly allowance**. [Antigravity CLI](AGY.md) (`agy`) has a separate weekly limit. The `google` API-key provider and Vertex AI do not use this allowance.
 
-Every error keeps Google's own text and adds what to do: sign in again (401, missing scope), upgrade (no eligible plan), or switch model. A per-minute 429 is retried. A daily limit, or a model the plan does not include, fails at once and is not retried.
+`/google-ai-ultra-status` with Steak Pi loaded shows locally recorded session tokens by direct model. It does not sign in, make requests or read the CLI's meter. `/session` is Pi's own session summary. Pi 1.10.0 does not expose a remaining-balance method on the provider. The status command reports **unknown**, not a percentage inferred from tokens. Pi reports exhausted allowance and a reset time when Google supplies one. Do not automatically switch to paid API access.
+
+Steak Pi recognizes the native plan without a paid-route entry. It requires Pi's subscription OAuth proof for the exact `google-ai-ultra` provider, `google-interactions` API and `https://generativelanguage.googleapis.com/v1beta` endpoint. The request must carry Pi's matching OAuth authorization, with no API-key override. Operator model-family pins still apply. This neither selects a default route nor proves available quota.

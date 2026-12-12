@@ -28,7 +28,7 @@ interface RecordEntry {
 }
 interface State { v: 1; routes: Record<string, RecordEntry> }
 
-const subscription = /^(?:claude-code(?:-api)?|claude-subscription|anthropic|openai-codex|codex|agy|google-ai-plan)$/i;
+const subscription = /^(?:claude-code(?:-api)?|claude-subscription|anthropic|openai-codex|codex|agy|google-ai-plan|google-ai-ultra)$/i;
 const validRoute = (route: string) => /^[\w.-]+\/[\w.~/+:@-]+$/.test(route) && route.length <= 256;
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 

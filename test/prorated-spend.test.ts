@@ -431,7 +431,13 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
     // telemetryProvidersFor mappings
     expect(telemetryProvidersFor("anthropic")).toEqual(["claude-code", "anthropic"]);
     expect(telemetryProvidersFor("google-gemini-cli")).toEqual(["antigravity", "agy", "google-gemini-cli"]);
-    expect(telemetryProvidersFor("google-ai-plan")).toEqual(["antigravity", "agy"]);
+    // Ultra is a separate monthly allowance. The CLI's weekly meter and price cannot price a direct session.
+    for (const id of ["google-ai-ultra", "google-ai-plan"]) {
+      expect(telemetryProvidersFor(id)).toEqual([id]);
+      expect(readQuotaWindow(id, { homeDir: home })).toBeNull();
+      expect(resolvePlanForProvider(id, plans, { homeDir: home }).plan).toBeUndefined();
+      expect(resolvePlanForProvider("agy", [{ provider: id, priceUsd: 200, billingMonths: 1 }], { homeDir: home }).plan).toBeUndefined();
+    }
     for (const provider of ["openai", "openai-codex", "codex"]) {
       expect(telemetryProvidersFor(provider)).toEqual(["openai", "openai-codex", "codex"]);
     }
@@ -443,6 +449,17 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
       windows: [{ name: "30-day", usedPercent: 0, resetAt: now + 86_400 }],
     }));
     expect(readQuotaWindow("openai-codex", { homeDir: home })).toBeNull();
+  });
+
+  it("does not price direct Google usage from arbitrary ledger samples or a seven-day CLI snapshot", () => {
+    const home = mkdtempSync(join(tmpdir(), "steak-google-pool-"));
+    dirs.push(home);
+    mkdirSync(join(home, ".ultraterm"));
+    for (const provider of ["google-ai-ultra", "google-ai-plan"]) {
+      const sample = { provider, windowSeconds: WEEK_SECONDS, usedPercent: 98, sampledAt: 100 };
+      writeFileSync(join(home, ".ultraterm", "spend.json"), JSON.stringify({ ledger: { samples: [sample] } }));
+      expect(readQuotaWindow(provider, { homeDir: home })).toBeNull();
+    }
   });
 
   it("uses configured prices and real weekly samples only for the selected login", () => {
