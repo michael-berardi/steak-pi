@@ -119,6 +119,8 @@ export interface CollectUsageOptions {
    * omitted, falls back to the zero-cost heuristic (`usageCost(usage) === 0`).
    */
   isPlanMessage?: (route: PlanMessageRoute) => boolean;
+  /** Merge proven subscription aliases before pricing a shared meter. */
+  planProvider?: (provider: string) => string;
 }
 
 function addUsage(total: UsageTotals, usage: unknown, includeCost = true): void {
@@ -193,7 +195,8 @@ export function collectUsage(entries: readonly unknown[], options?: CollectUsage
             if (reported > 0) total.planOccupancyFallback = Math.max(total.planOccupancyFallback ?? 0, reported);
             if (msgProvider) {
               total.planByProvider ??= {};
-              const provBucket = total.planByProvider[msgProvider] ??= {
+              const pool = options?.planProvider?.(msgProvider) ?? msgProvider;
+              const provBucket = total.planByProvider[pool] ??= {
                 total: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
                 byModel: {},
               };

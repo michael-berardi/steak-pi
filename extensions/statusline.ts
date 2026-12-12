@@ -37,7 +37,7 @@ import { contextPressure } from "../src/tui/context-pressure.ts";
 import { ensureThinkingCollapseInstalled, registerActiveTui } from "../src/tui/thinking-collapse.ts";
 import { isCompactBurstActive } from "../src/tui/tool-collapse.ts";
 import { disposeMainScreenClicks, ensureMainScreenClicks } from "../src/tui/main-screen-clicks.ts";
-import { isFreeModelId, ProratedSpendTracker, type ModelCostRates } from "../src/tui/prorated-spend.ts";
+import { isFreeModelId, planPool, ProratedSpendTracker, type ModelCostRates } from "../src/tui/prorated-spend.ts";
 import { isFlatPlanRoute } from "../src/subscription-first-routing.ts";
 import { interactiveChainModelConfig, interactiveChainSteps, isInteractiveChainModel } from "../src/interactive-chain-model.ts";
 import { effectiveAgyContextWindow } from "./agy/acp/options.ts";
@@ -138,6 +138,12 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
   let cachedUsage = emptyUsage();
   let cachedRouted: string | undefined;
   let spendTracker = new ProratedSpendTracker({ onUpdate: () => requestRender() });
+  const refreshSpend = (ctx: ExtensionContext) => {
+    const model = ctx.model;
+    if (!model?.provider) return;
+    if (planPool(model.provider) === "codex" && (!isModelUsingOAuth(ctx.modelRegistry, model) || !isFlatPlanRoute(model, true))) return;
+    spendTracker.refresh(model.provider, true, ctx.sessionManager.getSessionFile() ?? undefined);
+  };
 
   let signalMode = "";
   const signalActivity = createActivitySignal(
@@ -190,12 +196,18 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
     });
 
     let footerData: ReadonlyFooterDataProvider | undefined;
-    const isPlanRouteFor = (provider: string, modelId: string): boolean => {
+    const isPlanModel = (physical: NonNullable<ExtensionContext["model"]>): boolean => {
+      const oauth = isModelUsingOAuth(ctx.modelRegistry, physical);
+      // Pi's OpenAI endpoint supports both subscriptions and metered keys at the same URL.
+      return (planPool(physical.provider) !== "codex" || oauth) && isFlatPlanRoute(physical, oauth);
+    };
+    const isPlanRouteFor = (provider: string, modelId: string, api?: string): boolean => {
       if (!provider || isFreeModelId(modelId)) return false;
-      const physical = ctx.modelRegistry?.find?.(provider, modelId);
-      if (physical) return isFlatPlanRoute(physical, isModelUsingOAuth(ctx.modelRegistry, physical));
-      if (ctx.model && ctx.model.provider === provider && ctx.model.id === modelId) {
-        return isFlatPlanRoute(ctx.model, isModelUsingOAuth(ctx.modelRegistry, ctx.model));
+      const physical = ctx.modelRegistry?.find?.(provider, modelId)
+        ?? (ctx.model?.provider === provider && ctx.model.id === modelId ? ctx.model : undefined);
+      if (physical) {
+        if (api && physical.api && api !== physical.api && planPool(provider) === "codex") return false;
+        return isPlanModel(physical);
       }
       if (provider === "agy") return isFlatPlanRoute({ provider: "agy", baseUrl: "process://agy" });
       if (provider === "claude-code") return isFlatPlanRoute({ provider: "claude-code", baseUrl: "process://claude-code" });
@@ -208,7 +220,8 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         if (usageDirty) {
           const entries = ctx.sessionManager.getEntries();
           cachedUsage = collectUsage(entries, {
-            isPlanMessage: ({ provider, model: modelId }) => isPlanRouteFor(provider, modelId),
+            isPlanMessage: ({ provider, model: modelId, api }) => isPlanRouteFor(provider, modelId, api),
+            planProvider: planPool,
           });
           cachedRouted = lastRoutedModel(entries);
           usageDirty = false;
@@ -234,7 +247,7 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         if (isFreeModelId(effectiveModelId)) return false;
         if (routedProvider && routedModelId) return isPlanRouteFor(routedProvider, routedModelId);
         if (fallbackVirtualRoute) return isPlanRouteFor(fallbackVirtualRoute.provider, fallbackVirtualRoute.id);
-        return isFlatPlanRoute(ctx.model, isModelUsingOAuth(ctx.modelRegistry, ctx.model));
+        return isPlanModel(ctx.model);
       })();
       const sessionFile = ctx.sessionManager.getSessionFile() ?? undefined;
       const costLookupFor = (prov: string) => (modelId: string): ModelCostRates | undefined => {
@@ -248,7 +261,7 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
         if (provKeys.length > 0) {
           let sum = 0;
           let pricedAny = false;
-          const normalizedActive = effectiveProvider.trim().toLowerCase();
+          const normalizedActive = planPool(effectiveProvider);
           const targets = new Set<string>(provKeys);
           targets.add(normalizedActive);
           for (const prov of targets) {
@@ -258,7 +271,7 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
               sessionByModel: entry?.byModel,
               activeModel: prov === normalizedActive ? effectiveModelId : undefined,
               sessionFile,
-              modelCostRates: costLookupFor(prov),
+              modelCostRates: costLookupFor(prov === normalizedActive ? effectiveProvider : prov),
             });
             if (est !== null) {
               sum += est.usd;
@@ -400,8 +413,7 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
     if (startupDraft) ctx.ui.setEditorText(startupDraft);
     spendTracker.dispose();
     spendTracker = new ProratedSpendTracker({ onUpdate: () => requestRender() });
-    const startProvider = (ctx.model as { provider?: string } | undefined)?.provider;
-    if (startProvider) spendTracker.refresh(startProvider, true, ctx.sessionManager.getSessionFile() ?? undefined);
+    refreshSpend(ctx);
     requestRender();
   });
 
@@ -474,13 +486,11 @@ export default function companionUiExtension(pi: ExtensionAPI): void {
   });
   pi.on("agent_settled", async (_event, ctx) => {
     update({ type: "settled" }, ctx);
-    const provider = (ctx.model as { provider?: string } | undefined)?.provider;
-    if (provider) spendTracker.refresh(provider, true, ctx.sessionManager.getSessionFile() ?? undefined);
+    refreshSpend(ctx);
   });
   pi.on("model_select", async (_event, ctx) => {
     usageDirty = true;
-    const provider = (ctx.model as { provider?: string } | undefined)?.provider;
-    if (provider) spendTracker.refresh(provider, true, ctx.sessionManager.getSessionFile() ?? undefined);
+    refreshSpend(ctx);
     requestRender();
   });
   pi.on("thinking_level_select", async (_event, _ctx) => requestRender());

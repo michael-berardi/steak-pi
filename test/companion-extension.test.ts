@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import companionUiExtension from "../extensions/statusline.ts";
@@ -287,6 +291,8 @@ describe("companion extension OAuth flat-plan classification", () => {
     entries: unknown[];
     registryModels?: Array<Record<string, unknown>>;
     isUsingOAuth?: (model: unknown) => boolean;
+    sessionFile?: string;
+    expectedSpend?: string;
   }): Promise<string> {
     const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
     const pi = {
@@ -319,7 +325,7 @@ describe("companion extension OAuth flat-plan classification", () => {
       sessionManager: {
         getEntries: () => options.entries,
         getSessionName: () => undefined,
-        getSessionFile: () => undefined,
+        getSessionFile: () => options.sessionFile,
       },
       ui: {
         theme,
@@ -335,10 +341,72 @@ describe("companion extension OAuth flat-plan classification", () => {
     companionUiExtension(pi);
     for (const h of handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
     const editor = editorFactory({ terminal: { rows: 24 }, requestRender: () => {} }, theme, { matches: () => false });
-    const band = stripAnsi(editor.render(120)[0]);
-    for (const h of handlers.get("session_shutdown") ?? []) await h({}, ctx);
-    return band;
+    const render = () => stripAnsi(editor.render(120)[0]);
+    try {
+      if (options.expectedSpend) await vi.waitFor(() => expect(render()).toContain(options.expectedSpend));
+      return render();
+    } finally {
+      for (const h of handlers.get("session_shutdown") ?? []) await h({}, ctx);
+    }
   }
+
+  it("prices the actual OpenAI OAuth composer from one weekly meter, not the API list cost or each alias", async () => {
+    const home = mkdtempSync(join(tmpdir(), "steak-band-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("PI_CODING_AGENT_DIR", join(home, ".pi", "agent"));
+    try {
+      const root = join(home, ".ultraterm");
+      const dir = join(root, "provider-accounts", "usage");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(root, "spend.json"), JSON.stringify({ settings: { plans: [
+        { provider: "codex", priceUsd: 100, billingMonths: 1 },
+      ] } }));
+      const now = Math.floor(Date.now() / 1000);
+      const reset = now + 86400;
+      writeFileSync(join(dir, "codex-primary.json"), JSON.stringify({
+        signedIn: true, updatedAt: now, windows: [
+          { name: "primary", usedPercent: 85, windowSeconds: 18000, resetAt: now + 900 },
+          { name: "secondary", label: "Weekly", usedPercent: 20, resetAt: reset },
+        ],
+      }));
+      const model = { provider: "openai", id: "gpt-6.3-astra", api: "openai-responses", baseUrl: "https://api.openai.com/v1" };
+      const legacy = { ...model, provider: "openai-codex", api: "openai-codex-responses", baseUrl: "https://chatgpt.com/backend-api" };
+      setRoutingConfigOverride({ subscriptionRouteChecks: [
+        { provider: model.provider, host: "api.openai.com", pathPattern: "^/v1$", oauth: true },
+        { provider: legacy.provider, host: "chatgpt.com", oauth: true },
+      ] });
+      const turn = (route: typeof model, input: number, timestamp: number, cost = 9) => ({
+        type: "message", message: { role: "assistant", provider: route.provider, model: route.id, api: route.api,
+          timestamp: timestamp * 1000, usage: { input, cost: { total: cost } } },
+      });
+      const entries = [turn(model, 900, reset - 604801), turn(model, 60, now - 3), turn(legacy, 40, now - 2)];
+      const options = { model, registryModels: [model, legacy], entries, sessionFile: "/a", isUsingOAuth: () => true };
+      expect(await renderBandFor(options)).toMatch(/\bplan\b/); // no telemetry database
+      execFileSync("sqlite3", [join(root, "telemetry.sqlite3"), `
+        CREATE TABLE telemetry_files(path TEXT PRIMARY KEY, source_session_id TEXT, device INTEGER, inode INTEGER);
+        CREATE TABLE telemetry_records(file_path TEXT, timestamp INTEGER, provider TEXT, model TEXT, input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER);
+        INSERT INTO telemetry_files VALUES ('/a','one',1,1),('/copy','one',1,2),('/b','two',1,3);
+        INSERT INTO telemetry_records VALUES
+          ('/a',${reset - 604801},'openai','${model.id}',900,0,0,0),
+          ('/a',${now - 3},'openai','${model.id}',60,0,0,0),
+          ('/a',${now - 2},'openai-codex','${model.id}',40,0,0,0),
+          ('/copy',${now - 3},'openai','${model.id}',100,0,0,0),
+          ('/b',${now - 1},'codex','${model.id}',300,0,0,0),
+          ('/b',${reset},'codex','${model.id}',999,0,0,0);
+      `]);
+      // 100 * 604800/2629800 * 20% = $4.59959 split 1:3, plus a separate metered call.
+      expect(await renderBandFor({ ...options, expectedSpend: "$1.150" })).not.toContain("plan");
+      await renderBandFor({ ...options, entries: [turn(model, 300, now - 1)], sessionFile: "/b", expectedSpend: "$3.450" });
+      await renderBandFor({ ...options, entries: [...entries, turn({ ...model, provider: "metered" }, 10, now, 0.25)], expectedSpend: "$1.400" });
+      expect(await renderBandFor({ ...options, isUsingOAuth: () => false })).toContain("$27.000");
+      expect(await renderBandFor({ ...options, isUsingOAuth: () => { throw new Error("unknown"); } })).toContain("$27.000");
+      const unproven = { ...options, model: { ...model, baseUrl: "https://other.example/v1" } };
+      expect(await renderBandFor({ ...unproven, registryModels: [unproven.model], entries: [entries[1]] })).toContain("$9.000");
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 
   it("treats anthropic OAuth messages with list cost > 0 as flat-plan, and keeps API-key / throwing checks metered", async () => {
     setRoutingConfigOverride({

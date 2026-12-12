@@ -432,8 +432,9 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
     expect(telemetryProvidersFor("anthropic")).toEqual(["claude-code", "anthropic"]);
     expect(telemetryProvidersFor("google-gemini-cli")).toEqual(["antigravity", "agy", "google-gemini-cli"]);
     expect(telemetryProvidersFor("google-ai-plan")).toEqual(["antigravity", "agy"]);
-    expect(telemetryProvidersFor("openai-codex")).toEqual(["openai-codex"]);
-    expect(telemetryProvidersFor("codex")).toEqual(["openai-codex", "codex"]);
+    for (const provider of ["openai", "openai-codex", "codex"]) {
+      expect(telemetryProvidersFor(provider)).toEqual(["openai", "openai-codex", "codex"]);
+    }
 
     writeFileSync(join(home, ".ultraterm", "provider-accounts", "usage", "codex-primary.json"), JSON.stringify({
       signedIn: true,
@@ -442,6 +443,107 @@ describe("prorated spend calculation (UltraTerm parity)", () => {
       windows: [{ name: "30-day", usedPercent: 0, resetAt: now + 86_400 }],
     }));
     expect(readQuotaWindow("openai-codex", { homeDir: home })).toBeNull();
+  });
+
+  it("uses configured prices and real weekly samples only for the selected login", () => {
+    const home = mkdtempSync(join(tmpdir(), "steak-meter-"));
+    dirs.push(home);
+    const root = join(home, ".ultraterm");
+    const dir = join(root, "provider-accounts", "usage");
+    mkdirSync(dir, { recursive: true });
+    const now = 1_796_120_000;
+    const sample = { provider: "codex", sampledAt: now, windowSeconds: WEEK_SECONDS, usedPercent: 23, resetsAt: now + 300 };
+    writeFileSync(join(root, "spend.json"), JSON.stringify({
+      settings: { plans: [{ provider: "codex", priceUsd: 100, billingMonths: 1 }] },
+      ledger: { samples: [sample, { ...sample, account: "fallback", usedPercent: 7, sampledAt: now + 1 },
+        { ...sample, usedPercent: 88, windowSeconds: 18000, sampledAt: now + 2 }] },
+    }));
+    const env = { PI_CODING_AGENT_DIR: join(root, "provider-accounts/codex/fallback/agent") };
+    const primary = { homeDir: home, env: {} };
+    const fallback = { homeDir: home, env };
+    const plans = loadConfiguredPlans(primary);
+    expect(resolvePlanForProvider("openai", plans, primary).plan?.priceUsd).toBe(100);
+    expect(resolvePlanForProvider("openai", plans, fallback).plan).toBeUndefined();
+    writeFileSync(join(home, "overlay.json"), JSON.stringify({ plans: [
+      { provider: "codex", priceUsd: 720, billingMonths: 12 }, { provider: "codex-fallback", priceUsd: 30 },
+    ] }));
+    const override = loadConfiguredPlans({ homeDir: home, overlayFile: join(home, "overlay.json") });
+    expect(resolvePlanForProvider("openai", override, primary).plan).toMatchObject({ priceUsd: 720, billingMonths: 12 });
+    expect(resolvePlanForProvider("openai", override, fallback).plan?.priceUsd).toBe(30);
+    expect(readQuotaWindow("openai", primary)?.usedPercent).toBe(23);
+    expect(readQuotaWindow("openai", fallback)?.usedPercent).toBe(7);
+    writeFileSync(join(dir, "codex-primary.json"), JSON.stringify({ signedIn: false, updatedAt: now, windows: [] }));
+    expect(readQuotaWindow("openai", primary)).toBeNull();
+  });
+
+  it("rejects stale, impossible, short or unanchored meters and never awards a shared delta without a session", async () => {
+    const home = mkdtempSync(join(tmpdir(), "steak-invalid-meter-"));
+    dirs.push(home);
+    const root = join(home, ".ultraterm");
+    const dir = join(root, "provider-accounts", "usage");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(root, "spend.json"), JSON.stringify({ plans: [{ provider: "codex", priceUsd: 100 }] }));
+    const now = 1_796_120_000;
+    const weekly = { name: "Weekly", usedPercent: 10, resetAt: now + 300 };
+    const write = (window: object, updatedAt = now) => writeFileSync(join(dir, "codex-primary.json"), JSON.stringify({
+      signedIn: true, updatedAt, windows: [window],
+    }));
+    for (const bad of [{ ...weekly, resetAt: undefined }, { ...weekly, resetAt: now - 2 },
+      { ...weekly, windowSeconds: 18000 }, { ...weekly, usedPercent: 105 }, { ...weekly, resetAt: now + WEEK_SECONDS + 1 }]) {
+      write(bad);
+      expect(readQuotaWindow("openai", { homeDir: home, env: {} })).toBeNull();
+    }
+    const tokens = { input: 5, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const opts = { homeDir: home, env: {}, now: () => now * 1000, refreshIntervalMs: 1 };
+    for (const time of [now - 7 * 3600, now + 1]) {
+      write(weekly, time);
+      const tracker = new ProratedSpendTracker(opts);
+      expect(tracker.estimate("openai", { ...tokens, input: 0 })).toBeNull();
+      tracker.dispose();
+    }
+    let clock = now;
+    const tracker = new ProratedSpendTracker({ ...opts, now: () => clock * 1000, queryWindowUsage: async () => null });
+    for (const usedPercent of [10, 13]) {
+      write({ ...weekly, usedPercent }, clock);
+      const estimate = () => tracker.estimate("openai", tokens, { sessionFile: "/active" });
+      expect(estimate()).toBeNull();
+      await Promise.resolve();
+      expect(estimate()).toBeNull();
+      clock += 10;
+    }
+    tracker.dispose();
+  });
+
+  it("does not let a late pre-reset query overwrite the new weekly pool", async () => {
+    const home = mkdtempSync(join(tmpdir(), "steak-reset-"));
+    dirs.push(home);
+    const root = join(home, ".ultraterm");
+    const dir = join(root, "provider-accounts", "usage");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(root, "spend.json"), JSON.stringify({ plans: [{ provider: "codex", priceUsd: 100 }] }));
+    let now = 1_796_120_000;
+    const reset = now + 1;
+    const write = (usedPercent: number, resetAt: number) => writeFileSync(join(dir, "codex-primary.json"), JSON.stringify({
+      signedIn: true, updatedAt: now, windows: [{ name: "secondary", windowMinutes: 10080, usedPercent, resetAt }],
+    }));
+    const tokens = { input: 10, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const pool = (input: number) => ({ total: { ...tokens, input }, byModel: {}, excludedSelf: false,
+      indexedSession: { total: tokens, byModel: {} } });
+    let completeOld!: (value: ReturnType<typeof pool>) => void;
+    const old = new Promise<ReturnType<typeof pool>>((resolve) => { completeOld = resolve; });
+    const tracker = new ProratedSpendTracker({ homeDir: home, env: {}, now: () => now * 1000,
+      queryWindowUsage: async (q) => q.windowStartSeconds < reset ? old : pool(40) });
+    const estimate = () => tracker.estimate("openai", tokens, { sessionFile: "/active" });
+    write(90, reset);
+    expect(estimate()).toBeNull();
+    now = reset;
+    write(2, reset + WEEK_SECONDS);
+    expect(estimate()).toBeNull();
+    await vi.waitFor(() => expect(estimate()?.sessionShare).toBe(0.25));
+    completeOld(pool(10));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(estimate()?.usd).toBeCloseTo(100 * WEEK_SECONDS / AVERAGE_MONTH_SECONDS * 0.02 / 4, 8);
+    tracker.dispose();
   });
 
   it("refreshes window tokens asynchronously in ProratedSpendTracker without blocking render", async () => {

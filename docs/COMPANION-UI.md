@@ -98,8 +98,8 @@ Native terminal captures with example data, cropped to the status band:
 
 State and meter changes are event-driven from usage Pi already persists. Meter
 rendering is a bounded string operation on existing redraws. There are no idle
-timers, polling loops, subprocesses, network calls, provider hooks, custom
-animation timers, or extra dependencies.
+timers, polling loops, network calls, provider hooks or custom animation timers.
+Plan estimates use bounded asynchronous read-only `sqlite3` queries.
 
 ## UltraTerm UI Mode controls
 
@@ -150,7 +150,7 @@ collapse into one outcome-focused block (1–3 lines) using Pi's native
 
 Built-in subscription CLI adapters (`claude-code` on `process://claude-code` and
 `agy` on `process://agy`) and configured `subscriptionRouteChecks` endpoints —
-including OAuth login accounts (`anthropic`, `openai-codex`, `google-gemini-cli`,
+including OAuth login accounts (`anthropic`, `openai`, `openai-codex`, `google-gemini-cli`,
 `google-ai-plan`) verified through `modelRegistry.isUsingOAuth(model)` and
 virtual models routed to them (falling back to the virtual chain's first
 configured step before the first reply) — are classified as flat-plan routes.
@@ -165,6 +165,21 @@ watermark only when no granular buckets exist, `agy acp` records per-step usage
 on both tool-use and final turns, and server-learned ACP context windows persist
 in the shared probe cache across new panes (and apply in the footer even on
 frozen model objects).
+
+For a ChatGPT subscription, configure the `openai` endpoint in
+`subscriptionRouteChecks` with `oauth: true`. Use the account's actual price,
+for example `{"provider":"codex","priceUsd":100,"billingMonths":1}` in
+`settings.plans` (or `plans` in the overlay). A separate login uses its own
+`codex-fallback` row. Metered API calls keep their recorded cost.
+
+The composer pools OpenAI OAuth and Codex usage once. It prices the weekly
+window as `priceUsd × 604800 / (2629800 × billingMonths)`, multiplies by the
+weekly fraction used, then assigns the session's share of weighted telemetry
+from the start of that week through the meter reading. At $100 per month,
+20% used and a quarter of the activity, the band shows `$1.150`. The short
+burst limit and changes in the whole account's percentage are not session
+spend. If the weekly reading is stale or the session is not yet indexed,
+the estimate waits for evidence rather than claiming another session's spend.
 
 ## Theme neutrality
 

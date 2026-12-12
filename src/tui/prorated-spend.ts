@@ -68,12 +68,16 @@ export interface TelemetryWindowUsage {
   byModel: Record<string, TokenBuckets>;
   /** True when the current session file was excluded from SQLite so live session tokens should be added to the pool. */
   excludedSelf: boolean;
+  /** Same SQLite snapshot as the denominator, limited to this session and meter interval. */
+  indexedSession?: { total: TokenBuckets; byModel: Record<string, TokenBuckets> };
 }
 
 export interface TelemetryWindowQuery {
   dbPath: string;
   providers: readonly string[];
   windowStartSeconds: number;
+  /** Pool aliases together and return the indexed session share through the meter's capture time. */
+  sharedMeter?: { sessionFile: string; capturedAt: number; account: string };
   /** Optional canonical path prefix (e.g. `<claudeConfigDir>/projects/`) for per-account isolation. */
   filePathPrefix?: string;
   /** Optional per-provider path prefix override (e.g. isolate `claude-code` without filtering `anthropic` Pi logs). */
@@ -539,6 +543,14 @@ function resolveClaudeAccountInfo(home: string, env: NodeJS.ProcessEnv): { accou
   return { account: "primary", configDir: primaryDir };
 }
 
+const CODEX_PROVIDERS = ["openai", "openai-codex", "codex"];
+
+/** Accounting aliases only. Callers must first prove the route spends subscription quota. */
+export function planPool(provider: string): string {
+  const key = provider.trim().toLowerCase();
+  return CODEX_PROVIDERS.includes(key) ? "codex" : key;
+}
+
 function resolveCodexAccountId(env: NodeJS.ProcessEnv): string {
   const dir = (env.PI_CODING_AGENT_DIR ?? "").toLowerCase();
   if (dir.includes("/codex/fallback/")) return "fallback";
@@ -573,10 +585,13 @@ export function resolvePlanForProvider(
     return { plan: extra, account, accountConfigDir: configDir };
   }
 
-  if (normalized === "openai-codex" || normalized === "codex") {
+  if (planPool(normalized) === "codex") {
     const account = resolveCodexAccountId(env);
+    const explicit = plans.find((p) => CODEX_PROVIDERS.includes(p.provider) && p.account === account);
     const key = account === "fallback" ? "codex-fallback" : "codex";
-    return { plan: plans.find((p) => p.provider === key) ?? plans.find((p) => p.provider === "codex"), account };
+    const plan = explicit ?? plans.find((p) => p.provider === key && !p.account)
+      ?? (account === "primary" ? plans.find((p) => CODEX_PROVIDERS.includes(p.provider) && !p.account) : undefined);
+    return { plan, account };
   }
 
   return { plan: plans.find((p) => p.provider === normalized && !p.account) };
@@ -588,7 +603,7 @@ function inferWindowSeconds(name: unknown): number | undefined {
   if (lower.includes("30-day") || lower.includes("30_day") || lower.includes("monthly") || lower === "month") {
     return MONTH_SECONDS;
   }
-  if (lower.includes("seven_day") || lower.includes("7-day") || lower.includes("7_day") || lower.includes("weekly") || lower === "week") {
+  if (/\b(?:seven[ _-]days?|7[ _-]?d(?:ays?)?|week(?:ly)?)\b/.test(lower)) {
     return WEEK_SECONDS;
   }
   return undefined;
@@ -597,7 +612,7 @@ function inferWindowSeconds(name: unknown): number | undefined {
 /** Read the governing quota-window snapshot for a provider from local non-PII usage files. */
 export function readQuotaWindow(
   provider: string,
-  options: { homeDir?: string; account?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { homeDir?: string; account?: string; env?: NodeJS.ProcessEnv; spendFile?: string } = {},
 ): QuotaWindowReading | null {
   const normalized = provider.trim().toLowerCase();
   const home = options.homeDir ?? homedir();
@@ -645,40 +660,35 @@ export function readQuotaWindow(
     };
   }
 
-  if (normalized === "openai-codex" || normalized === "codex") {
-    const account = options.account ?? resolveCodexAccountId(env);
-    const snap = readJsonFile(join(home, ".ultraterm", "provider-accounts", "usage", `codex-${account}.json`)) as {
+  const codexAccount = planPool(normalized) === "codex" ? options.account ?? resolveCodexAccountId(env) : undefined;
+  if (codexAccount) {
+    const snap = readJsonFile(join(home, ".ultraterm", "provider-accounts", "usage", `codex-${codexAccount}.json`)) as {
       signedIn?: unknown;
+      available?: unknown;
       quota?: unknown;
       updatedAt?: unknown;
-      windows?: Array<{ name?: unknown; label?: unknown; usedPercent?: unknown; resetAt?: unknown; windowSeconds?: unknown }>;
+      windows?: Array<{ name?: unknown; label?: unknown; usedPercent?: unknown; resetAt?: unknown; windowSeconds?: unknown; windowMinutes?: unknown }>;
     } | undefined;
-    if (!snap || snap.signedIn === false || snap.quota === "unsupported" || snap.quota === "unknown") return null;
-    if (typeof snap.updatedAt !== "number" || !Array.isArray(snap.windows)) return null;
-    let best: QuotaWindowReading | null = null;
-    for (const w of snap.windows) {
-      if (!w || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
-      const secs = typeof w.windowSeconds === "number" && w.windowSeconds >= MIN_GOVERNING_WINDOW_SECONDS
-        ? w.windowSeconds
-        : inferWindowSeconds(w.name ?? w.label);
-      if (!secs || secs < MIN_GOVERNING_WINDOW_SECONDS) continue;
-      if (!best || secs > best.windowSeconds) {
-        best = {
-          usedPercent: clamp(w.usedPercent, 0, 100),
-          windowSeconds: secs,
-          resetsAt: typeof w.resetAt === "number" && Number.isFinite(w.resetAt) ? w.resetAt : null,
-          capturedAt: snap.updatedAt,
-        };
-      }
+    if (snap?.signedIn === false || snap?.available === false || snap?.quota === "unsupported" || snap?.quota === "unknown") return null;
+    const capturedAt = snap?.updatedAt;
+    for (const w of Array.isArray(snap?.windows) ? snap.windows : []) {
+      if (typeof capturedAt !== "number" || !Number.isFinite(capturedAt)) break;
+      if (!w || typeof w.usedPercent !== "number" || !(w.usedPercent >= 0 && w.usedPercent <= 100)) continue;
+      const seconds = w.windowSeconds ?? (typeof w.windowMinutes === "number" ? w.windowMinutes * 60
+        : inferWindowSeconds(w.name) ?? inferWindowSeconds(w.label));
+      // Never price the short burst limit, the most-limiting top-level percentage or a prior week.
+      if (seconds !== WEEK_SECONDS || typeof w.resetAt !== "number" || !Number.isFinite(w.resetAt)
+        || w.resetAt <= capturedAt || w.resetAt - seconds > capturedAt) continue;
+      return { usedPercent: w.usedPercent, windowSeconds: seconds, resetsAt: w.resetAt, capturedAt };
     }
-    return best;
   }
 
-  // Generic ledger sample fallback from `~/.ultraterm/spend.json` for other providers.
-  const spendDoc = readJsonFile(join(home, ".ultraterm", "spend.json")) as {
+  // A recorded meter sample can also prove the weekly window when the router has no snapshot.
+  const spendDoc = readJsonFile(options.spendFile ?? join(home, ".ultraterm", "spend.json")) as {
     ledger?: {
       samples?: Array<{
         provider?: unknown;
+        account?: unknown;
         windowSeconds?: unknown;
         usedPercent?: unknown;
         resetsAt?: unknown;
@@ -690,10 +700,18 @@ export function readQuotaWindow(
   if (!Array.isArray(samples)) return null;
   let latest: QuotaWindowReading | null = null;
   for (const s of samples) {
-    if (!s || typeof s.provider !== "string" || s.provider.trim().toLowerCase() !== normalized) continue;
+    if (!s || typeof s.provider !== "string") continue;
+    const key = s.provider.trim().toLowerCase();
+    if (codexAccount) {
+      const account = s.account ?? (key === "codex-fallback" ? "fallback" : "primary");
+      if (account !== codexAccount || (planPool(key) !== "codex" && key !== "codex-fallback")) continue;
+    } else if (key !== normalized) continue;
     if (typeof s.usedPercent !== "number" || !Number.isFinite(s.usedPercent)) continue;
     if (typeof s.windowSeconds !== "number" || s.windowSeconds < MIN_GOVERNING_WINDOW_SECONDS) continue;
     if (typeof s.sampledAt !== "number" || !Number.isFinite(s.sampledAt)) continue;
+    if (codexAccount && (s.windowSeconds !== WEEK_SECONDS || s.usedPercent < 0 || s.usedPercent > 100
+      || typeof s.resetsAt !== "number" || !Number.isFinite(s.resetsAt)
+      || s.resetsAt <= s.sampledAt || s.resetsAt - WEEK_SECONDS > s.sampledAt)) continue;
     if (!latest || s.sampledAt > latest.capturedAt) {
       latest = {
         usedPercent: clamp(s.usedPercent, 0, 100),
@@ -718,7 +736,7 @@ export function telemetryProvidersFor(provider: string): string[] {
       : ["antigravity", "agy"];
   }
   if (normalized === "anthropic") return ["claude-code", "anthropic"];
-  if (normalized === "codex") return ["openai-codex", "codex"];
+  if (planPool(normalized) === "codex") return [...CODEX_PROVIDERS];
   return [normalized];
 }
 
@@ -787,16 +805,24 @@ function runSqliteQuery(dbPath: string, sql: string): Promise<{ ok: boolean; std
 }
 
 function buildDeduplicatedSql(
-  provider: string,
+  providers: string[],
   windowStartSeconds: number,
-  options: { filePathPrefix?: string; excludeFilePath?: string },
+  options: Pick<TelemetryWindowQuery, "filePathPrefix" | "excludeFilePath" | "sharedMeter">,
 ): string {
   const winFilters = [
     `timestamp >= ${windowStartSeconds}`,
-    `provider = '${provider}'`,
+    `provider IN (${providers.map((p) => `'${p}'`).join(",")})`,
     `LOWER(COALESCE(model, '')) NOT LIKE '%-free'`,
     `LOWER(COALESCE(model, '')) NOT LIKE '%:free'`,
   ];
+  let sessionColumn = "";
+  if (options.sharedMeter) {
+    const { sessionFile, capturedAt, account } = options.sharedMeter;
+    winFilters.push(`timestamp <= ${Math.floor(capturedAt)}`);
+    // The router isolates the second login in a separate agent tree.
+    winFilters.push(`file_path ${account === "fallback" ? "LIKE" : "NOT LIKE"} '%/provider-accounts/codex/fallback/%'`);
+    sessionColumn = `, (w.file_path = '${escapeSqlLiteral(sessionFile)}')`;
+  }
   if (options.filePathPrefix) {
     winFilters.push(`file_path LIKE '${escapeSqlLikePrefix(options.filePathPrefix)}%' ESCAPE '\\'`);
   }
@@ -815,8 +841,8 @@ function buildDeduplicatedSql(
     `FROM telemetry_files tf WHERE tf.path IN (SELECT DISTINCT file_path FROM win)` +
     `) WHERE rn_phys = 1 AND rn_sess = 1` +
     `) ` +
-    `SELECT w.model, COALESCE(SUM(w.input),0), COALESCE(SUM(w.output),0), COALESCE(SUM(w.cache_read),0), COALESCE(SUM(w.cache_write),0) ` +
-    `FROM win w JOIN dedup_files f ON f.path = w.file_path GROUP BY w.model;`
+    `SELECT w.model, COALESCE(SUM(w.input),0), COALESCE(SUM(w.output),0), COALESCE(SUM(w.cache_read),0), COALESCE(SUM(w.cache_write),0)${sessionColumn} ` +
+    `FROM win w JOIN dedup_files f ON f.path = w.file_path GROUP BY w.model${sessionColumn};`
   );
 }
 
@@ -859,10 +885,21 @@ export async function queryTelemetryWindowUsage(query: TelemetryWindowQuery): Pr
   if (safeProviders.length === 0) return null;
 
   const excludedSelf = Boolean(query.excludeFilePath);
+  if (query.sharedMeter) {
+    // Query all aliases at once. An account-wide percentage (or its delta) cannot tell us
+    // which of several overlapping sessions spent it. Require deduplicated session proof.
+    if (!Number.isFinite(query.sharedMeter.capturedAt) || !query.sharedMeter.sessionFile) return null;
+    const sql = buildDeduplicatedSql(safeProviders, safeStart, { sharedMeter: query.sharedMeter });
+    const res = await runSqliteQuery(query.dbPath, sql);
+    if (!res.ok) return null;
+    const pool = parseSqliteModelRows(res.stdout);
+    const indexedSession = parseSqliteModelRows(res.stdout.split(/\r?\n/).filter((line) => line.endsWith("|1")).join("\n"));
+    return pool && indexedSession ? { ...pool, indexedSession, excludedSelf: false } : null;
+  }
 
   for (const prov of safeProviders) {
     const filePathPrefix = query.filePathPrefixByProvider?.[prov] ?? query.filePathPrefix;
-    const dedupSql = buildDeduplicatedSql(prov, safeStart, {
+    const dedupSql = buildDeduplicatedSql([prov], safeStart, {
       filePathPrefix,
       excludeFilePath: query.excludeFilePath,
     });
@@ -923,6 +960,7 @@ export interface ProratedEstimateOptions {
 
 interface CachedProviderState {
   provider: string;
+  sessionFile?: string;
   plan?: PlanPriceConfig;
   account?: string;
   accountConfigDir?: string;
@@ -930,7 +968,6 @@ interface CachedProviderState {
   windowStart: number;
   windowUsage: TelemetryWindowUsage | null;
   lastRefreshMs: number;
-  inFlight: boolean;
   baselineResetsAt?: number | null;
   baselineUsedPercent?: number;
 }
@@ -974,8 +1011,7 @@ export class ProratedSpendTracker {
     }
   }
 
-  private refreshSyncMetadata(provider: string): CachedProviderState {
-    const key = provider.trim().toLowerCase();
+  private refreshSyncMetadata(key: string, sessionFile?: string): CachedProviderState {
     const nowMs = this.now();
     const nowSec = Math.floor(nowMs / 1000);
     const plans = loadConfiguredPlans({
@@ -987,23 +1023,25 @@ export class ProratedSpendTracker {
       homeDir: this.homeDir,
       env: this.env,
     });
-    const quota = readQuotaWindow(key, { homeDir: this.homeDir, account, env: this.env });
+    const quota = readQuotaWindow(key, { homeDir: this.homeDir, account, env: this.env, spendFile: this.spendFile });
     const windowStart = quota
       ? (typeof quota.resetsAt === "number" ? quota.resetsAt - quota.windowSeconds : nowSec - quota.windowSeconds)
       : nowSec - WEEK_SECONDS;
 
     const existing = this.cache.get(key);
-    const sameWindow = existing && quota && existing.baselineResetsAt === (quota.resetsAt ?? null);
+    const sameWindow = existing && quota && existing.account === account && existing.sessionFile === sessionFile
+      && existing.baselineResetsAt === (quota.resetsAt ?? null);
     const state: CachedProviderState = {
       provider: key,
+      sessionFile,
       plan,
       account,
       accountConfigDir,
       quota,
       windowStart,
-      windowUsage: existing && Math.abs(existing.windowStart - windowStart) <= 60 ? existing.windowUsage : null,
+      windowUsage: sameWindow && Math.abs(existing.windowStart - windowStart) <= 60
+        && (key !== "codex" || existing.quota?.capturedAt === quota.capturedAt) ? existing.windowUsage : null,
       lastRefreshMs: nowMs,
-      inFlight: existing?.inFlight ?? false,
       baselineResetsAt: quota ? (quota.resetsAt ?? null) : existing?.baselineResetsAt,
       baselineUsedPercent: sameWindow
         ? existing.baselineUsedPercent
@@ -1016,20 +1054,22 @@ export class ProratedSpendTracker {
   /** Trigger a bounded background refresh of plan config, quota snapshot, and window usage. */
   refresh(provider: string, force = false, sessionFile?: string): void {
     if (this.disposed || !provider) return;
-    const key = provider.trim().toLowerCase();
+    const key = planPool(provider);
     const nowMs = this.now();
     const existing = this.cache.get(key);
-    if (existing) {
+    const resetMs = (existing?.quota?.resetsAt ?? Infinity) * 1000;
+    const crossedReset = existing && existing.lastRefreshMs < resetMs && nowMs >= resetMs;
+    if (existing && existing.sessionFile === sessionFile && !crossedReset) {
       const elapsed = nowMs - existing.lastRefreshMs;
       if (!force && elapsed < this.refreshIntervalMs) return;
       if (force && elapsed < MIN_FORCED_REFRESH_MS) return;
     }
 
-    const state = this.refreshSyncMetadata(key);
-    if (!state.plan || !state.quota || state.inFlight) return;
+    const state = this.refreshSyncMetadata(key, sessionFile);
+    if (!state.plan || !state.quota) return;
+    if (key === "codex" && (!sessionFile || state.quota.capturedAt > nowMs / 1000)) return;
     if (typeof state.plan.allowanceCredits === "number" && state.plan.allowanceCredits > 0) return;
 
-    state.inFlight = true;
     const claudeProjectsPrefix = state.accountConfigDir
       ? `${join(state.accountConfigDir, "projects")}/`
       : undefined;
@@ -1037,7 +1077,7 @@ export class ProratedSpendTracker {
     const filePathPrefixByProvider = key === "anthropic" && claudeProjectsPrefix
       ? { "claude-code": claudeProjectsPrefix }
       : undefined;
-    const excludeFilePath = !usesExternalTranscripts(key) && sessionFile
+    const localSession = !usesExternalTranscripts(key) && sessionFile
       ? canonicalDir(sessionFile)
       : undefined;
 
@@ -1047,24 +1087,20 @@ export class ProratedSpendTracker {
       windowStartSeconds: state.windowStart,
       filePathPrefix,
       filePathPrefixByProvider,
-      excludeFilePath,
+      excludeFilePath: key === "codex" ? undefined : localSession,
+      sharedMeter: key === "codex" && localSession && state.account
+        ? { sessionFile: localSession, account: state.account, capturedAt: state.quota.capturedAt }
+        : undefined,
     })
+      .catch(() => null)
       .then((usage) => {
-        const current = this.cache.get(key);
-        if (!current || this.disposed) return;
-        current.inFlight = false;
-        if (usage) {
-          const prevWeighted = current.windowUsage ? weightedTokens(current.windowUsage.total) : -1;
-          const nextWeighted = weightedTokens(usage.total);
-          current.windowUsage = usage;
-          if (Math.abs(nextWeighted - prevWeighted) > 0) {
-            this.onUpdate?.();
-          }
+        if (this.cache.get(key) !== state || this.disposed) return;
+        if (!usage && key !== "codex") return;
+        const previous = state.windowUsage;
+        state.windowUsage = usage;
+        if (previous !== usage && (key === "codex" || !previous || !usage || weightedTokens(previous.total) !== weightedTokens(usage.total))) {
+          this.onUpdate?.();
         }
-      })
-      .catch(() => {
-        const current = this.cache.get(key);
-        if (current) current.inFlight = false;
       });
   }
 
@@ -1078,22 +1114,32 @@ export class ProratedSpendTracker {
     if (options.activeModel && isFreeModelId(options.activeModel)) {
       return { usd: 0, method: "zero" };
     }
-    const key = provider.trim().toLowerCase();
-    let state = this.cache.get(key);
-    if (!state || this.now() - state.lastRefreshMs >= this.refreshIntervalMs) {
-      this.refresh(key, !state, options.sessionFile);
-      state = this.cache.get(key);
-    }
+    const key = planPool(provider);
+    this.refresh(key, false, options.sessionFile);
+    const state = this.cache.get(key);
     if (!state) return null;
+    const shared = key === "codex" && !state.plan?.allowanceCredits;
+    const hasUsage = weightedTokens(sessionTokens) > 0;
+    const indexed = shared && hasUsage ? state.windowUsage?.indexedSession : undefined;
+    if (shared && (!state.quota || state.quota.capturedAt > this.now() / 1000
+      || (hasUsage && (!indexed || weightedTokens(indexed.total) <= 0)))) return null;
+    // The same provider also serves API calls. If this file's indexed usage cannot be
+    // explained by its proven plan messages, don't count those metered turns again.
+    if (indexed && options.sessionByModel) {
+      for (const [model, tokens] of Object.entries(indexed.byModel)) {
+        const proven = options.sessionByModel[model] ?? options.sessionByModel[normalizeModelKey(model)];
+        if (!proven || weightedTokens(tokens) > weightedTokens(proven)) return null;
+      }
+    }
     return computeProratedSessionSpend({
       plan: state.plan,
       quota: state.quota,
-      sessionTokens,
-      sessionByModel: options.sessionByModel,
+      sessionTokens: indexed?.total ?? sessionTokens,
+      sessionByModel: indexed?.byModel ?? options.sessionByModel,
       activeModel: options.activeModel,
       windowUsage: state.windowUsage,
       modelCostRates: options.modelCostRates,
-      baselineUsedPercent: state.baselineUsedPercent,
+      baselineUsedPercent: shared ? undefined : state.baselineUsedPercent,
       nowSeconds: Math.floor(this.now() / 1000),
     });
   }
