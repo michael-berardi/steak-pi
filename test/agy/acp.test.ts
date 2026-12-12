@@ -143,6 +143,14 @@ describe("an ACP turn", () => {
     expect(String(message.errorMessage)).toMatch(/no model claude-z-high/);
     expect(entries().filter((e) => e.event === "prompt")).toHaveLength(0);
   });
+  it("does not charge a default model when a session has no model selector", async () => {
+    process.env.FAKE_ACP_SCENARIO = "missing-model-option";
+    const m = model(); m.id = "claude-y-high";
+    const { message } = await collect(m);
+    expect(message.stopReason).toBe("error");
+    expect(String(message.errorMessage)).toMatch(/no model claude-y-high.*offered: none/);
+    expect(entries().filter((e) => e.event === "prompt")).toHaveLength(0);
+  });
   it("uses the server's real effort values instead of inventing levels", () => {
     const options = [{ id: "thought_level", name: "Thinking level", category: "thought_level", type: "select", currentValue: "Medium", options: ["Low", "Medium", "High", "Extra", "Max"].map((value) => ({ value, name: value })) }];
     expect(["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => effortForAcp(level, options))).toEqual(["Low", "Low", "Low", "Medium", "High", "Extra", "Max"]);

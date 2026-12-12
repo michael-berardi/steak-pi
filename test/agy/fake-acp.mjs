@@ -113,7 +113,7 @@ async function handle(message) {
     log({ event: "session/new", params: { cwd: params.cwd, mcpServers: server ? [{ type: server.type, name: server.name, url: server.url, auth: server.headers?.find((h) => h.name === "Authorization")?.value }] : [] } });
     const list = await mcpJson(server, "tools/list", {});
     log({ event: "mcp/tools/list", result: list.result?.tools?.map((t) => t.name) ?? list.error });
-    send({ jsonrpc: "2.0", id, result: { sessionId: "acp-session-1", configOptions: OPTIONS } });
+    send({ jsonrpc: "2.0", id, result: { sessionId: "acp-session-1", configOptions: scenario === "missing-model-option" ? OPTIONS.filter((o) => o.id !== "model") : OPTIONS } });
     return;
   }
   if (method === "session/set_config_option") {

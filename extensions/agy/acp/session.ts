@@ -320,10 +320,10 @@ export class AcpSession {
     const sets: [string, string][] = [];
     const modelOption = this.options.find((o) => o.id === "model" || o.category === "model");
     const selection = acpModelSelection(modelId, modelOption?.options?.map((o) => o.value) ?? []);
-    if (modelId && modelOption && !selection) {
+    if (modelId && !selection) {
       // Never run a turn on whatever model the session happens to hold: that silently spends another quota bucket
       // (an effort-suffixed id the session does not offer used to fall through to the session's default model).
-      throw new Error(`agy has no model ${modelId} in this session (offered: ${(modelOption.options ?? []).map((o) => o.value).join(", ") || "none"})`);
+      throw new Error(`agy has no model ${modelId} in this session (offered: ${(modelOption?.options ?? []).map((o) => o.value).join(", ") || "none"})`);
     }
     if (selection && modelOption?.currentValue !== selection.model) sets.push([modelOption!.id, selection.model]);
     const levelOption = this.options.find((o) => o.category === "thought_level" || /thought|reason|effort/i.test(o.id));
