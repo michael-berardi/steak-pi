@@ -1230,21 +1230,56 @@ export function assertHubAction(raw: unknown): asserts raw is UltratermHubParams
   throw new ToolArgumentError("UnknownAction", `Unknown ultraterm_hub action ${shown}${nearest ? `; did you mean "${nearest}"?` : "."} ${valid}`);
 }
 
+/** Every malformed-call refusal names the shape it wanted and says plainly that nothing was launched. */
+const DISPATCH_SHAPE = `ultraterm_subagents needs { goal, tasks[1..${MAX_TASKS}] }, each task { label, task } (role, mayEdit, ownedPaths optional); nothing was launched`;
+
+/** How a malformed value reads in a refusal: a type name, never its content (task text is untrusted). */
+function argumentKind(value: unknown): string {
+  if (value === undefined || value === null) return String(value);
+  if (Array.isArray(value)) return "an array";
+  return typeof value === "object" ? "an object" : `a ${typeof value}`;
+}
+
+/** The fields one task must supply before any of its other fields are read. */
+function taskArgumentProblem(task: unknown, index: number): string | undefined {
+  if (task === null || typeof task !== "object" || Array.isArray(task)) return `tasks[${index}] is ${argumentKind(task)}, not a task object`;
+  const entry = task as { label?: unknown; task?: unknown };
+  const missing = [
+    ...(typeof entry.label === "string" && entry.label.trim() !== "" ? [] : ["label"]),
+    ...(typeof entry.task === "string" && entry.task.trim() !== "" ? [] : ["task"]),
+  ];
+  return missing.length > 0 ? `tasks[${index}] needs ${missing.join(" and ")}` : undefined;
+}
+
 /**
  * Checked before anything reads the call's fields, so a malformed ultraterm_subagents call gets a named error instead
  * of a crash such as "Cannot read properties of undefined (reading 'some')". Full validation follows in normalizeDispatch.
+ * An empty call names both required fields, so a parent can never read the refusal as a dispatch.
  */
 export function assertDispatchArguments(raw: unknown): asserts raw is UltratermSubagentsParams {
-  const shape = `ultraterm_subagents needs { goal, tasks[1..${MAX_TASKS}] }, each task { label, task } (role, mayEdit, ownedPaths optional); no run was started`;
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ToolArgumentError("InvalidArguments", `${shape}. The arguments were ${raw === null ? "null" : Array.isArray(raw) ? "an array" : typeof raw}.`);
+    throw new ToolArgumentError("InvalidArguments", `${DISPATCH_SHAPE}. Required fields: goal, tasks. The arguments were ${argumentKind(raw)}.`);
   }
-  const tasks = (raw as { tasks?: unknown }).tasks;
-  if (tasks === undefined || tasks === null) throw new ToolArgumentError("MissingTasks", `${shape}. The call had no tasks.`);
-  if (!Array.isArray(tasks)) throw new ToolArgumentError("InvalidTasks", `${shape}. tasks was ${typeof tasks}, not an array.`);
-  if (tasks.length < 1 || tasks.length > MAX_TASKS) throw new ToolArgumentError("InvalidTasks", `${shape}. tasks had ${tasks.length} entries.`);
-  const bad = tasks.findIndex((task) => task === null || typeof task !== "object" || Array.isArray(task));
-  if (bad >= 0) throw new ToolArgumentError("InvalidTasks", `${shape}. tasks[${bad}] is ${tasks[bad] === null ? "null" : Array.isArray(tasks[bad]) ? "an array" : typeof tasks[bad]}, not a task object.`);
+  const params = raw as { goal?: unknown; tasks?: unknown };
+  const goalMissing = params.goal === undefined || params.goal === null;
+  const tasksMissing = params.tasks === undefined || params.tasks === null;
+  const missing = [...(goalMissing ? ["goal"] : []), ...(tasksMissing ? ["tasks"] : [])];
+  if (missing.length > 0) {
+    throw new ToolArgumentError("MissingRequiredFields", `${DISPATCH_SHAPE}. Missing required field${missing.length === 1 ? "" : "s"}: ${missing.join(", ")}.`);
+  }
+  if (typeof params.goal !== "string" || params.goal.trim() === "") {
+    throw new ToolArgumentError("InvalidGoal", `${DISPATCH_SHAPE}. goal must be a nonempty string.`);
+  }
+  const tasks = params.tasks;
+  if (!Array.isArray(tasks)) throw new ToolArgumentError("InvalidTasks", `${DISPATCH_SHAPE}. tasks was ${argumentKind(tasks)}, not an array.`);
+  if (tasks.length < 1 || tasks.length > MAX_TASKS) throw new ToolArgumentError("InvalidTasks", `${DISPATCH_SHAPE}. tasks had ${tasks.length} entries.`);
+  const problems = tasks.map((task, index) => taskArgumentProblem(task, index)).filter((problem): problem is string => problem !== undefined);
+  if (problems.length > 0) throw new ToolArgumentError("InvalidTasks", `${DISPATCH_SHAPE}. ${problems.slice(0, 3).join("; ")}.`);
+}
+
+/** A malformed call as a normal tool error result: the named cause in the text, and no run behind it. */
+function argumentErrorResult(error: ToolArgumentError) {
+  return { isError: true as const, content: [{ type: "text" as const, text: error.message }], details: undefined };
 }
 
 function boundedHubWait(value: number | undefined): number {
@@ -3256,6 +3291,12 @@ export function createUltratermSubagentsExtension(
         "For read-only tasks omit ownedPaths (state scope in task text or use readPaths for private agent-home dirs); mayEdit requires ownedPaths (incompatible with readPaths). allowBash bypasses ownedPaths — grant only when needed.",
       ],
       parameters: ultratermSubagentsSchema as any,
+      // Pi calls this before its own schema validation, so an empty or malformed call is refused by name
+      // here instead of dying in the schema check with an opaque host error before execute ever runs.
+      prepareArguments: (args: unknown) => {
+        assertDispatchArguments(args);
+        return args as UltratermSubagentsParams;
+      },
       renderShell: "self",
       renderCall: renderSubagentCall,
       renderResult: renderSubagentResult,
@@ -3265,14 +3306,21 @@ export function createUltratermSubagentsExtension(
         // re-dispatches. Each tier is tried at most once; explicit routes and every other failure surface as
         // the error they are.
         const fallThroughs: QuotaFallThrough[] = [];
-        for (;;) {
-          // An Esc during a fall-through's router reads must not still launch the next tier.
-          if (fallThroughs.length > 0 && signal?.aborted) {
-            throw new Error(`USAP dispatch cancelled before the fall-through to the next tier launched (${fallThroughs.map((step) => step.cause).join("; ")}).`);
+        try {
+          for (;;) {
+            // An Esc during a fall-through's router reads must not still launch the next tier.
+            if (fallThroughs.length > 0 && signal?.aborted) {
+              throw new Error(`USAP dispatch cancelled before the fall-through to the next tier launched (${fallThroughs.map((step) => step.cause).join("; ")}).`);
+            }
+            const outcome = await dispatchWave(rawParams, signal, onUpdate, ctx, fallThroughs);
+            if (!("fallThrough" in outcome) || !outcome.fallThrough) return outcome;
+            fallThroughs.push(outcome.fallThrough);
           }
-          const outcome = await dispatchWave(rawParams, signal, onUpdate, ctx, fallThroughs);
-          if (!("fallThrough" in outcome) || !outcome.fallThrough) return outcome;
-          fallThroughs.push(outcome.fallThrough);
+        } catch (error) {
+          // A malformed call is a normal tool error result naming its cause, never an opaque host failure.
+          if (error instanceof ToolArgumentError) return argumentErrorResult(error);
+          // Every other refusal keeps its own named cause, but always as a printable Error.
+          throw error instanceof Error && error.message ? error : new Error(`USAP dispatch failed: ${String(error)}`);
         }
       },
     });

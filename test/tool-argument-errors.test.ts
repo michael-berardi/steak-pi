@@ -28,38 +28,76 @@ function harness() {
     sessionManager: { getSessionFile: () => undefined, getSessionId: () => cwd, getEntries: () => [] },
     ui: { setStatus() {} },
   } as any;
-  const dispatch = (args: unknown) => tools.get("ultraterm_subagents").execute("d", args, undefined, undefined, ctx);
+  const tool = () => tools.get("ultraterm_subagents");
+  const dispatch = (args: unknown) => tool().execute("d", args, undefined, undefined, ctx);
   const hub = (args: unknown) => tools.get("ultraterm_hub").execute("h", args, undefined, undefined, ctx);
-  return { dispatch, hub, started: () => started };
+  return { dispatch, hub, tool, started: () => started };
+}
+
+/** The text of a refused call: it must be a normal error result, never a thrown value or a missing result. */
+function refusal(result: any): string {
+  expect(result).toBeTruthy();
+  expect(result.isError).toBe(true);
+  const text = result.content?.[0]?.text;
+  expect(typeof text).toBe("string");
+  return text;
 }
 
 const VALID = `Valid actions: ${HUB_ACTIONS.join(", ")}.`;
 
 describe("ultraterm_subagents argument errors", () => {
-  it("a call without tasks is a named MissingTasks error, not a crash, and starts nothing", async () => {
-    const h = harness();
-    const failure = await h.dispatch({ goal: "do the thing" }).catch((error: Error) => error);
-    expect(failure).toBeInstanceOf(Error);
-    expect(failure.message).toMatch(new RegExp(`^MissingTasks: ultraterm_subagents needs \\{ goal, tasks\\[1\\.\\.${MAX_TASKS}\\] \\}, each task \\{ label, task \\}`));
-    expect(failure.message).toContain("no run was started");
-    expect(failure.message).not.toContain("Cannot read properties");
-    expect(failure.name).toBe("MissingTasks");
-    expect((await h.hub({ action: "list" })).content[0].text).toMatch(/^No USAP runs in this session/);
-    expect(h.started()).toBe(0);
-  });
+  it.each([[{}, "goal, tasks"], [{ goal: "do the thing" }, "tasks"], [{ tasks: [{ label: "a", task: "b" }] }, "goal"]])(
+    "an empty or partial call (%j) is a named MissingRequiredFields result naming %s, and starts nothing",
+    async (args, missing) => {
+      const h = harness();
+      const text = refusal(await h.dispatch(args));
+      expect(text).toMatch(/^MissingRequiredFields: /);
+      expect(text).toContain(`Missing required field${missing.includes(",") ? "s" : ""}: ${missing}.`);
+      expect(text).toContain("goal, tasks[1.." + MAX_TASKS + "]");
+      expect(text).toContain("nothing was launched");
+      expect(text).not.toContain("Cannot read properties");
+      expect((await h.hub({ action: "list" })).content[0].text).toMatch(/^No USAP runs in this session/);
+      expect(h.started()).toBe(0);
+    },
+  );
 
   it.each([
-    [{ goal: "g", tasks: "label: do it" }, /^InvalidTasks: .*tasks was string, not an array\./],
+    [undefined, /^InvalidArguments: .*Required fields: goal, tasks\. The arguments were undefined\./],
+    [null, /^InvalidArguments: .*Required fields: goal, tasks\. The arguments were null\./],
+    [[{ label: "a", task: "b" }], /^InvalidArguments: .*Required fields: goal, tasks\. The arguments were an array\./],
+    ["not an object", /^InvalidArguments: .*The arguments were a string\./],
+    [{ goal: "g", tasks: "label: do it" }, /^InvalidTasks: .*tasks was a string, not an array\./],
     [{ goal: "g", tasks: [] }, /^InvalidTasks: .*tasks had 0 entries\./],
     [{ goal: "g", tasks: Array.from({ length: MAX_TASKS + 1 }, (_, i) => ({ label: `t${i}`, task: "x" })) }, new RegExp(`^InvalidTasks: .*tasks had ${MAX_TASKS + 1} entries\\.`)],
     [{ goal: "g", tasks: [{ label: "a", task: "b" }, null] }, /^InvalidTasks: .*tasks\[1\] is null, not a task object\./],
-    [{ goal: "g", tasks: null }, /^MissingTasks: /],
-    [undefined, /^InvalidArguments: .*The arguments were undefined\./],
-    [[{ label: "a", task: "b" }], /^InvalidArguments: .*The arguments were an array\./],
+    [{ goal: "", tasks: [{ label: "a", task: "b" }] }, /^InvalidGoal: .*goal must be a nonempty string\./],
+    [{ goal: 7, tasks: [{ label: "a", task: "b" }] }, /^InvalidGoal: .*goal must be a nonempty string\./],
+    [{ goal: "g", tasks: [{}] }, /^InvalidTasks: .*tasks\[0\] needs label and task\./],
+    [{ goal: "g", tasks: [{ label: "a" }] }, /^InvalidTasks: .*tasks\[0\] needs task\./],
+    [{ goal: "g", tasks: [{ task: "b" }] }, /^InvalidTasks: .*tasks\[0\] needs label\./],
   ])("names a malformed call: %j", async (args, pattern) => {
     const h = harness();
-    await expect(h.dispatch(args)).rejects.toThrow(pattern);
+    const text = refusal(await h.dispatch(args));
+    expect(text).toMatch(pattern);
+    expect(text).toContain("nothing was launched");
     expect(h.started()).toBe(0);
+  });
+
+  it("prepareArguments refuses an empty call by name before the host schema check", () => {
+    const h = harness();
+    const prepare = h.tool().prepareArguments;
+    expect(typeof prepare).toBe("function");
+    expect(() => prepare({})).toThrow(/^MissingRequiredFields: .*goal, tasks\./);
+    expect(() => prepare(undefined)).toThrow(/^InvalidArguments: .*Required fields: goal, tasks\./);
+    const valid = { goal: "g", tasks: [{ label: "a", task: "b" }] };
+    expect(prepare(valid)).toBe(valid);
+  });
+
+  it("a valid call still dispatches", async () => {
+    const h = harness();
+    const result = await h.dispatch({ goal: "g", tasks: [{ label: "a", task: "b" }] });
+    expect(result.isError).not.toBe(true);
+    expect(h.started()).toBe(1);
   });
 });
 

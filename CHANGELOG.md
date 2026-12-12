@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.50.8 (2026-12-11)
+
+- **An empty or malformed `ultraterm_subagents` call is refused by name as a normal tool error result, never as an opaque host failure (`extensions/ultraterm-subagents.ts`).** A parent called the tool twice with no arguments, got only `[Tool result missing due to internal error]`, nothing launched, and believed it had dispatched. The call is now validated before any of its fields are read: `goal` and a non-empty `tasks` array are required, every task needs `label` and `task`, and each refusal names the missing or invalid fields and says `nothing was launched`. The same check runs from `prepareArguments`, so it fires before the host's own schema validation, and a `ToolArgumentError` from anywhere in the handler becomes an error result naming its cause instead of escaping. Regression tests cover `{}`, `undefined`, partial calls, malformed tasks, `prepareArguments`, and a valid dispatch that still runs.
+
 ## 0.50.7 (2026-12-11)
 
 Third-pass review fixes.
