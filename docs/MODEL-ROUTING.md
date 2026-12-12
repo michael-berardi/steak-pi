@@ -148,7 +148,7 @@ JavaScript sources, case-insensitive unless noted. Unknown keys are ignored
     "effort": { "<exact-claude-model-id>": "xhigh" } },
   // Implicit all-reviewer waves run route; fallback is the Pi route used only on proven
   // Claude quota/auth unavailability before output (read-only reviewers only).
-  "implicitReview": { "route": "claude-code/<large-model>", "fallback": "provider-x/model-name" },
+  "implicitReview": { "route": "claude-code/<large-model>", "imageRoute": "provider-x/vision-model", "fallback": "provider-x/model-name" },
 
   // Routes whose writable work needs an expert gate through the parent. `mode` is optional: "fix" asks the parent for a
   // writable review-and-fix pass on the reviewer route (mayEdit, same ownedPaths; it fixes or reworks every defect itself,
@@ -348,7 +348,23 @@ without advertised image input are rejected.
 
 ### Implicit review
 
-When `implicitReview.route` is set, implicit all-reviewer waves run it on the
+Set `implicitReview.imageRoute` to the exact native `provider/model` to rank it
+first for read-only, all-reviewer waves with `requireImages: true`. This includes
+a Pi harness without a model or profile pin. The configured endpoint must have
+a matching OAuth family check in `subscriptionRouteChecks` with its API, host
+and path. The model must advertise image input and support native tools.
+A missing route, capability, OAuth login or proven quota refusal stops the review
+without switching to the CLI or a text fallback. A model-specific self-review
+stays with its author. Explicit selections and release approvals stay separate.
+
+Stage the images under the working directory or give the reviewer approved
+read paths. Ask it to use native `read` on each file and report each path and
+what it observed. Each task on the configured image reviewer must receive
+image content from native `read` to succeed, including on resume. Check coverage
+against the assigned files. This setting leaves `multimodalWorkerChain` for
+ordinary workers.
+
+Other implicit all-reviewer waves with `implicitReview.route` set run it on the
 official Claude Code CLI at the operator's `claudeCodeDefaults.effort` for that model, else medium, unless the dispatch asks for high/xhigh with a reason. The wave asks
 the router first and **pins an eligible Claude account** for the review, like the implicit worker tier, so a
 review never runs on this session's own login while another account can take it; the pin is recorded as an

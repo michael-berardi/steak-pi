@@ -4,7 +4,7 @@ import { createAgyProvider, PROVIDER_ID as AGY_PROVIDER_ID } from "../../extensi
 import { verificationGateFor, verificationGateMode } from "../routing-config.ts";
 import { planOnlyCause, resolveProjectPolicy, type ProjectPolicy } from "./project-policy.ts";
 import { createLaunchedRouteApproval, type PaidApproval } from "../explicit-paid-route.ts";
-import { CODEX_QUOTA, isClaudeRouteStep, isProvenFreeModel, isQuotaTierRoute, quotaTiers } from "./provider-quota.ts";
+import { CODEX_QUOTA, isClaudeRouteStep, isProvenFreeModel, isQuotaTierRoute, quotaTierFor } from "./provider-quota.ts";
 import {
   GO_ACCOUNT_LEASE_RENEW_INTERVAL_MS,
   GO_ACCOUNT_LEASE_TTL_SECONDS,
@@ -43,6 +43,7 @@ import { assertActiveModelSelector } from "../retired-model-selection.ts";
 import { assertWorkerDependencies, resolveWorkerDependency } from "./dependency-preflight.ts";
 import { loadWorkerProfiles } from "./model-selection.ts";
 import { recordedClassChain } from "./task-class.ts";
+import { assertImageReviewRoute } from "./image-review.ts";
 import { modelGuidanceSettings, withModelGuidance } from "../model-guidance.ts";
 import {
   assertModelRoute,
@@ -290,6 +291,7 @@ export interface PiWorkerRunnerOptions {
 type AnyToolDefinition = ToolDefinition<any, any, any>;
 
 interface GuardedToolOptions {
+  onImageRead?: () => void;
   cwd: string;
   task: TaskRecord;
   relay: RelayPeer;
@@ -390,6 +392,7 @@ export function buildPiWorkerSystemPrompt(run: RunRecord, task: TaskRecord): str
     workerFinishPermission(task),
     ...workerImplementationGate(run, task),
     ...workerTestGate(run, task),
+    ...(run.selection?.reviewRequiresImages ? ["Use read on each assigned image. Report its path and concrete visual observations. Report a blocker if any image is unavailable."] : []),
     `You have at most ${workerTurnBudget(run)} assistant turns. Stop promptly with a concise report.`,
     "",
     "## Shared run contract",
@@ -620,7 +623,9 @@ export function createGuardedPiWorkerTools(options: GuardedToolOptions): AnyTool
       const params = raw as { path: string; offset?: number; limit?: number };
       const path = guardedReadPath(cwd, params.path, task);
       const base = await nativeTool("read", (native) => native.createReadToolDefinition(cwd));
-      return base.execute(id, { ...params, path }, signal, update, ctx);
+      const result = await base.execute(id, { ...params, path }, signal, update, ctx);
+      if (result.content.some(part => part.type === "image" && part.data.length > 0)) options.onImageRead?.();
+      return result;
     },
   };
   const grep: AnyToolDefinition = {
@@ -1122,6 +1127,8 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
     let turns = 0;
     let toolErrors = 0;
     let toolSuccesses = 0;
+    const imageReview = run.selection?.reviewRequiresImages === true && task.role === "reviewer";
+    let imageRead = false;
     let compactions = 0;
     let turnLimitReached = false;
     let turnNoticeSent = false;
@@ -1223,8 +1230,9 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
       const free = isProvenFreeModel(runtime.model);
       // A free route skips only the lease and limit reporting; the canonical-endpoint check still binds it, so a
       // listed route pointed at another baseUrl never receives the ambient account key.
-      const routerTier = quotaTiers().find((tier) => tier.accountRouter === true && tier.provider === runtime.model.provider);
-      if (routerTier) {
+      // Use the same exact provider/model tier as preflight. A sibling model cannot lend its lease.
+      const routerTier = quotaTierFor(runtime.model);
+      if (routerTier?.accountRouter) {
         if (routerTier.baseUrl && runtime.model.baseUrl !== routerTier.baseUrl) {
           throw new Error(`${routerTier.label ?? routerTier.quota} account routing requires the canonical endpoint`);
         }
@@ -1250,9 +1258,8 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
       } else if (free) {
         // No account-router tier, but a tier that lists this provider (and model) may still pin the canonical
         // endpoint: a listed free route on another baseUrl must not receive the ambient key either.
-        const tier = quotaTiers().find((entry) => entry.provider === runtime.model.provider && (!entry.models || entry.models.includes(runtime.model.id)));
-        if (tier?.baseUrl && runtime.model.baseUrl !== tier.baseUrl) {
-          throw new Error(`${tier.label ?? tier.quota} free route requires the canonical endpoint`);
+        if (routerTier?.baseUrl && runtime.model.baseUrl !== routerTier.baseUrl) {
+          throw new Error(`${routerTier.label ?? routerTier.quota} free route requires the canonical endpoint`);
         }
       } else if (isQuotaTierRoute(`${runtime.model.provider}/${runtime.model.id}`, CODEX_QUOTA)) {
         // preferred-free is deliberately NOT included: its virtual call boundary
@@ -1309,7 +1316,7 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
         );
         return steering;
       });
-      const tools = createGuardedPiWorkerTools({ cwd: taskCwd, task, relay: peer });
+      const tools = createGuardedPiWorkerTools({ cwd: taskCwd, task, relay: peer, onImageRead: () => { imageRead = true; } });
       // Operator per-model guidance (steak-pi.json modelGuidance) reaches workers too: their isolated loader loads no extensions.
       const systemPrompt = withModelGuidance(
         buildPiWorkerSystemPrompt({ ...run, cwd: taskCwd, model: `${runtime.model.provider}/${runtime.model.id}` }, task),
@@ -1342,13 +1349,14 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
         }
         if (isCatalogExtraRoute(`${runtime.model.provider}/${runtime.model.id}`)) registerCatalogExtras(modelRuntime);
         assertSubscriptionRequest(runtime.model, modelRuntime.isUsingOAuth(runtime.model.provider));
-        if (accountProvider === "codex") {
+        if (accountProvider === "codex" || imageReview) {
           const reservedModel = modelRuntime.getModel(runtime.model.provider, runtime.model.id);
           if (!reservedModel || `${reservedModel.provider}/${reservedModel.id}` !== `${runtime.model.provider}/${runtime.model.id}` ||
               !modelRuntime.hasConfiguredAuth(runtime.model.provider)) {
-            throw new Error("Reserved Codex account has no exact selected model with configured OAuth authentication");
+            throw new Error(imageReview ? "Image reviewer is unavailable in the worker registry" : "Reserved Codex account has no exact selected model with configured OAuth authentication");
           }
           assertSubscriptionRequest(reservedModel, modelRuntime.isUsingOAuth(reservedModel.provider));
+          if (imageReview) assertImageReviewRoute(reservedModel, modelRuntime.isUsingOAuth(reservedModel.provider));
         }
         guardModelRuntime(modelRuntime, chain, runtime.model, paidApproval);
       }
@@ -1564,6 +1572,11 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
     if (classification.state === "done" && toolErrors > 0 && toolSuccesses === 0) {
       classification.state = "failed";
       classification.error = "Every attempted native tool call failed; task output is evidence, not acceptance.";
+      delete classification.note;
+    }
+    if (classification.state === "done" && imageReview && !imageRead) {
+      classification.state = "failed";
+      classification.error = "Visual review lacks image evidence. Native read must return image content.";
       delete classification.note;
     }
     const bounded = truncatePiWorkerOutput(finalWorkerReport(

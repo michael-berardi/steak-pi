@@ -166,6 +166,7 @@ function setupBroker(taskIds = ["run-test-task-1"]): RelayBroker {
   return relay;
 }
 
+const imageFixture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==", "base64");
 const fakeModel = { provider: "test", id: "model" } as never;
 
 async function flush(): Promise<void> {
@@ -270,7 +271,7 @@ describe("Pi USAP worker tools", () => {
   it("advertises and delivers image content through the guarded native read tool", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "steak-pi-native-image-"));
     try {
-      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==", "base64");
+      const png = imageFixture;
       await writeFile(join(cwd, "image.png"), png);
       const relay = setupBroker();
       const record = task();
@@ -383,6 +384,54 @@ describe("native in-process Pi worker runner", () => {
       expect(sessionFactory).not.toHaveBeenCalled();
     } finally { await rm(cwd, { recursive: true, force: true }); }
   });
+  it.each(["image", "leased", "text", "claim", "child-text", "child-key", "child-sibling"])(
+    "requires actual native image evidence and the exact Astra OAuth worker (%s)", async mode => {
+      const cwd = await mkdtemp(join(tmpdir(), "steak-visual-"));
+      const model = { provider: "openai", id: "gpt-6.3-astra", api: "openai-responses", baseUrl: "https://api.openai.com/v1", input: ["text", "image"] };
+      const route = `${model.provider}/${model.id}`;
+      const leased = mode === "leased" || mode.startsWith("child-");
+      const child = mode === "child-text" ? { ...model, input: ["text"] } : mode === "child-sibling" ? { ...model, id: "gpt-6.2-astra" } : model;
+      const command = vi.fn(async (args: string[]) => args[0] === "select"
+        ? { ok: true, account: { id: "primary", agentDir: isolatedCodexAgentDir("primary") }, lease: "astra-fixture" } : { ok: true });
+      try {
+        setRoutingConfigOverride({
+          implicitReview: { route: "claude-code/claude-opus-5-5", imageRoute: route },
+          subscriptionRouteChecks: [{ provider: "openai", host: "api.openai.com", api: model.api, oauth: true, exact: true, modelPattern: "gpt-", pathPattern: "^/v1/?$" }],
+          providerQuotaFallback: leased ? [{ quota: "codex", provider: "openai", models: [model.id], accountRouter: true }] : [],
+        });
+        const recordTask = task("run-test", { role: "reviewer", task: "Inspect staged.png" });
+        const recordRun = run(cwd, recordTask);
+        recordRun.model = route;
+        recordRun.selection = { provider: model.provider, modelId: model.id, source: "automatic-review", reviewRequiresImages: true, images: true, tools: true };
+        const fake = new FakeSession();
+        await writeFile(join(cwd, "staged.png"), imageFixture);
+        await writeFile(join(cwd, "notes.txt"), "staged.png passed");
+        const runner = createPiWorkerRunner({ relay: setupBroker(), accountCommand: command,
+          resolveRuntime: () => ({ model: model as never, thinkingLevel: "high" }),
+          createModelRuntime: async () => ({ isUsingOAuth: () => mode !== "child-key", hasConfiguredAuth: () => true,
+            getModels: () => [child], getModel: () => child, getProvider: () => undefined, getRegisteredNativeProvider: () => undefined } as unknown as ModelRuntime),
+          sessionFactory: async options => {
+            const read = options.customTools!.find(t => t.name === "read")!;
+            fake.onPrompt = async session => {
+              if (mode !== "claim") {
+                const result = await read.execute("read", { path: mode === "text" ? "notes.txt" : "staged.png" }, undefined, undefined, {} as never);
+                if (mode !== "text") expect(result.content).toContainEqual({ type: "image", mimeType: "image/png", data: imageFixture.toString("base64") });
+              }
+              session.emit({ type: "message_end", message: assistant("staged.png shows four red pixels", "stop", usage(1)) } as AgentSessionEvent);
+            };
+            return { session: fake };
+          } });
+        const result = await runner({ run: recordRun, task: recordTask, signal: new AbortController().signal, onProgress: vi.fn() });
+        if (leased) expect(command).toHaveBeenLastCalledWith(["release", "--lease", "astra-fixture"]);
+        else expect(command).not.toHaveBeenCalled();
+        if (mode.startsWith("child-")) {
+          expect(fake.prompts).toHaveLength(0);
+          expect(result.error).toMatch(/pinned|image-capable|unavailable/);
+        } else if (mode === "text" || mode === "claim") expect(result.error).toMatch(/image evidence/);
+        expect(result.state).toBe(mode === "image" || mode === "leased" ? "done" : "failed");
+      } finally { setRoutingConfigOverride(undefined); await rm(cwd, { recursive: true, force: true }); }
+    });
+
   it.each([0, 1])("preserves tool failure evidence with %s subsequent successes", async (successes) => {
     const cwd = await mkdtemp(join(tmpdir(), "steak-tool-evidence-"));
     const recordTask = task(), fake = new FakeSession();
@@ -1285,6 +1334,23 @@ describe("sticky Go continuation and pre-prompt lease failure", () => {
   });
 });
 
+it("does not borrow a Codex lease from a different model on the same provider", async () => {
+  const model = { provider: "openai", id: "gpt-6.2-astra", api: "openai-responses", baseUrl: "https://api.openai.com/v1", input: ["text"] } as const;
+  setRoutingConfigOverride({ providerQuotaFallback: [
+    { quota: "codex", provider: "openai", models: ["gpt-6.3-astra"], accountRouter: true },
+  ] });
+  try {
+    const command = vi.fn(async () => { throw new Error("unexpected reservation"); });
+    const record = task();
+    const fake = new FakeSession();
+    fake.onPrompt = async () => fake.emit({ type: "message_end", message: assistant("review") } as AgentSessionEvent);
+    const runner = createPiWorkerRunner({ relay: setupBroker(), accountCommand: command,
+      resolveRuntime: () => ({ model: model as never, thinkingLevel: "high" }), sessionFactory: async () => ({ session: fake }) });
+    const result = await runner({ run: run("/tmp", record), task: record, signal: new AbortController().signal, onProgress: vi.fn() });
+    expect(command).not.toHaveBeenCalled();
+    expect(result.state).toBe("done");
+  } finally { setRoutingConfigOverride(undefined); }
+});
 
 describe.each(["gpt-6.1-sol", "gpt-6.1-terra"])("synthetic: %s account-isolated SDK lifecycle", id => {
   const model = { provider: "openai-codex", id, api: "openai-codex-responses", baseUrl: "https://chatgpt.com/backend-api", input: ["text"] } as any;

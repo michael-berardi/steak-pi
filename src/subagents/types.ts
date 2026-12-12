@@ -239,7 +239,7 @@ export interface ModelSelection {
   profile?: string;
   parentProfile?: string;
   /** `chain` marks a capability-aware automatic route; explicit selectors stay `override`.
-   * `automatic-review` marks an implicit review wave on its automatic Claude route: no route was requested.
+   * `automatic-review` marks an implicit review wave on the configured CLI or native image route.
    * `automatic-review-fallback` marks an implicit review wave moved to its configured fallback because no Claude
    * account was eligible: never an operator-requested route, so it is not recorded as `override`. */
   source: "override" | "profile-default" | "legacy-default" | "chain" | "automatic-review" | "automatic-review-fallback";

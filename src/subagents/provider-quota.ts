@@ -401,8 +401,12 @@ export function isQuotaLaunchFailure(text: string): boolean {
 /** The configured quota tier a chain step launches on (the first `providerQuotaFallback`
  * entry naming its provider and, when listed, its exact model id), or undefined for a
  * route the operator did not put in a tier (local models, unlisted providers). */
+export function quotaTierFor(step: { provider: string; id: string }): QuotaTierConfig | undefined {
+  return quotaTiers().find((tier) => tier.provider === step.provider && (!tier.models || tier.models.includes(step.id)));
+}
+
 export function quotaProviderOf(step: { provider: string; id: string }): QuotaProvider | undefined {
-  return quotaTiers().find((tier) => tier.provider === step.provider && (!tier.models || tier.models.includes(step.id)))?.quota;
+  return quotaTierFor(step)?.quota;
 }
 
 /** True only for an explicit, complete zero price. Missing, partial, or non-numeric prices prove nothing. */

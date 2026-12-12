@@ -351,7 +351,7 @@ export function guardModelRuntime(runtime: ModelRuntime, fallback?: ChainFallbac
  * effort independently of the parent's current effort. Escalation is explicit and needs a
  * concrete task benefit, not role alone. */
 export function selectWorkerThinking(
-  model: Pick<Model, "id">,
+  model: Pick<Model, "id"> & Partial<Pick<Model, "provider">>,
   inherited: ExtensionContext["thinkingLevel"],
   requested?: "medium" | "high" | "xhigh",
   reason?: string,
@@ -363,7 +363,9 @@ export function selectWorkerThinking(
     throw new Error("High/xhigh worker thinking needs a concrete task benefit in thinkingReason.");
   }
   const expert = expertReviewConfig();
-  const isExpert = expert !== undefined && (model.id === expert.model.id || model.id === `${expert.model.provider}/${expert.model.id}`);
+  // A legacy caller may pass just a qualified id. A resolved model must also match the provider.
+  const isExpert = expert !== undefined && (model.provider === undefined || model.provider === expert.model.provider) &&
+    (model.id === expert.model.id || model.id === `${expert.model.provider}/${expert.model.id}`);
   return requested ?? (isExpert ? expert.thinking ?? "medium" : inherited ?? "off");
 }
 
@@ -804,7 +806,7 @@ export function selectWorkerModel(parent: Model, roles: readonly (string | undef
   options: ChainOptions = {}): Model {
   assertModelRoute(parent);
   const expert = expertReviewModel();
-  if (expert && roles.some((role) => role === "reviewer")) {
+  if (expert && roles.some((role) => role === "reviewer") && !options.skipRoute?.(expert)) {
     const eligible = eligibleChainRoute(registry, expert, options.requireImages === true,
       options.approvePaidRoute ?? AUTOMATIC_CHAIN_APPROVAL);
     if (eligible) return eligible;

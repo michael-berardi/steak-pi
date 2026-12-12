@@ -33,6 +33,7 @@ import { analyzeWaveClasses, applyInferredTaskClasses, configuredTaskClass, igno
 import { RouteEvidenceStore, routeEvidencePath, recordSettledTask } from "../src/subagents/route-evidence.ts";
 import { classReport, describeDecision, formatClassReport, settingsOf, type Rng } from "../src/subagents/route-ranking.ts";
 import { isEnsureRefusal, withProfileEnsure, type EnsureExec } from "../src/subagents/profile-ensure.ts";
+import { assertImageReviewRoute, imageReviewRoutes } from "../src/subagents/image-review.ts";
 import { isSubscriptionOrLocalRoute } from "../src/subscription-first-routing.ts";
 import {
   RelayBroker,
@@ -2643,10 +2644,8 @@ export function createUltratermSubagentsExtension(
       if (implicitRoute && hasReviewer && !allReviewers) {
         throw new Error("Mixed worker/reviewer waves need an explicit route; split routine workers from the review wave. No fallback was selected.");
       }
-      // Explicit Pi/model/profile selections win; only implicit all-reviewer
-      // waves select the operator's implicit review CLI route (`implicitReview.route`)
-      // automatically. Without one they resolve the native reviewer chain like any role default.
-      const reviewRoute = implicitReviewRoute();
+      const { configured: imageDefault, automatic: imageReviewRoute } = imageReviewRoutes(ctx.model, requested);
+      const reviewRoute = imageReviewRoute ? undefined : implicitReviewRoute();
       if (implicitRoute && allReviewers && reviewRoute !== undefined) {
         const reviewAdmission = claudeAdmission(reviewRoute);
         if (reviewAdmission === undefined || "refused" in reviewAdmission) {
@@ -2766,6 +2765,7 @@ export function createUltratermSubagentsExtension(
       const reviewFallbackActive = claudeUnavailable || forcedReviewFallback;
       const params: UltratermSubagentsParams = {
         ...requested,
+        ...(imageReviewRoute ? { harness: "pi" as const, model: imageReviewRoute } : {}),
         ...(pickedAccount ? { claudeAccount: pickedAccount.id } : {}),
         ...(reviewFallbackActive ? { harness: "pi" as const, model: fallbackRoute, thinking: "high" as const, thinkingReason: forcedReviewFallback
           ? "Automatic expert text review fallback after the Claude review route was refused before any output."
@@ -2906,9 +2906,10 @@ export function createUltratermSubagentsExtension(
         });
         piResolved = { ...piResolved, alternates: filtered.length > 0 ? filtered : undefined };
       }
-      if (piResolved && !implicitRoute) {
-        // An explicit route stays exact: never rerouted, but never launched into a provider the
-        // router has proven exhausted either. The refusal names the router's own cause.
+      const nativeImageReview = !!imageDefault && !!piResolved && routeOfStep(piResolved.model) === imageDefault;
+      if (piResolved && (!implicitRoute || imageReviewRoute)) {
+        // Both pins and automatic image reviewers fail closed on a proven quota refusal.
+        if (nativeImageReview) assertImageReviewRoute(piResolved.model, piResolved.registry.isUsingOAuth(piResolved.model));
         const step = piResolved.model;
         const cause = quotaProviderOf(step) === undefined
           ? undefined
@@ -2916,6 +2917,7 @@ export function createUltratermSubagentsExtension(
             ? routeUnsupportedBlock(await readQuota(), step)
             : routeQuotaBlock(await readQuota(), step);
         if (cause !== undefined) {
+          if (imageReviewRoute) throw new Error(`USAP image review ${imageReviewRoute} cannot launch: ${cause}. No fallback was selected.`);
           throw new Error(`USAP explicit route ${routeOfStep(step)} cannot launch: ${cause}. Explicit routes are never rerouted, so no worker was started and no fallback was selected; wait for the window to return or choose another route yourself.`);
         }
       }
@@ -3051,7 +3053,8 @@ export function createUltratermSubagentsExtension(
         ...(!claudeTier && quotaCauses.length > 0 ? { fallbackReason: boundedReason(`${fallThroughReason}${quotaCauses.join(" | ")}`, FALLBACK_REASON_LIMIT) } : {}),
         // No route was requested for an implicit review wave: a fallback review chosen only because no Claude
         // account was eligible is an automatic fallback, never an operator-requested override.
-        ...(opusReviewDefault ? { source: reviewFallbackActive ? "automatic-review-fallback" as const : "automatic-review" as const, automaticReview: true, reviewRequiresImages: requested.requireImages === true,
+        ...(nativeImageReview && !imageReviewRoute ? { reviewRequiresImages: true } : {}),
+        ...(opusReviewDefault || imageReviewRoute ? { source: reviewFallbackActive ? "automatic-review-fallback" as const : "automatic-review" as const, automaticReview: true, reviewRequiresImages: requested.requireImages === true,
           ...(reviewPick?.account !== undefined ? { accountAutomatic: true as const } : {}) } : {}),
         ...(taskClassReceipt ? { taskClass: taskClassReceipt } : {}),
         ...(routeReason !== undefined ? { routeReason } : {}),
@@ -3629,6 +3632,10 @@ export function createUltratermSubagentsExtension(
             refuseRoute(`the route changed (checkpoint ${originalRoute}, run ${snapshot.model}, now ${resumedRoute})`);
           }
           if (resolved) {
+            if (snapshot.selection?.reviewRequiresImages) {
+              if (modelOverridden) refuseRoute("an image review must keep its original model");
+              assertImageReviewRoute(resolved.model, resolved.registry.isUsingOAuth(resolved.model));
+            }
             if (String(resolved.thinkingLevel) !== snapshot.thinkingLevel) refuseRoute(`the reasoning level changed (${snapshot.thinkingLevel} → ${String(resolved.thinkingLevel)})`);
             if (!isSubscriptionOrLocalRoute(resolved.model, resolved.registry.isUsingOAuth(resolved.model))) refuseRoute(`${resumedRoute} is no longer a subscription route (paid or API-key billing)`);
           } else if (claudeResume && !isClaudeCodeEffort(snapshot.thinkingLevel)) {
@@ -3651,7 +3658,8 @@ export function createUltratermSubagentsExtension(
           const ensureProfile = !modelOverridden && recordedProfile !== undefined && !resumeApi && !claudeResume && !dshResume
             && routingConfigOrEmpty().workerProfiles?.some((profile) => profile.id === recordedProfile && profile.ensure !== undefined && profile.model === snapshot.model) === true
             ? recordedProfile : undefined;
-          run.selection = { ...resumeSelection, ...(automaticSource ? { source: automaticSource } : {}), ...(snapshot.selection?.independence ? { independence: snapshot.selection.independence } : {}),
+          run.selection = { ...resumeSelection, ...(snapshot.selection?.reviewRequiresImages ? { reviewRequiresImages: true } : {}),
+            ...(automaticSource ? { source: automaticSource } : {}), ...(snapshot.selection?.independence ? { independence: snapshot.selection.independence } : {}),
             ...(ensureProfile ? { profile: ensureProfile } : {}), ...(snapshot.selection?.taskClass ? { taskClass: { ...snapshot.selection.taskClass } } : {}),
             ...(snapshot.selection?.effortSource ? { effortSource: snapshot.selection.effortSource } : {}) };
           run.resumedFrom = runId;

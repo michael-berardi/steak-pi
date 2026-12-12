@@ -207,7 +207,7 @@ export interface AgyDefaultsConfig {
   /** Default thinking level for harness "agy" when the caller names none. No shipped entry selects a model. */
   thinking?: ClaudeCodeEffort;
 }
-export interface ImplicitReviewConfig { route: string; fallback?: string }
+export interface ImplicitReviewConfig { route: string; imageRoute?: string; fallback?: string }
 /** `fix`: the parent runs a writable review-and-fix pass on the reviewer route (findings-only does not count);
  * `review`: one bounded read-only verification. Absent: `fix` for a route listed in `freeRoutes`, else `review`. */
 export type VerificationGateMode = "fix" | "review";
@@ -702,9 +702,10 @@ export function parseRoutingConfig(raw: unknown): RoutingConfig {
   }
   if (raw.implicitReview !== undefined) {
     const entry = raw.implicitReview;
-    if (!object(entry)) return fail("implicitReview", "expected { route, fallback }");
+    if (!object(entry)) return fail("implicitReview", "expected { route, imageRoute?, fallback? }");
     const fallback = entry.fallback === undefined ? undefined : routeKey(parseRoute(entry.fallback, "implicitReview.fallback"));
-    config.implicitReview = { route: text(entry.route, "implicitReview.route"), ...(fallback ? { fallback } : {}) };
+    const imageRoute = entry.imageRoute === undefined ? undefined : routeKey(parseRoute(text(entry.imageRoute, "implicitReview.imageRoute"), "implicitReview.imageRoute"));
+    config.implicitReview = { route: text(entry.route, "implicitReview.route"), ...(imageRoute ? { imageRoute } : {}), ...(fallback ? { fallback } : {}) };
   }
   if (raw.verificationGates !== undefined) {
     config.verificationGates = array(raw.verificationGates, "verificationGates").map((entry, index) => {

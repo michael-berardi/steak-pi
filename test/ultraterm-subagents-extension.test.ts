@@ -2103,6 +2103,30 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       await h.handlers.get("session_shutdown")!({}, h.ctx);
     });
 
+    it.each(["image", "text", "key"])("preserves the Astra image review evidence gate on resume (%s)", async mode => {
+      const astra = { provider: "openai", id: "gpt-6.3-astra", api: "openai-responses", baseUrl: "https://api.openai.com/v1", input: mode === "text" ? ["text"] : ["text", "image"] };
+      const model = `${astra.provider}/${astra.id}`;
+      const selection = { provider: astra.provider, modelId: astra.id, source: "automatic-review", reviewRequiresImages: true, images: true, tools: true };
+      const { durable, run } = partialCheckpoint("resume-visual", { model, selection });
+      setRoutingConfigOverride({ implicitReview: { route: "claude-code/claude-opus-5-5", imageRoute: model },
+        subscriptionRouteChecks: [{ provider: "openai", host: "api.openai.com", api: astra.api, oauth: true, exact: true, modelPattern: "gpt-", pathPattern: "^/v1/?$" }] });
+      const runner = vi.fn(async () => ({ state: "done" as const, output: "reviewed", turns: 1, usage: emptyUsage() }));
+      const h = harness(() => runner, durable);
+      h.ctx.model = astra;
+      h.ctx.modelRegistry = { find: () => astra, getAvailable: () => [astra], hasConfiguredAuth: () => true,
+        isUsingOAuth: () => mode !== "key", getProvider: () => ({ streamSimple() {} }) };
+      await h.handlers.get("session_start")!({}, h.ctx);
+      try {
+        if (mode === "image") {
+          const result = await resume(h, run.id);
+          expect(result.details.run.selection).toMatchObject(selection);
+        } else {
+          await expect(resume(h, run.id)).rejects.toThrow(mode === "text" ? /image input/ : /pinned|OAuth/);
+          expect(runner).not.toHaveBeenCalled();
+        }
+      } finally { setRoutingConfigOverride(undefined); await h.handlers.get("session_shutdown")!({}, h.ctx); }
+    });
+
     it("keeps automatic review provenance on a resumed Terra fallback review instead of recording an override", async () => {
       const reviewFallback = { from: "claude-code/claude-opus-5-5", to: "openai-codex/gpt-6.1-terra", reason: "no-eligible-claude" } as const;
       const selection = { provider: "openai-codex", modelId: "gpt-6.1-terra", source: "automatic-review-fallback", automaticReview: true, harness: "pi", images: false, tools: true };
@@ -2317,6 +2341,80 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
     h.tools.get("ultraterm_subagents").execute("quota", { goal: "Quota routing", routeReason: "Explicit route under test: this case exercises the named route itself.", ...params }, undefined, undefined, h.ctx);
   const plain = [{ label: "scout", task: "Read the routing module and report", role: "scout" }];
   const shutdown = (h: ReturnType<typeof harness>) => h.handlers.get("session_shutdown")!({}, h.ctx);
+
+  describe("Astra image review", () => {
+    afterEach(() => setRoutingConfigOverride(undefined));
+    const astra = { provider: "openai", id: "gpt-6.3-astra", api: "openai-responses", baseUrl: "https://api.openai.com/v1", input: ["text", "image"] };
+    const imageRoute = "openai/gpt-6.3-astra";
+    const tasks = [{ label: "inspect", role: "reviewer", task: "Read staged.png and describe what is visible." }];
+    function setup(mode = "ready") {
+      const fixture = routingFixture();
+      setRoutingConfigOverride({ ...fixture, implicitReview: { route: OPUS_ROUTE, fallback: SOL_ROUTE, imageRoute },
+        subscriptionRouteChecks: mode === "unpinned" ? [] : [...fixture.subscriptionRouteChecks as unknown[],
+          { provider: "openai", host: "api.openai.com", api: astra.api, oauth: true, exact: true, modelPattern: "gpt-", pathPattern: "^/v1/?$" }],
+        providerQuotaFallback: [{ quota: "codex", provider: "openai", models: [astra.id], accountRouter: true }],
+      });
+      const model = mode === "text" ? { ...astra, input: ["text"] }
+        : mode === "provider" ? { ...astra, provider: "openai-codex" }
+        : mode === "sibling" ? { ...astra, id: "gpt-6.2-astra" }
+        : mode === "endpoint" ? { ...astra, baseUrl: "https://wrong.example/v1" } : astra;
+      const runner = done();
+      const { h, selected } = quotaHarness(status({ codex: mode === "spent" ? solOut : solUp, claude: claudeUp }), runner, {}, undefined, [model]);
+      h.ctx.modelRegistry.isUsingOAuth = () => mode !== "key";
+      return { runner, h, selected };
+    }
+
+    it("ranks the exact Codex OAuth image reviewer first even with Claude available", async () => {
+      const { h, runner, selected } = setup();
+      try {
+        const { details: { run } } = await dispatch(h, { tasks, requireImages: true });
+        expect(run.model).toBe(imageRoute);
+        expect(run.selection).toMatchObject({ source: "automatic-review", reviewRequiresImages: true, images: true });
+        expect(runner).toHaveBeenCalledOnce();
+        expect(selected).toEqual([]);
+      } finally { await shutdown(h); }
+    });
+
+    it.each([
+      ["text", /does not advertise image input/], ["key", /pinned|OAuth/], ["unpinned", /OAuth/],
+      ["endpoint", /pinned/], ["spent", /cooling|exhausted|usage/], ["provider", /no fallback/], ["sibling", /no fallback/],
+    ] as const)("refuses %s without using Claude or the text fallback", async (mode, reason) => {
+      const { h, runner, selected } = setup(mode);
+      try {
+        await expect(dispatch(h, { tasks, requireImages: true })).rejects.toThrow(reason);
+        expect(runner).not.toHaveBeenCalled();
+        expect(selected).toEqual([]);
+      } finally { await shutdown(h); }
+    });
+
+    it("ranks image review first on Pi and preserves an exact model pin and its evidence requirement", async () => {
+      const { h } = setup();
+      try {
+        const implicit = await dispatch(h, { harness: "pi", tasks, requireImages: true });
+        expect(implicit.details.run.model).toBe(imageRoute);
+        expect(implicit.details.run.selection.source).toBe("automatic-review");
+        const pinned = await dispatch(h, { model: imageRoute, tasks, requireImages: true });
+        expect(pinned.details.run.selection).toMatchObject({ source: "override", reviewRequiresImages: true });
+      } finally { await shutdown(h); }
+    });
+
+    it("keeps text review and an explicit image pin on their Claude routes", async () => {
+      const { h } = setup();
+      try {
+        expect((await dispatch(h, { tasks })).details.run.model).toBe(OPUS_ROUTE);
+        expect((await dispatch(h, { tasks, requireImages: true, model: OPUS_ROUTE })).details.run.model).toBe(OPUS_ROUTE);
+      } finally { await shutdown(h); }
+    });
+
+    it("leaves a Fable parent's visual self-review with Fable", async () => {
+      const { h, runner } = setup();
+      try {
+        h.ctx.model = { provider: "anthropic", id: "claude-fable-5-2" };
+        await expect(dispatch(h, { tasks, requireImages: true })).rejects.toThrow(/self-review/);
+        expect(runner).not.toHaveBeenCalled();
+      } finally { await shutdown(h); }
+    });
+  });
 
   describe("catalog zero-price routes", () => {
     const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
