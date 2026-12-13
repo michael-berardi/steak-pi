@@ -17,6 +17,17 @@ import { deferredToolsEnabled, setToolActive } from "../../src/deferred-tools.ts
 import { listSnaps, writeSnapEntries } from "./src/snapshot";
 import { elideOldOutputs } from "./src/elide";
 import {
+  AUTO_COMPRESS_EVENT,
+  applyVirtualCompaction,
+  buildAutoCompressStdin,
+  countActiveNonSystemMessages,
+  formatAutoCompressNotice,
+  isAutoCompressEnvDisabled,
+  type AutoCompressCliResult,
+  type BranchEntryLike,
+  type VirtualCompactionState,
+} from "./src/auto-compress";
+import {
   applyTransforms,
   cacheKey,
   capCache,
@@ -71,6 +82,8 @@ export default function ultraCompressExtension(pi: ExtensionAPI): void {
   const textKeys = new TextKeyCache();
   let lastCalibratedCpt: number | undefined;
   let visionKnown: boolean | null = null;
+  let virtualCompaction: VirtualCompactionState | null = null;
+  let pendingPrecomputedCompaction: { result: UltraCompressCompactResult; reason: string } | null = null;
 
   pi.on("session_start", (_event, ctx) => {
     transformCache.clear();
@@ -81,6 +94,8 @@ export default function ultraCompressExtension(pi: ExtensionAPI): void {
     // a previous session's chars-per-token or vision verdict into the next one.
     lastCalibratedCpt = undefined;
     visionKnown = null;
+    virtualCompaction = null;
+    pendingPrecomputedCompaction = null;
     if (!deferTools) return;
     // Recall searches history that compaction removed from context; it can do
     // nothing before the first compaction, so it does not ride along every request.
@@ -89,8 +104,111 @@ export default function ultraCompressExtension(pi: ExtensionAPI): void {
     setToolActive(pi, "ultracompress_recall", binAvailable && compacted);
   });
   pi.on("session_compact", () => {
+    virtualCompaction = null;
+    pendingPrecomputedCompaction = null;
     if (binAvailable) setToolActive(pi, "ultracompress_recall", true);
   });
+  (pi.on as unknown as (e: string, h: (...args: any[]) => any) => void)("session_tree", () => {
+    virtualCompaction = null;
+    pendingPrecomputedCompaction = null;
+  });
+
+  // ── Auto-compress on unrelated task shift ─────────────────────────────
+  (pi.on as unknown as (e: string, h: (...args: any[]) => any) => void)(
+    "before_agent_start",
+    async (event: { prompt?: string }, ctx: any) => {
+      if (!binAvailable || !settings.autoCompress.enabled || isAutoCompressEnvDisabled()) return undefined;
+      const prompt = typeof event?.prompt === "string" ? event.prompt.trim() : "";
+      if (!prompt || prompt.startsWith("/")) return undefined;
+
+      let branchEntries: BranchEntryLike[] = [];
+      try {
+        branchEntries = (ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? []) as BranchEntryLike[];
+      } catch {
+        return undefined;
+      }
+      if (branchEntries.length < 2) return undefined;
+
+      let tokensBefore: number | undefined;
+      try {
+        const usage = ctx?.getContextUsage?.();
+        if (typeof usage?.tokens === "number" && usage.tokens > 0) tokensBefore = usage.tokens;
+      } catch {}
+
+      const stdin = buildAutoCompressStdin(branchEntries, prompt, {
+        settings: settings.autoCompress,
+        virtualState: virtualCompaction,
+        tokensBefore,
+      });
+
+      const res = await runUltraCompress<AutoCompressCliResult>(ultracompressBin, ["auto-compress"], stdin, 15_000);
+      if (!res.ok || !res.data) {
+        if (res.error) dbg({ autoCompressError: res.error });
+        return undefined;
+      }
+      dbg({ autoCompressDecision: res.data.decision });
+      if (!res.data.should_compress || !res.data.compacted) return undefined;
+
+      const compacted = res.data.compacted;
+      const reason = res.data.decision.reason;
+      const cappedSummary = capSummary(compacted.summary, settings.autoCompress.summaryMaxBytes);
+      const preparedResult: UltraCompressCompactResult = { ...compacted, summary: cappedSummary };
+
+      // Prefer native Pi compaction so the checkpoint is durably stored in the session JSONL.
+      let nativeSucceeded = false;
+      if (typeof ctx?.compact === "function") {
+        pendingPrecomputedCompaction = { result: preparedResult, reason };
+        try {
+          await new Promise<void>((resolve, reject) => {
+            try {
+              ctx.compact({
+                customInstructions: "/ultracompress keep:0",
+                onComplete: () => resolve(),
+                onError: (err: Error) => reject(err),
+              });
+            } catch (err) {
+              reject(err);
+            }
+          });
+          nativeSucceeded = true;
+        } catch {
+          // Expected below Pi core's keepRecentTokens (20k); fall through to virtual compaction.
+        } finally {
+          pendingPrecomputedCompaction = null;
+        }
+      }
+
+      if (nativeSucceeded) {
+        virtualCompaction = null;
+        return undefined;
+      }
+
+      const filteredCount = branchEntries.filter((e) => e?.type === "message" || e?.type === "compaction").length;
+      virtualCompaction = {
+        summary: cappedSummary,
+        priorNonSystemCount: countActiveNonSystemMessages(branchEntries),
+        priorBranchEntryCount: filteredCount,
+        tokensBefore: preparedResult.stats.tokens_before_est,
+        tokensAfter: preparedResult.stats.tokens_after_est,
+        savingsPct: preparedResult.stats.savings_pct,
+        reason,
+        createdAt: Date.now(),
+      };
+      if (binAvailable) setToolActive(pi, "ultracompress_recall", true);
+      try {
+        (pi as any).events?.emit?.(AUTO_COMPRESS_EVENT, {
+          reason,
+          virtual: true,
+          stats: preparedResult.stats,
+        });
+      } catch {}
+      try {
+        ctx?.ui?.notify?.(formatAutoCompressNotice(preparedResult, reason), "info");
+      } catch {}
+      dbg({ autoCompressVirtual: virtualCompaction });
+      return undefined;
+    },
+  );
 
   let debugWriteFailed = false;
   const dbg = (data: Record<string, unknown>) => {
@@ -127,17 +245,20 @@ export default function ultraCompressExtension(pi: ExtensionAPI): void {
     return undefined;
   });
 
-  // ── Live transforms ────────────────────────────────────────────────────
+  // ── Live transforms & virtual auto-compress ────────────────────────────
   pi.on("context", async (event, ctx) => {
-    if (!binAvailable || !settings.snap.enabled) return undefined;
+    const folded = applyVirtualCompaction(event.messages as unknown as AgentLikeMessage[], virtualCompaction);
+    const messages = folded ?? (event.messages as unknown as AgentLikeMessage[]);
+    const virtualResult = folded ? { messages: folded as unknown as typeof event.messages } : undefined;
+
+    if (!binAvailable || !settings.snap.enabled) return virtualResult;
     // Re-evaluated on every request: a session-start latch would send cached image
     // transforms to whatever text-only model the operator switches to next.
     visionKnown = detectVision(ctx);
     // Without an image-capable model, or under the text-only VCC policy, every scanned
     // block comes back unchanged — do not spawn at all.
-    if (visionKnown !== true || settings.policy === "vcc") return undefined;
+    if (visionKnown !== true || settings.policy === "vcc") return virtualResult;
     const minChars = settings.snap.minChars;
-    const messages = event.messages as unknown as AgentLikeMessage[];
     // Context objects are deep-copied by Pi: exact strings, not message IDs,
     // are the safe reuse boundary. Bound retained text and invalidate settings.
     const keyParts = { p: settings.policy, v: visionKnown, s: settings.snap.minChars, cpt: lastCalibratedCpt };
@@ -230,7 +351,7 @@ export default function ultraCompressExtension(pi: ExtensionAPI): void {
       }
     }
 
-    if (transformCache.size === 0) return undefined;
+    if (transformCache.size === 0) return virtualResult;
 
     const keyFn = (m: AgentLikeMessage, bi: number): string | undefined => {
       if (m.role !== "toolResult") return undefined;
@@ -242,7 +363,7 @@ export default function ultraCompressExtension(pi: ExtensionAPI): void {
     };
 
     const result = applyTransforms(messages, transformCache, keyFn, settings.snap.placement);
-    if (result.snapApplied === 0) return undefined;
+    if (result.snapApplied === 0) return virtualResult;
     return { messages: result.messages as unknown as typeof event.messages };
   });
 
@@ -257,6 +378,20 @@ export default function ultraCompressExtension(pi: ExtensionAPI): void {
     const custom = ev.customInstructions?.trim() ?? "";
     const isExplicitUltraCompress = custom === "/ultracompress" || custom.startsWith("/ultracompress ");
     if (!isExplicitUltraCompress && !settings.overrideDefaultCompaction) return undefined;
+
+    if (pendingPrecomputedCompaction && custom === "/ultracompress keep:0") {
+      const { result: rc, reason } = pendingPrecomputedCompaction;
+      pendingPrecomputedCompaction = null;
+      const mapped = toCompactionResult(rc, ev.preparation?.tokensBefore ?? rc.stats.tokens_before_est);
+      if (mapped) {
+        mapped.summary = capSummary(mapped.summary, settings.autoCompress.summaryMaxBytes);
+        try {
+          ctx?.ui?.notify?.(formatAutoCompressNotice(rc, reason), "info");
+        } catch {}
+        dbg({ autoCompressNative: { reason, stats: rc.stats } });
+        return { compaction: mapped };
+      }
+    }
 
     const args = parseUltraCompressArgs(
       isExplicitUltraCompress ? custom.slice("/ultracompress".length) : custom,

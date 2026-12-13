@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_SNAPSHOT_RETENTION, normalizeSnapshotRetention, type SnapshotRetention } from "./snapshot";
 import { DEFAULT_ELIDE, mergeElide, type ElideSettings } from "./elide";
+import { DEFAULT_AUTO_COMPRESS, normalizeAutoCompressSettings, type AutoCompressSettings } from "./auto-compress";
 
 export interface SnapSettings {
   enabled: boolean;
@@ -25,6 +26,8 @@ export interface UltraCompressSettings {
   /** Old large tool outputs shortened in later requests (see src/elide.ts). */
   elide: ElideSettings;
   snapshot: { enabled: boolean } & SnapshotRetention;
+  /** Automatic compaction when a new prompt starts an unrelated task. */
+  autoCompress: AutoCompressSettings;
   summaryMaxBytes: number;
   debug: boolean;
 }
@@ -38,6 +41,7 @@ export const DEFAULT_SETTINGS: UltraCompressSettings = {
   snap: { enabled: true, minChars: 8192, placement: "nextUser", imageTokensPerFrame: null, providers: ["anthropic", "google"] },
   elide: { ...DEFAULT_ELIDE, tools: [...DEFAULT_ELIDE.tools] },
   snapshot: { enabled: true, ...DEFAULT_SNAPSHOT_RETENTION },
+  autoCompress: { ...DEFAULT_AUTO_COMPRESS },
   summaryMaxBytes: 16384,
   debug: false,
 };
@@ -79,6 +83,9 @@ export function mergeSettings(raw: unknown): UltraCompressSettings {
     const sn = obj.snapshot as Record<string, unknown>;
     if (typeof sn.enabled === "boolean") out.snapshot.enabled = sn.enabled;
     Object.assign(out.snapshot, normalizeSnapshotRetention(sn));
+  }
+  if (obj.autoCompress && typeof obj.autoCompress === "object") {
+    out.autoCompress = normalizeAutoCompressSettings(obj.autoCompress);
   }
   return out;
 }
