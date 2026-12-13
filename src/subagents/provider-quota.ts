@@ -1,3 +1,4 @@
+import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isClaudeAccountId, type ClaudeAccountId } from "./claude-account.ts";
@@ -20,9 +21,9 @@ const providerName = (provider: QuotaProvider): string =>
   provider === CLAUDE_QUOTA ? "Claude" : quotaTiers().find((tier) => tier.quota === provider)?.label ?? provider;
 /** The ordered router keys of the configured fall-through walk (duplicates collapsed). */
 export const quotaChain = (): readonly QuotaProvider[] => [...new Set(quotaTiers().map((tier) => tier.quota))];
-/** True when the tier has a router meter worth preflighting. */
+/** True when the tier has a router meter or local usage snapshot worth preflighting. */
 export const isMeteredQuota = (provider: QuotaProvider): boolean =>
-  provider === CLAUDE_QUOTA || quotaTiers().some((tier) => tier.quota === provider && tier.metered);
+  provider === CLAUDE_QUOTA || quotaTiers().some((tier) => tier.quota === provider && (tier.metered || tier.usageFile !== undefined));
 /** True when `route` belongs to the configured tier `quota` (for example the router's account-leased routes). */
 export function isQuotaTierRoute(route: string, quota: QuotaProvider): boolean {
   const slash = route.indexOf("/");
@@ -206,23 +207,135 @@ function evaluateProvider(provider: QuotaProvider, block: unknown, now: number):
   return { provider, accounts: accounts.length, rows: listed, exhausted, unconfigured: false, ineligible, ...(unsupported ? { unsupported: true } : {}), ...(earliestReturn !== undefined ? { earliestReturn } : {}), ...(retired && retired.length > 0 ? { retired } : {}), cause };
 }
 
-/** One router `status` read. Never throws: a router that is down, slow or incoherent is
- * "unknown", and unknown is not exhaustion (the launch-time router stays the authority). */
-export async function readProviderQuota(command: AccountCommand = providerAccountCommand, nowMs: number = Date.now()): Promise<QuotaSnapshot> {
-  let status: unknown;
-  try { status = await command(["status"]); }
-  catch (error) { return { known: false, unknownReason: printable(error, "provider account router unavailable", 200), providers: {} }; }
-  if (!record(status) || !record(status.providers)) {
-    return { known: false, unknownReason: "the provider account router answered without a providers block", providers: {} };
+const USAGE_FILE_MAX_BYTES = 64 * 1024;
+const USAGE_FILE_STALE_SECONDS = 6 * 3600;
+const USAGE_FILE_MAX_FUTURE_SECONDS = 5 * 60;
+const MAX_PARSED_RESET_SECONDS = 14 * 86400;
+
+function expandUsagePath(rawPath: string, home: string): string {
+  if (rawPath === "~") return home;
+  if (rawPath.startsWith("~/")) return join(home, rawPath.slice(2));
+  return rawPath;
+}
+
+/** Evaluate a local JSON usage snapshot declared on a providerQuotaFallback entry. Missing, invalid,
+ * symlinked, oversized or stale (>6h) files return undefined so an unreadable snapshot never falsely blocks. */
+function evaluateUsageFileTier(tier: QuotaTierConfig, nowSeconds: number, home: string): ProviderQuota | undefined {
+  if (!tier.usageFile) return undefined;
+  const fullPath = expandUsagePath(tier.usageFile, home);
+  let parsed: unknown;
+  try {
+    const st = lstatSync(fullPath);
+    if (!st.isFile() || st.size > USAGE_FILE_MAX_BYTES) return undefined;
+    parsed = JSON.parse(readFileSync(fullPath, "utf8"));
+  } catch {
+    return undefined;
   }
-  const now = finite(status.time) ?? nowMs / 1000;
+  if (!record(parsed) || parsed.available === false) return undefined;
+  const capturedAt = finite(parsed.capturedAt);
+  if (capturedAt === undefined) return undefined;
+  if (nowSeconds - capturedAt > USAGE_FILE_STALE_SECONDS || capturedAt > nowSeconds + USAGE_FILE_MAX_FUTURE_SECONDS) {
+    return undefined;
+  }
+  const bucket = tier.usageBucket !== undefined ? parsed[tier.usageBucket] : parsed;
+  if (!record(bucket)) return undefined;
+  const windows: Array<{ name: string; usedPercent?: number; resetAt?: number }> = [];
+  for (const key of ["fiveHour", "sevenDay"] as const) {
+    const w = bucket[key];
+    if (!record(w)) continue;
+    const usedPercent = finite(w.usedPercent);
+    const resetAt = finite(w.resetsAt ?? w.resetAt);
+    if (usedPercent !== undefined) windows.push({ name: key, usedPercent, ...(resetAt !== undefined ? { resetAt } : {}) });
+  }
+  if (windows.length === 0) return undefined;
+  const full = windows.filter((w) => (w.usedPercent ?? 0) >= 100 && (w.resetAt === undefined || w.resetAt > nowSeconds));
+  const exhausted = full.length > 0;
+  const resets = full.map((w) => w.resetAt).filter((v): v is number => v !== undefined);
+  const earliestReturn = exhausted && resets.length > 0 ? Math.min(...resets) : undefined;
+  const name = providerName(tier.quota);
+  const maxUsed = Math.max(...windows.map((w) => w.usedPercent ?? 0));
+  const detail = "a usage window is at 100%";
+  const cause = exhausted
+    ? `${name} is unavailable (${detail})${earliestReturn !== undefined ? `; returns at ${formatReturn(earliestReturn)}` : ""}`
+    : "";
+  return {
+    provider: tier.quota,
+    accounts: 1,
+    rows: [{
+      id: tier.usageBucket ?? "primary",
+      label: name,
+      eligible: !exhausted,
+      usedPercent: maxUsed,
+      ...(earliestReturn !== undefined ? { resetAt: earliestReturn } : {}),
+      windows,
+      exhausted,
+      why: exhausted ? detail : "",
+    }],
+    exhausted,
+    unconfigured: false,
+    ineligible: exhausted,
+    ...(earliestReturn !== undefined ? { earliestReturn } : {}),
+    cause,
+  };
+}
+
+/** Parse a relative reset duration (e.g. "Resets in 137h43m16s", "resets in 2d 4h", "Try again in ~15 min")
+ * from provider error text, bounded to [1s, 14d]. Returns undefined when absent. */
+export function parseResetDurationSeconds(text: string): number | undefined {
+  const compound = /\bresets?\s+in\s+(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?|s)?)?\s*)?(?:(\d+)\s*s(?:ec(?:onds?|s)?)?)?/i.exec(text);
+  if (compound && (compound[1] || compound[2] || compound[3] || compound[4])) {
+    const total = Number(compound[1] ?? 0) * 86400 + Number(compound[2] ?? 0) * 3600 + Number(compound[3] ?? 0) * 60 + Number(compound[4] ?? 0);
+    if (total > 0) return Math.min(total, MAX_PARSED_RESET_SECONDS);
+  }
+  const approx = /\btry again in\s*~?\s*(\d+)\s*(s(?:ec(?:onds?|s)?)?|m(?:in(?:utes?|s)?)?|h(?:ours?|rs?)?|d(?:ays?)?)\b/i.exec(text);
+  if (approx) {
+    const n = Number(approx[1]);
+    const unit = approx[2]!.toLowerCase()[0];
+    const mult = unit === "d" ? 86400 : unit === "h" ? 3600 : unit === "m" ? 60 : 1;
+    if (n > 0) return Math.min(n * mult, MAX_PARSED_RESET_SECONDS);
+  }
+  return undefined;
+}
+
+/** One router `status` read plus any configured local usage snapshots. Never throws: a router that is down,
+ * slow or incoherent is "unknown", and unknown is not exhaustion (the launch-time router stays the authority). */
+export async function readProviderQuota(
+  command: AccountCommand = providerAccountCommand,
+  nowMs: number = Date.now(),
+  home: string = homedir(),
+): Promise<QuotaSnapshot> {
+  let status: unknown;
+  let routerKnown = false;
+  let unknownReason: string | undefined;
+  try {
+    status = await command(["status"]);
+    if (record(status) && record(status.providers)) routerKnown = true;
+    else unknownReason = "the provider account router answered without a providers block";
+  } catch (error) {
+    unknownReason = printable(error, "provider account router unavailable", 200);
+  }
+  const now = (routerKnown && record(status) ? finite(status.time) : undefined) ?? nowMs / 1000;
   const providers: QuotaSnapshot["providers"] = {};
-  // Unmetered tiers are deliberately absent: the router has no meter for them, so such a route is never
-  // preflight-blocked; only its own refusal (402 / no endpoint) proves it spent.
-  const metered = [...new Set([...quotaTiers().filter((tier) => tier.metered).map((tier) => tier.quota), CLAUDE_QUOTA])];
-  for (const provider of metered) {
-    const evaluated = evaluateProvider(provider, status.providers[provider], now);
-    if (evaluated) providers[provider] = evaluated;
+  if (routerKnown && record(status) && record(status.providers)) {
+    // Unmetered tiers without a usageFile are deliberately absent: the router has no meter for them, so such a
+    // route is never preflight-blocked; only its own refusal proves it spent.
+    const metered = [...new Set([...quotaTiers().filter((tier) => tier.metered).map((tier) => tier.quota), CLAUDE_QUOTA])];
+    for (const provider of metered) {
+      const evaluated = evaluateProvider(provider, status.providers[provider], now);
+      if (evaluated) providers[provider] = evaluated;
+    }
+  }
+  let snapshotKnown = false;
+  for (const tier of quotaTiers()) {
+    if (!tier.usageFile || providers[tier.quota] !== undefined) continue;
+    const evaluated = evaluateUsageFileTier(tier, now, home);
+    if (evaluated) {
+      providers[tier.quota] = evaluated;
+      snapshotKnown = true;
+    }
+  }
+  if (!routerKnown && !snapshotKnown) {
+    return { known: false, unknownReason: unknownReason ?? "provider account router unavailable", providers: {} };
   }
   return { known: true, providers };
 }
@@ -234,6 +347,8 @@ const USAGE_LIMIT_WORDING: ReadonlyArray<readonly [RegExp, string]> = [
   [/subscription_quota_exceeded/i, "subscription_quota_exceeded"],
   [/GoUsageLimitError|Go usage limit exceeded/i, "Go usage limit exceeded"],
   [/usage[_ ]limit[_ ](?:has[_ ]been[_ ])?(?:reached|exceeded)/i, "usage limit reached"],
+  // Subscription-sharing or account-level usage limit phrasing ("has reached their Subscription Sharing usage limit").
+  [/reached (?:their|your) [\w -]*usage limit/i, "usage limit reached"],
   // The Claude Code CLI's own pre-output refusal, as this adapter renders it (claude-worker
   // syntheticClaudeCause): "quota limit reached; resets 1pm (America/Buenos_Aires); check Claude usage".
   // Without it a spent Claude plan was never classified as a quota cause (J-3759).

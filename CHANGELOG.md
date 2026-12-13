@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.50.9 (2026-12-13)
+
+- **Click-to-expand and click-to-collapse pinned TODO panel (`src/todo-render.ts`, `src/tui/pinned-panels.ts`, `extensions/todo.ts`).** The composite `steak-pinned-panels` widget now tracks child row spans and forwards `handleMouse` clicks with child-relative coordinates, and `createTodoPanel` toggles between the bounded active-phase window and the full expanded plan (every phase and task, with no phase/task/row caps) on left click — matching tool-call click-to-expand behavior and preserving the user's expanded state across live todo updates while resetting on `init` or session switch.
+- **USAP quota detection, local usage snapshots, and cross-turn holdouts (`src/subagents/provider-quota.ts`, `src/subagents/route-availability.ts`, `src/routing-config.ts`, `extensions/ultraterm-subagents.ts`).** `USAGE_LIMIT_WORDING` now classifies subscription-sharing usage-limit phrasing (`reached their/your ... usage limit`) as a quota failure; `providerQuotaFallback` tiers accept optional local JSON usage snapshots (`usageFile` and `usageBucket`) evaluated alongside the account router so exhausted buckets report `COOLING` preflight and skip cleanly; and non-account-router quota tiers that refuse pre-output on a usage limit hold themselves out across turns (parsing `Resets in ...` durations when present) and invalidate the per-turn availability cache immediately.
+
 ## 0.50.8 (2026-12-11)
 
 - **agy (Gemini subscription) runs the model you picked, including the subscription's Claude models (`extensions/agy/acp/options.ts`, `extensions/agy/acp/session.ts`).** `agy models` lists effort variants (`<base>-high`) while an ACP session offers base models plus a separate thinking level, so an effort-suffixed id never matched and the turn silently ran on the session's default model, spending another quota bucket. The id now maps to the base model and its effort (re-picked after the switch, since models offer different levels), and a model the session does not offer is refused by name before any prompt is sent.

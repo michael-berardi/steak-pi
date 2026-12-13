@@ -25,7 +25,7 @@ import {
   usapTelemetrySnapshot,
   type UltratermSubagentsDependencies,
 } from "../extensions/ultraterm-subagents.ts";
-import { clearFreeRouteHolds } from "../src/subagents/route-availability.ts";
+import { clearFreeRouteHolds, clearQuotaTierHolds } from "../src/subagents/route-availability.ts";
 import type { RelayBroker } from "../src/subagents/relay.ts";
 import { emptyUsage, type UsageTotals, type WorkerRunner, type TaskRecord } from "../src/subagents/types.ts";
 import { TEAM_REGISTRY, stageClaudeHome } from "./helpers/claude-registry-fixture.ts";
@@ -134,7 +134,7 @@ function syntheticClaudeReceipt(account: SyntheticClaudeAccount): NonNullable<Ta
 
 let omitRawCostRow = false;
 afterEach(() => {
-  omitRawCostRow = false; clearRawModels();
+  omitRawCostRow = false; clearRawModels(); clearQuotaTierHolds();
   vi.useRealTimers();
   vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });

@@ -149,4 +149,50 @@ describe("pinned panel compositor", () => {
     expect(text).toContain("3. Emptied · 0/0");
     expect(render(state)).toContain("3. Emptied (0/0)");
   });
+
+  it("routes clicks in the pinned widget to the child panel owning that row", () => {
+    const h = fixture();
+    const state: TodoState = {
+      phases: [
+        { name: "Earlier", items: [{ content: "finished step", status: "done" }] },
+        { name: "Active", items: [{ content: "working step", status: "in_progress" }] },
+      ],
+    };
+    setPinnedPanel(h.ctx, "subagents", panel("Subagents line 1"));
+    setPinnedPanel(h.ctx, "todo", () => createTodoPanel(state, undefined, { clickToToggle: true }), JSON.stringify(state));
+
+    const create = h.setWidget.mock.calls.filter(([key]) => key === "steak-pinned-panels").at(-1)![1];
+    const composite = create({ requestRender: () => {} }, {});
+    const before = composite.render(80);
+    expect(before[0]).toBe("Subagents line 1");
+    expect(before.join("\n")).not.toContain("1. Earlier");
+
+    const baseMouse = {
+      type: "click" as const,
+      button: "left" as const,
+      x: 4,
+      screenX: 4,
+      screenY: 1,
+      width: 80,
+      height: before.length,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    };
+
+    // Row 0 belongs to subagents (no mouse handler) -> does not toggle todo.
+    expect(composite.handleMouse?.({ ...baseMouse, y: 0 })).toBeUndefined();
+    expect(composite.render(80).join("\n")).not.toContain("1. Earlier");
+
+    // Row 2 belongs to todo -> toggles todo expanded and reveals earlier phase.
+    expect(composite.handleMouse?.({ ...baseMouse, y: 2 })).toEqual({ handled: true });
+    const afterExpand = composite.render(80);
+    expect(afterExpand.join("\n")).toContain("1. Earlier · 1/1");
+    expect(afterExpand.join("\n")).toContain("[x] finished step");
+
+    // Clicking inside the expanded todo collapses it again.
+    expect(composite.handleMouse?.({ ...baseMouse, y: 2, height: afterExpand.length })).toEqual({ handled: true });
+    expect(composite.render(80).join("\n")).not.toContain("1. Earlier");
+  });
 });

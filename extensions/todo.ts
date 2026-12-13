@@ -279,14 +279,27 @@ async function loadGuidance(ctx: ExtensionContext): Promise<string | undefined> 
  * `ui.setWidget` directly for the todo panel. UI observation must never fail a
  * todo operation, and an absent/partial UI context (RPC, print, tests) is fine.
  */
-function publishPinnedTodo(ctx: ExtensionContext | undefined, state: TodoState): void {
+function publishPinnedTodo(
+  ctx: ExtensionContext | undefined,
+  state: TodoState,
+  expandedState?: { expanded: boolean },
+): void {
   const ui = ctx?.ui;
   if (!ctx || !ui || typeof ui.setWidget !== "function") return;
   try {
     setPinnedPanel(
       ctx,
       "todo",
-      hasTodoPlan(state) ? (_tui, theme) => createTodoPanel(state, theme) : undefined,
+      hasTodoPlan(state)
+        ? (tui, theme) => createTodoPanel(state, theme, {
+            expanded: expandedState?.expanded === true,
+            clickToToggle: true,
+            onToggle: (next) => {
+              if (expandedState) expandedState.expanded = next;
+              tui.requestRender?.();
+            },
+          })
+        : undefined,
       JSON.stringify(state),
       "todo-tool",
     );
@@ -309,6 +322,7 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
   let epoch = 0;
   let activeDir: string | undefined;
   let closed = false;
+  const expandedState = { expanded: false };
   function guard(ctx: ExtensionContext, owner: TodoOwner, capturedEpoch: number): void {
     if (closed || epoch !== capturedEpoch || activeDir !== owner.dir || captureOwner(ctx).dir !== owner.dir) {
       throw new TodoError("todo context no longer owns the active session");
@@ -335,7 +349,7 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
           const state = await loadState(owner.dir);
           check();
           if (op.op === "view") {
-            publishPinnedTodo(ctx, state);
+            publishPinnedTodo(ctx, state, expandedState);
             check();
             return {
               content: [{ type: "text" as const, text: render(state) }],
@@ -352,7 +366,8 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
           check();
           await persist(owner.dir, next.state, next.output, check);
           check();
-          publishPinnedTodo(ctx, next.state);
+          if (op.op === "init") expandedState.expanded = false;
+          publishPinnedTodo(ctx, next.state, expandedState);
           check();
           return {
             content: [{ type: "text" as const, text: next.output }],
@@ -395,7 +410,7 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
     try {
       const state = await loadState(owner.dir);
       if (closed || epoch !== capturedEpoch || activeDir !== owner.dir) return;
-      publishPinnedTodo(ctx, state);
+      publishPinnedTodo(ctx, state, expandedState);
     } catch {
       // A read failure leaves the existing panel alone; the tool result owns truth.
     }
@@ -409,13 +424,14 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
     const capturedEpoch = ++epoch;
     activeDir = undefined;
     closed = false;
+    expandedState.expanded = false;
     let owner: TodoOwner | undefined;
     try {
       owner = captureOwner(ctx);
       activeDir = owner.dir;
       const state = await loadState(owner.dir);
       guard(ctx, owner, capturedEpoch);
-      publishPinnedTodo(ctx, state);
+      publishPinnedTodo(ctx, state, expandedState);
       if (hasTodoPlan(state)) signalStart(pi, "todo plan");
     } catch {
       // An obsolete read must not clear a newer session's panel either.
@@ -434,6 +450,7 @@ export default function steakPieExtension(pi: ExtensionAPI): void {
     }
     ++epoch;
     closed = true;
+    expandedState.expanded = false;
     clearPinnedTodo(ctx);
   };
   pi.on?.("session_shutdown", close);

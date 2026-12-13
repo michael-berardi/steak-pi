@@ -156,6 +156,10 @@ export interface QuotaTierConfig {
   accountRouter?: boolean;
   /** Exact base URL the router requires for this tier's routes; absent accepts any. */
   baseUrl?: string;
+  /** Optional local JSON usage snapshot file; when present and fresh, readProviderQuota evaluates its usage windows. */
+  usageFile?: string;
+  /** Optional top-level bucket key inside usageFile (e.g. a separate model-family quota bucket). */
+  usageBucket?: string;
 }
 export interface HiddenModelPattern { provider: string; pattern: RegExp }
 export interface TemporaryFreeExclusion { provider: string; pattern: RegExp }
@@ -602,6 +606,8 @@ export function parseRoutingConfig(raw: unknown): RoutingConfig {
         ...(entry.label !== undefined ? { label: text(entry.label, `${key}.label`) } : {}),
         ...(entry.accountRouter !== undefined ? { accountRouter: bool(entry.accountRouter, `${key}.accountRouter`, false) } : {}),
         ...(entry.baseUrl !== undefined ? { baseUrl: text(entry.baseUrl, `${key}.baseUrl`, 2048) } : {}),
+        ...(entry.usageFile !== undefined ? { usageFile: text(entry.usageFile, `${key}.usageFile`, 1024) } : {}),
+        ...(entry.usageBucket !== undefined ? { usageBucket: text(entry.usageBucket, `${key}.usageBucket`, 128) } : {}),
       };
     });
   }

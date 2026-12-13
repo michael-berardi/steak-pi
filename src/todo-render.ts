@@ -21,6 +21,8 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
   type Component,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { TodoItem, TodoPhase, TodoState, TodoStatus } from "./todo-core.ts";
 
@@ -40,6 +42,12 @@ export interface TodoPanelTheme {
 export interface TodoPanelOptions {
   /** Maximum body rows before a `… n more rows` summary (frame rows excluded). */
   maxRows?: number;
+  /** Render every phase and task without phase/task windowing or row truncation. */
+  expanded?: boolean;
+  /** Show a click-to-expand / click-to-collapse hint when interactive click toggling is wired. */
+  clickToToggle?: boolean;
+  /** Called after a left click toggles the panel's expanded state. */
+  onToggle?: (expanded: boolean) => void;
 }
 
 export interface TodoPanelStats {
@@ -238,6 +246,7 @@ export function renderTodoPanelLines(
     3,
     Math.floor(Number.isFinite(options?.maxRows) ? options!.maxRows! : defaultMaxRows),
   );
+  const expanded = options?.expanded === true;
   const stats = todoPanelStats(state);
   // Keep every phase, including ones whose items were all removed or completed:
   // dropping them would renumber the phases below and hide recorded counts, and
@@ -247,7 +256,7 @@ export function renderTodoPanelLines(
   const phaseCap = narrow ? PHASE_CAP_NARROW : PHASE_CAP;
   const taskCap = narrow ? TASK_CAP_NARROW : TASK_CAP;
 
-  const rows: Row[] = [{
+  const headerRow: Row = {
     indent: 0,
     wrap: false,
     lead: [],
@@ -256,12 +265,14 @@ export function renderTodoPanelLines(
       { text: ` ${stats.done}/${stats.total} done`, tone: "dim" },
       ...(stats.blocked ? [{ text: ` · ${stats.blocked} blocked`, tone: "warning" as TodoTone }] : []),
     ],
-  }];
+  };
+  const rows: Row[] = [headerRow];
 
-  const start = activePhase;
+  const start = expanded ? 0 : activePhase;
   if (start > 0) rows.push(summaryRow(0, `… ${plural(start, "earlier phase")}`));
-  const visiblePhases = phases.slice(start, start + phaseCap);
-  const hiddenPhases = phases.length - start - visiblePhases.length;
+  const visiblePhases = expanded ? phases : phases.slice(start, start + phaseCap);
+  const hiddenPhases = expanded ? 0 : phases.length - start - visiblePhases.length;
+  let truncated = start > 0 || hiddenPhases > 0;
 
   visiblePhases.forEach((phase, offset) => {
     const index = start + offset;
@@ -277,25 +288,34 @@ export function renderTodoPanelLines(
         { text: ` · ${progress.done}/${progress.total}`, tone: "dim" },
       ],
     });
-    const selection = selectTasks(phase.items, taskCap);
+    const selection = expanded
+      ? { items: phase.items, hiddenBefore: 0, hiddenAfter: 0 }
+      : selectTasks(phase.items, taskCap);
     if (selection.hiddenBefore > 0) {
+      truncated = true;
       rows.push(summaryRow(2, `… ${plural(selection.hiddenBefore, "earlier task")}`));
     }
     for (const item of selection.items) rows.push(taskRow(item));
     if (selection.hiddenAfter > 0) {
+      truncated = true;
       rows.push(summaryRow(2, `… ${plural(selection.hiddenAfter, "more task")}`));
     }
   });
 
   if (hiddenPhases > 0) rows.push(summaryRow(0, `… ${plural(hiddenPhases, "more phase")}`));
 
-  const body: string[] = [];
-  for (const row of rows) body.push(...paintRow(row, inner, theme));
-  if (body.length > maxRows) {
-    const hidden = body.length - (maxRows - 1);
-    body.length = maxRows - 1;
-    body.push(paint({ text: `… ${plural(hidden, "more row")}`, tone: "dim" }, theme));
+  const detailBody: string[] = [];
+  for (const row of rows.slice(1)) detailBody.push(...paintRow(row, inner, theme));
+  if (!expanded && detailBody.length + 1 > maxRows) {
+    truncated = true;
+    const hidden = detailBody.length + 1 - (maxRows - 1);
+    detailBody.length = Math.max(0, maxRows - 2);
+    detailBody.push(paint({ text: `… ${plural(hidden, "more row")}`, tone: "dim" }, theme));
   }
+  if (options?.clickToToggle && (expanded || truncated)) {
+    headerRow.body.push({ text: expanded ? " · click to collapse" : " · click to expand", tone: "dim" });
+  }
+  const body = [...paintRow(headerRow, inner, theme), ...detailBody];
 
   if (!framed) return body.map((line) => truncateToWidth(line, inner, "…"));
   const border = (text: string) => (theme ? theme.fg("dim", text) : text);
@@ -317,10 +337,17 @@ export function createTodoPanel(
   theme?: TodoPanelTheme,
   options?: TodoPanelOptions,
 ): Component {
+  let expanded = options?.expanded === true;
   return {
     invalidate(): void {},
     render(columns: number): string[] {
-      return renderTodoPanelLines(state, columns, theme, options);
+      return renderTodoPanelLines(state, columns, theme, options ? { ...options, expanded } : undefined);
+    },
+    handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+      if (event.type !== "click" || event.button !== "left") return undefined;
+      expanded = !expanded;
+      options?.onToggle?.(expanded);
+      return { handled: true };
     },
   };
 }

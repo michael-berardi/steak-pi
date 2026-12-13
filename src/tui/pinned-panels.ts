@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 export type PanelFactory = Extract<Parameters<ExtensionContext["ui"]["setWidget"]>[1], (...args: any[]) => any>;
 export type PanelId = "subagents" | "todo";
@@ -46,11 +47,13 @@ export function setPinnedPanel(
   ui.setWidget("steak-pinned-panels", (tui, theme) => {
     current.dispose?.();
     const children = new Map<PanelId, { factory: PanelFactory; component: ReturnType<PanelFactory> }>();
+    let lastLayout: { width: number; slices: Array<{ id: PanelId; component: ReturnType<PanelFactory>; height: number }> } | undefined;
     let disposed = false;
     const disposeChild = (id: PanelId) => { children.get(id)?.component.dispose?.(); children.delete(id); };
     const dispose = () => {
       if (disposed) return;
       disposed = true;
+      lastLayout = undefined;
       for (const id of children.keys()) disposeChild(id);
       // A late native disposer must never detach a newer mount's callbacks.
       if (current.dispose === dispose) {
@@ -64,17 +67,39 @@ export function setPinnedPanel(
       render(width: number): string[] {
         if (disposed) return [];
         const rows: string[] = [];
+        const slices: Array<{ id: PanelId; component: ReturnType<PanelFactory>; height: number }> = [];
         for (const id of ORDER) {
           const entry = current.panels.get(id);
           let child = children.get(id);
           if (child && child.factory !== entry?.factory) { child.component.dispose?.(); children.delete(id); child = undefined; }
           if (!entry) continue;
           if (!child) { child = { factory: entry.factory, component: entry.factory(tui, theme) }; children.set(id, child); }
-          rows.push(...child.component.render(width));
+          const lines = child.component.render(width);
+          slices.push({ id, component: child.component, height: lines.length });
+          rows.push(...lines);
         }
+        lastLayout = { width, slices };
         return rows;
       },
-      invalidate() { for (const child of children.values()) child.component.invalidate(); },
+      handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+        if (disposed || event.y < 0 || event.y >= event.height) return undefined;
+        const slices = lastLayout?.width === event.width
+          ? lastLayout.slices
+          : ORDER.flatMap((id) => {
+              const entry = current.panels.get(id);
+              const child = entry ? children.get(id) : undefined;
+              return child ? [{ id, component: child.component, height: child.component.render(event.width).length }] : [];
+            });
+        let childY = 0;
+        for (const slice of slices) {
+          if (event.y >= childY && event.y < childY + slice.height) {
+            return slice.component.handleMouse?.({ ...event, y: event.y - childY, height: slice.height });
+          }
+          childY += slice.height;
+        }
+        return undefined;
+      },
+      invalidate() { lastLayout = undefined; for (const child of children.values()) child.component.invalidate(); },
       dispose,
     };
   }, { placement: "aboveEditor" });

@@ -8,6 +8,32 @@ import { claudeQuotaBlock, quotaProviderOf, routeQuotaBlock, routeUnsupportedBlo
  * dispatch in this process, so the next dispatch does not retry a route that just refused. */
 const freeHolds = new Map<string, number>();
 
+/** Non-account-router quota tiers held out after a pre-output usage-limit refusal: quota key -> epoch ms the hold ends. */
+const quotaHolds = new Map<string, number>();
+const MAX_QUOTA_HOLD_MS = 24 * 60 * 60_000;
+
+/** Hold a quota tier out after a pre-output usage-limit refusal. Returns the end epoch ms. */
+export function holdQuotaTier(quota: string, now: number, durationMs?: number): number {
+  const fallbackMs = (routingConfigOrEmpty().freeRouteCooldownMinutes ?? DEFAULT_FREE_ROUTE_COOLDOWN_MINUTES) * 60_000;
+  const boundedMs = typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+    ? Math.min(durationMs, MAX_QUOTA_HOLD_MS)
+    : fallbackMs;
+  const until = now + boundedMs;
+  quotaHolds.set(quota, until);
+  return until;
+}
+
+/** Epoch ms a quota tier's hold ends, or undefined when not (or no longer) held. */
+export function quotaTierHeldUntil(quota: string, now: number): number | undefined {
+  const until = quotaHolds.get(quota);
+  if (until === undefined) return undefined;
+  if (until <= now) { quotaHolds.delete(quota); return undefined; }
+  return until;
+}
+
+/** Clear every quota-tier hold (tests, reload). */
+export function clearQuotaTierHolds(): void { quotaHolds.clear(); }
+
 /** The one key a hold and its availability check share: the canonical routeKey, so a harness-qualified (dsh) route is
  * held and looked up under the same name. A route string is canonicalized through its dsh shape. */
 export function freeHoldKey(route: string | RouteStep): string {
@@ -95,13 +121,16 @@ export function computeAvailability(input: AvailabilityInput): Availability {
     const onlyWhen = step.onlyWhen ? onlyWhenSkipReason(step.onlyWhen, { quotaSnapshot: snapshot }) : undefined;
     if (onlyWhen !== undefined) { steps.push({ label, state: "held", cause: onlyWhen }); continue; }
     const free = input.isFree?.(step) === true;
-    const heldUntil = free ? freeRouteHeldUntil(step, input.now ?? Date.now()) : undefined;
+    const nowMs = input.now ?? Date.now();
+    const heldUntil = free ? freeRouteHeldUntil(step, nowMs) : undefined;
     if (heldUntil !== undefined) { steps.push({ label, state: "cooling", cause: "free route refused a request (rate limit) and is cooling down", returnsAt: Math.ceil(heldUntil / 1000) }); continue; }
+    const provider = quotaProviderOf(step);
+    const tierHeldUntil = !free && provider !== undefined ? quotaTierHeldUntil(provider, nowMs) : undefined;
+    if (tierHeldUntil !== undefined) { steps.push({ label, state: "cooling", cause: "quota tier refused a request (usage limit) and is cooling down", returnsAt: Math.ceil(tierHeldUntil / 1000) }); continue; }
     const block = snapshot.known
       ? (free ? routeUnsupportedBlock(snapshot, step) : routeQuotaBlock(snapshot, step))
       : undefined;
     if (block === undefined) { steps.push({ label, state: "up" }); continue; }
-    const provider = quotaProviderOf(step);
     // Out for its plan, with no cooldown that ends by itself and none the other accounts are waiting on: unavailable.
     const quota = provider ? snapshot.providers[provider] : undefined;
     if (quota?.unsupported === true && quota.earliestReturn === undefined) { steps.push({ label, state: "unavailable", cause: block }); continue; }

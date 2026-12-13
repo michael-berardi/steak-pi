@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { claudeLoginAccount, claudeLoginBlock, claudeQuotaBlock, isQuotaLaunchFailure, pickClaudeAccount, providerUsageLimit, quotaProviderOf, readProviderQuota, reportsSpentPlan, routeQuotaBlock } from "../src/subagents/provider-quota.ts";
-import { computeAvailability } from "../src/subagents/route-availability.ts";
+import { claudeLoginAccount, claudeLoginBlock, claudeQuotaBlock, isQuotaLaunchFailure, parseResetDurationSeconds, pickClaudeAccount, providerUsageLimit, quotaProviderOf, readProviderQuota, reportsSpentPlan, routeQuotaBlock } from "../src/subagents/provider-quota.ts";
+import { clearQuotaTierHolds, computeAvailability, holdQuotaTier, quotaTierHeldUntil } from "../src/subagents/route-availability.ts";
+import { setRoutingConfigOverride } from "../src/routing-config.ts";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // Shapes mirror a live router `status` answer: every field below is one the router itself emits, and
 // nothing here is credential-bearing.
@@ -275,6 +279,8 @@ describe("provider usage-limit wording", () => {
     ["subscription_quota_exceeded", "subscription_quota_exceeded"],
     // The exact sentence Pi turns every Codex usage_limit_reached / 429 into.
     ["You have hit your ChatGPT usage limit (pro plan). Try again in ~120 min.", "ChatGPT usage limit reached"],
+    // Subscription-sharing usage limit phrasing returned on shared subscription accounts.
+    ["The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.", "usage limit reached"],
     // The Claude Code CLI's own pre-output refusal, in this adapter's fixed wording (J-3759: it matched nothing).
     ["Claude CLI synthetic error: quota limit reached; resets 1pm (America/Buenos_Aires); check Claude usage and retry the same route only after reset; synthetic frame is not a model response or approval", "quota limit reached"],
   ])("recognises plan exhaustion in %s", (text, label) => {
@@ -317,5 +323,59 @@ describe("provider usage-limit wording", () => {
   it("never falls through on an unproven lease release, whatever quota wording it quotes", () => {
     const text = 'Go account lease release failed (Go 1, lease=abc); router TTL retains a bounded lease; earlier failure: 429: {"type":"GoUsageLimitError","message":"Go usage limit exceeded"}';
     expect(isQuotaLaunchFailure(text)).toBe(false);
+  });
+
+  it("parses reset durations and supports local usageFile buckets and quota-tier holdouts", async () => {
+    expect(parseResetDurationSeconds("⚠ Third-party quota reached. Resets in 137h43m16s.")).toBe(137 * 3600 + 43 * 60 + 16);
+    expect(parseResetDurationSeconds("Try again in ~15 min.")).toBe(15 * 60);
+    expect(parseResetDurationSeconds("429 Too Many Requests")).toBeUndefined();
+
+    const dir = mkdtempSync(join(tmpdir(), "steak-pi-usage-file-"));
+    try {
+      const usagePath = join(dir, "usage.json");
+      const nowSec = 1_800_000_000;
+      writeFileSync(usagePath, JSON.stringify({
+        schemaVersion: 1,
+        capturedAt: nowSec - 60,
+        available: true,
+        fiveHour: { usedPercent: 2.0, resetsAt: nowSec + 3600 },
+        sevenDay: { usedPercent: 4.0, resetsAt: nowSec + 86400 },
+        altBucket: {
+          fiveHour: { usedPercent: 0.0, resetsAt: null },
+          sevenDay: { usedPercent: 100.0, resetsAt: nowSec + 50_000 },
+        },
+      }));
+
+      setRoutingConfigOverride({
+        providerQuotaFallback: [
+          { quota: "gateway-alt", provider: "gw", models: ["alt-model"], metered: false, label: "Alt Bucket", usageFile: usagePath, usageBucket: "altBucket" },
+          { quota: "gateway-main", provider: "gw", models: ["main-model"], metered: false, label: "Main Bucket", usageFile: usagePath },
+        ],
+      });
+
+      const snap = await readProviderQuota(async () => ({ time: nowSec, providers: {} }), nowSec * 1000);
+      expect(snap.known).toBe(true);
+      expect(snap.providers["gateway-alt"]?.exhausted).toBe(true);
+      expect(snap.providers["gateway-alt"]?.earliestReturn).toBe(nowSec + 50_000);
+      expect(snap.providers["gateway-main"]?.exhausted).toBe(false);
+      expect(routeQuotaBlock(snap, { provider: "gw", id: "alt-model" })).toMatch(/Alt Bucket is unavailable/);
+      expect(routeQuotaBlock(snap, { provider: "gw", id: "main-model" })).toBeUndefined();
+
+      // In-process quota-tier holdout cools down a non-account-router tier across turns.
+      clearQuotaTierHolds();
+      holdQuotaTier("gateway-main", nowSec * 1000, 600_000);
+      expect(quotaTierHeldUntil("gateway-main", nowSec * 1000 + 1000)).toBe(nowSec * 1000 + 600_000);
+      const avail = computeAvailability({
+        snapshot: snap,
+        chain: [{ provider: "gw", id: "alt-model" }, { provider: "gw", id: "main-model" }],
+        policy: {},
+        now: nowSec * 1000 + 1000,
+      });
+      expect(avail.steps.map((s) => s.state)).toEqual(["cooling", "cooling"]);
+      clearQuotaTierHolds();
+    } finally {
+      setRoutingConfigOverride(undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

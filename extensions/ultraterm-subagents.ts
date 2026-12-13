@@ -2,10 +2,10 @@ import { setSubagentCountReader, subagentActivityChanged } from "../src/tui/suba
 import { importStagedModule } from "../src/subagents/staged-runtime.ts";
 import { registryForSolSelection, type CreateIsolatedModelRuntime } from "../src/subagents/codex-selection.ts";
 import { GO_ACCOUNT_ROUTER_TIMEOUT_MS, type AccountCommand } from "../src/subagents/provider-accounts.ts";
-import { claudeLoginAccount, claudeLoginBlock, claudeQuotaBlock, CODEX_QUOTA, isClaudeRouteStep, isMeteredQuota, isQuotaLaunchFailure, isProvenFreeModel, pickClaudeAccount, rankClaudeAccounts, quotaChain, quotaProviderOf, readProviderQuota, routeQuotaBlock, routeUnsupportedBlock, type ClaudeAccountPick, type QuotaProvider, type QuotaSnapshot } from "../src/subagents/provider-quota.ts";
+import { claudeLoginAccount, claudeLoginBlock, claudeQuotaBlock, CODEX_QUOTA, isClaudeRouteStep, isMeteredQuota, isQuotaLaunchFailure, isProvenFreeModel, parseResetDurationSeconds, pickClaudeAccount, quotaChain, quotaProviderOf, quotaTiers, rankClaudeAccounts, readProviderQuota, routeQuotaBlock, routeUnsupportedBlock, type ClaudeAccountPick, type QuotaProvider, type QuotaSnapshot } from "../src/subagents/provider-quota.ts";
 import { isContentFilterRefusal } from "../src/content-filter-refusal.ts";
 import { noClaudeCause, planOnlyCause, resolveProjectPolicy, type ProjectPolicy } from "../src/subagents/project-policy.ts";
-import { AVAILABILITY_TTL_MS, computeAvailability, freeRouteHeldUntil, holdFreeRoute } from "../src/subagents/route-availability.ts";
+import { AVAILABILITY_TTL_MS, computeAvailability, freeRouteHeldUntil, holdFreeRoute, holdQuotaTier, quotaTierHeldUntil } from "../src/subagents/route-availability.ts";
 import { CLAUDE_REVIEW_SHELL_REFUSED, isClaudeReadOnlyReview } from "../src/subagents/claude-review-permissions.ts";
 import { requireRouteReason, ROUTE_REASON_MAX_LENGTH, ROUTE_REASON_MIN_LENGTH } from "../src/subagents/route-reason.ts";
 import { canFallbackReview, implicitReviewFallbackRoute, implicitReviewRoute, isReadOnlyReviewWave, recordReviewFallback } from "../src/subagents/reviewer-fallback.ts";
@@ -692,9 +692,10 @@ async function resolveImplicitWorkerRoute(
   const isFree = freeStepPredicate(ctx);
   const heldBlock = (step: WorkerRouteStep): string | undefined => {
     const routeName = step.harness === "steak-dsh" ? dshRouteOf(step) : routeOfStep(step);
+    const nowMs = dependencies.now?.() ?? Date.now();
     // A free route that refused with a rate limit stays out for a short cooldown across dispatches.
-    const cooling = isFree(step) ? freeRouteHeldUntil(step, dependencies.now?.() ?? Date.now()) : undefined;
-    if (cooling !== undefined) return `zero-price route refused a request (rate limit) and is cooling down for ${Math.ceil((cooling - (dependencies.now?.() ?? Date.now())) / 60_000)} more minute(s)`;
+    const cooling = isFree(step) ? freeRouteHeldUntil(step, nowMs) : undefined;
+    if (cooling !== undefined) return `zero-price route refused a request (rate limit) and is cooling down for ${Math.ceil((cooling - nowMs) / 60_000)} more minute(s)`;
     const refused = held.get(routeName);
     return refused?.kind === "free" ? `run ${refused.runId} (zero-price route) refused before any output (${refused.cause})`
       : refused ? `run ${refused.runId} was refused by its profile ensure hook before any worker started (${refused.cause})` : undefined;
@@ -710,12 +711,19 @@ async function resolveImplicitWorkerRoute(
     if (free ?? isFree(step)) return snapshot ? routeUnsupportedBlock(snapshot, step) : undefined;
     const provider = quotaProviderOf(step);
     const quotaBlock = snapshot && routeQuotaBlock(snapshot, step);
-    if (provider === undefined || !spent.has(provider)) return quotaBlock;
-    const failed = fallThroughs.find((item) => item.providers.includes(provider));
-    // A tier ahead of the refused one in chain order is out too, whatever the router now says: the walk is
-    // strictly downward, so an earlier route is never retried after a later tier was refused.
-    return failed ? `run ${failed.runId} was refused on a usage limit before any output (${failed.cause})`
-      : quotaBlock ?? "this route was already out when the chain moved on to a later tier that was refused on a usage limit, so it is not retried";
+    if (provider !== undefined && spent.has(provider)) {
+      const failed = fallThroughs.find((item) => item.providers.includes(provider));
+      // A tier ahead of the refused one in chain order is out too, whatever the router now says: the walk is
+      // strictly downward, so an earlier route is never retried after a later tier was refused.
+      return failed ? `run ${failed.runId} was refused on a usage limit before any output (${failed.cause})`
+        : quotaBlock ?? "this route was already out when the chain moved on to a later tier that was refused on a usage limit, so it is not retried";
+    }
+    if (provider !== undefined) {
+      const nowMs = dependencies.now?.() ?? Date.now();
+      const tierCooling = quotaTierHeldUntil(provider, nowMs);
+      if (tierCooling !== undefined) return `quota tier (${provider}) refused a request (usage limit) and is cooling down for ${Math.ceil((tierCooling - nowMs) / 60_000)} more minute(s)`;
+    }
+    return quotaBlock;
   };
   // Project policy narrows the candidates before anything is ranked: a noClaude project's Claude step (a class
   // candidate, a harness-qualified step's inner route, or a default chain step) is unavailable, not a loss.
@@ -3195,11 +3203,25 @@ export function createUltratermSubagentsExtension(
           && freeFallThroughs(fallThroughs) < MAX_FREE_HOLDOUTS && causes.length > 0
           && !final?.tasks.some((task) => task.outputStarted === true || task.state === "done" || (task.state === "failed" && !causes.includes(task)))
           && causes.every((task) => isFreeRouteRefusal(launchFailureText(task)));
-        if (refusedFree) holdFreeRoute(model, dependencies.now?.() ?? Date.now());
-        if (refusedFree) return { fallThrough: { runId: run.id, route: model, providers: [], cause: boundedReason(failureText, 240), kind: "free" } satisfies QuotaFallThrough };
+        if (refusedFree) {
+          holdFreeRoute(model, dependencies.now?.() ?? Date.now());
+          availabilityCache = undefined;
+          return { fallThrough: { runId: run.id, route: model, providers: [], cause: boundedReason(failureText, 240), kind: "free" } satisfies QuotaFallThrough };
+        }
         const reached = !freeWorkerRoute && quotaRouted && !claudeWorkerTier && stillRunning.length === 0 && !signal?.aborted && paidFallThroughs(fallThroughs) < MAX_QUOTA_FALL_THROUGHS
           ? quotaFallThroughProviders(final ?? startedRun, startupFailures) : undefined;
-        if (reached) return { fallThrough: { runId: run.id, route: model, providers: reached, cause: boundedReason(failureText, 240) } satisfies QuotaFallThrough };
+        if (reached) {
+          const nowMs = dependencies.now?.() ?? Date.now();
+          const resetSeconds = parseResetDurationSeconds(failureText);
+          const resetMs = resetSeconds !== undefined ? resetSeconds * 1000 : undefined;
+          const allTiers = quotaTiers();
+          for (const quotaKey of reached) {
+            const hasAccountRouter = allTiers.some((tier) => tier.quota === quotaKey && tier.accountRouter === true);
+            if (!hasAccountRouter) holdQuotaTier(quotaKey, nowMs, resetMs);
+          }
+          availabilityCache = undefined;
+          return { fallThrough: { runId: run.id, route: model, providers: reached, cause: boundedReason(failureText, 240) } satisfies QuotaFallThrough };
+        }
         // A profile `ensure` hook that refused every launch of an implicit wave holds that route out and moves the
         // wave to the next step, under the same rules: nothing produced output, the run settled, no abort.
         const refusedByEnsure = quotaRouted && !claudeWorkerTier && stillRunning.length === 0 && !signal?.aborted && paidFallThroughs(fallThroughs) < MAX_QUOTA_FALL_THROUGHS

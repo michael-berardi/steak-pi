@@ -109,6 +109,56 @@ describe("todo pinned panel renderer", () => {
     expect(createTodoPanel({ phases: [] }).render(80)).toEqual([]);
   });
 
+  it("expands every phase and task on left click and collapses on the next click", () => {
+    const toggled: boolean[] = [];
+    const component = createTodoPanel(plan, undefined, {
+      clickToToggle: true,
+      onToggle: (next) => toggled.push(next),
+    });
+
+    const collapsedText = plain(component.render(80));
+    expect(collapsedText).toContain("TODO 2/6 done · 1 blocked · click to expand");
+    expect(collapsedText).toContain("… 1 earlier phase");
+    expect(collapsedText).not.toContain("1. Kickoff");
+
+    const mouse = {
+      type: "click" as const,
+      button: "left" as const,
+      x: 5,
+      y: 2,
+      screenX: 5,
+      screenY: 2,
+      width: 80,
+      height: 10,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    };
+
+    // Right click is ignored.
+    expect(component.handleMouse?.({ ...mouse, button: "right" })).toBeUndefined();
+    expect(toggled).toEqual([]);
+
+    // First left click expands every phase and item without caps.
+    expect(component.handleMouse?.(mouse)).toEqual({ handled: true });
+    expect(toggled).toEqual([true]);
+    const expandedText = plain(component.render(80));
+    expect(expandedText).toContain("TODO 2/6 done · 1 blocked · click to collapse");
+    expect(expandedText).toContain("1. Kickoff · 1/1");
+    expect(expandedText).toContain("[x] install deps");
+    expect(expandedText).toContain("2. Build · 1/4");
+    expect(expandedText).toContain("3. Verify · 0/1");
+    expect(expandedText).not.toContain("earlier phase");
+
+    // Second left click collapses back to the bounded window.
+    expect(component.handleMouse?.(mouse)).toEqual({ handled: true });
+    expect(toggled).toEqual([true, false]);
+    const recollapsedText = plain(component.render(80));
+    expect(recollapsedText).toContain("… 1 earlier phase");
+    expect(recollapsedText).not.toContain("1. Kickoff");
+  });
+
   it("wraps long task content with a hanging indent at narrow widths", () => {
     const state: TodoState = {
       phases: [{
