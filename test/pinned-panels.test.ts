@@ -96,13 +96,14 @@ describe("pinned panel compositor", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("always puts subagents above todo, irrespective of update order", () => {
+  it("always puts subagents above todo, and update below both (directly above the editor)", () => {
     const h = fixture();
+    setPinnedPanel(h.ctx, "update", panel("Update available"));
     setPinnedPanel(h.ctx, "todo", panel("Todo"));
     setPinnedPanel(h.ctx, "subagents", panel("Subagents"));
-    expect(h.render()).toEqual(["Subagents", "Todo"]);
+    expect(h.render()).toEqual(["Subagents", "Todo", "Update available"]);
     setPinnedPanel(h.ctx, "todo", panel("Updated todo"));
-    expect(h.render()).toEqual(["Subagents", "Updated todo"]);
+    expect(h.render()).toEqual(["Subagents", "Updated todo", "Update available"]);
     expect(h.setWidget.mock.calls.at(-1)?.[2]).toEqual({ placement: "aboveEditor" });
   });
   it("clears only the requesting owner and removes an empty combined widget", () => {

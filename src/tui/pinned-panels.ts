@@ -2,8 +2,8 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 export type PanelFactory = Extract<Parameters<ExtensionContext["ui"]["setWidget"]>[1], (...args: any[]) => any>;
-export type PanelId = "subagents" | "todo";
-const ORDER: readonly PanelId[] = ["subagents", "todo"];
+export type PanelId = "subagents" | "todo" | "update";
+const ORDER: readonly PanelId[] = ["subagents", "todo", "update"];
 const KEY = Symbol.for("steak-pi.pinned-panels.v2");
 type Entry = { factory: PanelFactory; signature?: string; source?: string };
 type State = { panels: Map<PanelId, Entry>; requestRender?: () => void; disposeChild?: (id: PanelId) => void; dispose?: () => void };

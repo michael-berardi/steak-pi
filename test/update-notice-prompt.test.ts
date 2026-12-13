@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import updateNotice, { installInBackground, noticeText, offerUpdate, packageVersion, runDetached, UPDATE_CHOICES, type UpdateRuntime } from "../extensions/update-notice.ts";
+import updateNotice, { bannerText, installInBackground, noticeText, offerUpdate, packageVersion, runDetached, UPDATE_CHOICES, type UpdateRuntime } from "../extensions/update-notice.ts";
 import { readUpdatePrefs, setAutoUpdate } from "../src/update-prefs.ts";
 import type { UpdateState } from "../src/update-check.ts";
 
@@ -38,6 +38,7 @@ function host(mode: "tui" | "print" | "rpc" = "tui", options: { idle?: boolean; 
     select: vi.fn(async (_title: string, _options: string[], _opts?: { timeout?: number }) => undefined as string | undefined),
     confirm: vi.fn(async (_title: string, _message: string) => false),
     setStatus: vi.fn((_key: string, _text?: string) => undefined),
+    setWidget: vi.fn((_key: string, _factory?: unknown, _opts?: unknown) => undefined),
     notify: vi.fn((_message: string, _level?: string) => undefined),
     getEditorText: () => options.editor ?? "",
   };
@@ -211,6 +212,38 @@ describe("Steak Pi update notice and prompt", () => {
   it("notice text", () => {
     expect(noticeText(state())).toBe(`Steak Pi ${newer} available (you have ${current}) · /steak-update`);
     expect(noticeText({ current, available: false })).toBeUndefined();
+    expect(bannerText(state())).toBe(`↑ Update available: Steak Pi ${newer} (you have ${current}) · /update`);
+    expect(bannerText({ current, available: false })).toBeUndefined();
     expect(UPDATE_CHOICES).toHaveLength(3);
+  });
+
+  it("shows an above-editor update banner before the prompt and clears it on /update skip", async () => {
+    const h = host();
+    updateNotice(h.pi as never);
+    expect(h.commands["update"]).toBeDefined();
+    expect(h.commands["steak-update"]).toBeDefined();
+    await h.trigger("session_start");
+    await settle();
+    const widgetCall = h.ui.setWidget.mock.calls.find(([key, factory]) => key === "steak-pinned-panels" && typeof factory === "function");
+    expect(widgetCall).toBeDefined();
+    expect(widgetCall?.[2]).toEqual({ placement: "aboveEditor" });
+    const rendered = (widgetCall?.[1] as (tui: unknown, theme: unknown) => { render(w: number): string[] })({}, {}).render(100);
+    expect(rendered).toEqual([`↑ Update available: Steak Pi ${newer} (you have ${current}) · /update`]);
+
+    // A second session within 24h suppresses the modal dialog but keeps the above-editor banner visible.
+    const second = host();
+    updateNotice(second.pi as never);
+    await second.trigger("session_start");
+    await settle();
+    expect(second.ui.select).not.toHaveBeenCalled();
+    const secondWidget = second.ui.setWidget.mock.calls.find(([key, factory]) => key === "steak-pinned-panels" && typeof factory === "function");
+    expect(secondWidget).toBeDefined();
+    expect((secondWidget?.[1] as (tui: unknown, theme: unknown) => { render(w: number): string[] })({}, {}).render(100))
+      .toEqual([`↑ Update available: Steak Pi ${newer} (you have ${current}) · /update`]);
+
+    // `/update skip` skips the release and removes the above-editor banner immediately.
+    await second.commands["update"].handler("skip", second.ctx);
+    expect(prefs().skippedVersion).toBe(newer);
+    expect(second.ui.setWidget.mock.calls.at(-1)).toEqual(["steak-pinned-panels", undefined]);
   });
 });

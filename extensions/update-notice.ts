@@ -3,10 +3,12 @@ import { closeSync, openSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import { checkForUpdate, updateCheckDisabled, type UpdateState } from "../src/update-check.ts";
 import { boundedAppend, boundLog, DEFAULT_AUTO_LOG } from "../src/update-log.ts";
 import { isNoticeDue, markNoticeShown, readUpdatePrefs, recordAutoError, setAutoUpdate, skipVersion, writeUpdatePrefs } from "../src/update-prefs.ts";
 import { markReleaseRan } from "../src/update-releases.ts";
+import { setPinnedPanel } from "../src/tui/pinned-panels.ts";
 
 /**
  * "Update available" notice, one-step update and opt-in automatic updates.
@@ -35,6 +37,12 @@ export function packageVersion(root = PKG_ROOT): string {
 
 export function noticeText(state: UpdateState): string | undefined {
   return state.available ? `Steak Pi ${state.latest} available (you have ${state.current}) · /steak-update` : undefined;
+}
+
+export function bannerText(state: UpdateState): string | undefined {
+  return state.available && state.latest
+    ? `↑ Update available: Steak Pi ${state.latest} (you have ${state.current}) · /update`
+    : undefined;
 }
 
 /** The host surface a queued reload needs. Pi's built-in `/reload` warns and drops
@@ -133,6 +141,38 @@ function setStatus(ctx: Pick<ExtensionContext, "ui">, text: string | undefined):
   try { ctx.ui.setStatus(STATUS_KEY, text); } catch { /* the session may have closed */ }
 }
 
+function setBanner(ctx: Pick<ExtensionContext, "ui">, text: string | undefined): void {
+  try {
+    if (!text) {
+      setPinnedPanel(ctx as ExtensionContext, "update", undefined);
+      return;
+    }
+    setPinnedPanel(
+      ctx as ExtensionContext,
+      "update",
+      (_tui, theme) => ({
+        render(width: number): string[] {
+          const safe = Math.max(1, width);
+          const clipped = truncateToWidth(text, safe, "…");
+          const sep = clipped.lastIndexOf(" · ");
+          const fg = (token: string, value: string): string => {
+            try { return typeof theme?.fg === "function" ? theme.fg(token as never, value) : value; } catch { return value; }
+          };
+          if (sep > 0) {
+            const lead = clipped.slice(0, sep);
+            const action = clipped.slice(sep);
+            return [fg("accent", lead) + fg("dim", action)];
+          }
+          return [fg("accent", clipped)];
+        },
+        invalidate() {},
+      }),
+      text,
+      "update-notice",
+    );
+  } catch { /* the session may have closed */ }
+}
+
 /** The last meaningful line of CLI output, for a one-line notification. */
 const lastLine = (output: string): string => output.split("\n").map((line) => line.trim()).filter(Boolean).at(-1) ?? "";
 
@@ -144,6 +184,29 @@ async function offerAuto(ctx: UpdateContext): Promise<void> {
   if (prefs.error || prefs.auto || prefs.autoAsked) return;
   const on = await ctx.ui.confirm("Install future updates automatically?", "Off by default. Change it any time: steak-pi update --auto on|off");
   setAutoUpdate(on);
+}
+
+async function runInstallFlow(
+  ctx: UpdateContext,
+  state: UpdateState,
+  options: { pi?: Pick<ExtensionAPI, "on">; runtime?: UpdateRuntime } = {},
+): Promise<void> {
+  if (!state.latest) return;
+  ctx.ui.notify(`Installing Steak Pi ${state.latest}…`, "info");
+  setBanner(ctx, `↑ Installing Steak Pi ${state.latest}…`);
+  const result = await (options.runtime?.runCli ?? runCli)(["update"]);
+  if (!result.ok) {
+    setBanner(ctx, bannerText(state));
+    ctx.ui.notify(`Steak Pi update failed: ${lastLine(result.output) || "unknown cause"}`, "error");
+    return;
+  }
+  setStatus(ctx, undefined);
+  setBanner(ctx, undefined);
+  ctx.ui.notify(lastLine(result.output), "info");
+  await offerAuto(ctx);
+  if (options.pi && typeof ctx.waitForIdle === "function" && typeof ctx.reload === "function") {
+    await reloadWhenIdle(options.pi, ctx as ReloadContext, (message, level) => ctx.ui.notify(message, level));
+  }
 }
 
 /** The update dialog. Installing goes through the same `steak-pi update` as the CLI. */
@@ -161,21 +224,11 @@ export async function offerUpdate(
   if (choice === "Skip this version") {
     skipVersion(state.latest);
     setStatus(ctx, undefined);
+    setBanner(ctx, undefined);
     return;
   }
-  if (choice !== "Install update") return; // later or dismissed: the footer line stays
-  ctx.ui.notify(`Installing Steak Pi ${state.latest}…`, "info");
-  const result = await (options.runtime?.runCli ?? runCli)(["update"]);
-  if (!result.ok) {
-    ctx.ui.notify(`Steak Pi update failed: ${lastLine(result.output) || "unknown cause"}`, "error");
-    return;
-  }
-  setStatus(ctx, undefined);
-  ctx.ui.notify(lastLine(result.output), "info");
-  await offerAuto(ctx);
-  if (options.pi && typeof ctx.waitForIdle === "function" && typeof ctx.reload === "function") {
-    await reloadWhenIdle(options.pi, ctx as ReloadContext, (message, level) => ctx.ui.notify(message, level));
-  }
+  if (choice !== "Install update") return; // later or dismissed: the above-editor banner & footer line stay
+  await runInstallFlow(ctx, state, options);
 }
 
 /** Opt-in automatic install: once per version per session; a failure records its cause and falls back to the dialog. */
@@ -183,15 +236,18 @@ export async function installInBackground(state: UpdateState, ctx: UpdateContext
   if (!state.latest || attempted.has(state.latest)) return;
   attempted.add(state.latest);
   setStatus(ctx, `Steak Pi ${state.latest} installing in the background`);
+  setBanner(ctx, `↑ Installing Steak Pi ${state.latest} in the background…`);
   const result = await (runtime.runDetached ?? runDetached)(["update"]);
   if (result.ok) {
     writeUpdatePrefs({ autoError: undefined });
     setStatus(ctx, `Steak Pi ${state.latest} installed · /reload to use it`);
+    setBanner(ctx, `↑ Steak Pi ${state.latest} installed · /reload to use it`);
     return;
   }
   const cause = lastLine(result.output) || "automatic install failed";
   recordAutoError(cause);
   setStatus(ctx, noticeText(state));
+  setBanner(ctx, bannerText(state));
   ctx.ui.notify(`Steak Pi automatic update failed: ${cause}`, "error");
   await offerUpdate(ctx, state, { runtime });
 }
@@ -217,40 +273,70 @@ export default function updateNotice(pi: ExtensionAPI): void {
     // Fire and forget: the check never delays startup and a failure only means no notice.
     void checkForUpdate(current).then(async (state) => {
       const prefs = readUpdatePrefs();
+      if (!state.available || !state.latest || state.latest === prefs.skippedVersion) {
+        setBanner(ctx, undefined);
+        return;
+      }
+      if (!prefs.auto) setBanner(ctx, bannerText(state));
       if (!isNoticeDue(state, prefs)) return;
-      markNoticeShown(state.latest!);
+      markNoticeShown(state.latest);
       if (prefs.auto) return installInBackground(state, ctx);
       setStatus(ctx, noticeText(state));
       // Never over a running response or a half-typed prompt.
       const typing = typeof ctx.ui.getEditorText === "function" && ctx.ui.getEditorText().trim() !== "";
-      if (typeof ctx.isIdle === "function" && ctx.isIdle() && !typing) await offerUpdate(ctx, state, { timeoutMs: PROMPT_TIMEOUT_MS });
+      if (typeof ctx.isIdle === "function" && ctx.isIdle() && !typing) await offerUpdate(ctx, state, { pi, timeoutMs: PROMPT_TIMEOUT_MS });
     }).catch(() => undefined);
   });
 
+  const handleUpdateCommand = async (args: string, ctx: UpdateContext): Promise<void> => {
+    const command = args.trim().toLowerCase();
+    if (command === "status") {
+      const prefs = readUpdatePrefs();
+      ctx.ui.notify(prefs.error ? `Update settings: ${prefs.error}`
+        : `Automatic updates: ${prefs.auto ? "on" : "off"}${prefs.skippedVersion ? ` · skipped ${prefs.skippedVersion}` : ""}${prefs.autoError ? ` · last failure: ${prefs.autoError}` : ""}`,
+      prefs.error || prefs.autoError ? "error" : "info");
+      return;
+    }
+    if (command === "auto on" || command === "auto off") {
+      setAutoUpdate(command === "auto on");
+      ctx.ui.notify(`Automatic updates: ${command === "auto on" ? "on" : "off"}.`, "info");
+      return;
+    }
+    const state = await checkForUpdate(current, { force: true });
+    if (state.error || !state.available) {
+      if (!state.error) setBanner(ctx, undefined);
+      ctx.ui.notify(state.error ? `Update check failed: ${state.error}` : `Steak Pi ${current} is the latest release.`, state.error ? "error" : "info");
+      return;
+    }
+    if (command === "check") {
+      setBanner(ctx, bannerText(state));
+      ctx.ui.notify(`Steak Pi ${state.latest} available (you have ${current}).`, "info");
+      return;
+    }
+    if (command === "skip" && state.latest) {
+      skipVersion(state.latest);
+      setStatus(ctx, undefined);
+      setBanner(ctx, undefined);
+      ctx.ui.notify(`Skipped Steak Pi ${state.latest}.`, "info");
+      return;
+    }
+    if (command === "now" || command === "install") {
+      await runInstallFlow(ctx, state, { pi });
+      return;
+    }
+    if (interactive(ctx)) { await offerUpdate(ctx, state, { pi }); return; }
+    // An explicit command without dialogs: install without questions.
+    const result = await runCli(["update"]);
+    ctx.ui.notify(lastLine(result.output), result.ok ? "info" : "error");
+  };
+
+  pi.registerCommand("update", {
+    description: "Check for or install the latest Steak Pi release (now | check | skip | status | auto on|off)",
+    handler: (args, ctx) => handleUpdateCommand(args, ctx as UpdateContext),
+  });
+
   pi.registerCommand("steak-update", {
-    description: "Install the latest Steak Pi release (check: report only; status: update settings)",
-    handler: async (args, ctx) => {
-      const command = args.trim().toLowerCase();
-      if (command === "status") {
-        const prefs = readUpdatePrefs();
-        ctx.ui.notify(prefs.error ? `Update settings: ${prefs.error}`
-          : `Automatic updates: ${prefs.auto ? "on" : "off"}${prefs.skippedVersion ? ` · skipped ${prefs.skippedVersion}` : ""}${prefs.autoError ? ` · last failure: ${prefs.autoError}` : ""}`,
-        prefs.error || prefs.autoError ? "error" : "info");
-        return;
-      }
-      const state = await checkForUpdate(current, { force: true });
-      if (state.error || !state.available) {
-        ctx.ui.notify(state.error ? `Update check failed: ${state.error}` : `Steak Pi ${current} is the latest release.`, state.error ? "error" : "info");
-        return;
-      }
-      if (command === "check") {
-        ctx.ui.notify(`Steak Pi ${state.latest} available (you have ${current}).`, "info");
-        return;
-      }
-      if (interactive(ctx)) { await offerUpdate(ctx, state, { pi }); return; }
-      // An explicit command without dialogs: install without questions.
-      const result = await runCli(["update"]);
-      ctx.ui.notify(lastLine(result.output), result.ok ? "info" : "error");
-    },
+    description: "Install the latest Steak Pi release (now | check | skip | status | auto on|off)",
+    handler: (args, ctx) => handleUpdateCommand(args, ctx as UpdateContext),
   });
 }

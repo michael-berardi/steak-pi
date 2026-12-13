@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.51.0 (2026-12-13)
+
+- **Above-editor TUI update banner and seamless `/update` command (`extensions/update-notice.ts`, `src/tui/pinned-panels.ts`, `docs/updates.md`).** When a newer non-skipped Steak Pi release is available, an update banner (`↑ Update available: Steak Pi <new> (you have <cur>) · /update`) renders directly above the prompt editor via the composite `steak-pinned-panels` widget (`placement: "aboveEditor"`) and stays visible across sessions until updated or skipped. Registered `/update` alongside `/steak-update` (supporting `/update`, `/update now`, `/update check`, `/update skip`, `/update status`, and `/update auto on|off`) so installing and reloading takes one seamless step.
+
 ## 0.50.9 (2026-12-13)
 
 - **Click-to-expand and click-to-collapse pinned TODO panel (`src/todo-render.ts`, `src/tui/pinned-panels.ts`, `extensions/todo.ts`).** The composite `steak-pinned-panels` widget now tracks child row spans and forwards `handleMouse` clicks with child-relative coordinates, and `createTodoPanel` toggles between the bounded active-phase window and the full expanded plan (every phase and task, with no phase/task/row caps) on left click — matching tool-call click-to-expand behavior and preserving the user's expanded state across live todo updates while resetting on `init` or session switch.

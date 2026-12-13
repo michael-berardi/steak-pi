@@ -6,24 +6,27 @@ Automatic updates are off until you turn them on.
 
 ## In Pi
 
-In an interactive session, a newer release shows one footer line:
+In an interactive session, a newer non-skipped release shows an update banner directly above the prompt editor:
 
 ```
-Steak Pi 0.45.0 available (you have 0.44.0) · /steak-update
+↑ Update available: Steak Pi 0.51.0 (you have 0.50.9) · /update
 ```
 
 When the session is idle and the editor is empty, Steak Pi also opens one dialog
 with **Install update**, **Remind me later** and **Skip this version**. The
 dialog closes itself after a minute, which counts as "Remind me later". The
-footer line and dialog appear at most once every 24 hours per version. A skipped
-version stays hidden; a newer release shows again.
+footer line and dialog appear at most once every 24 hours per version, while the
+above-editor banner stays visible until you update or skip that release. A
+skipped version stays hidden; a newer release shows again.
 
 After an install, Steak Pi asks once: **Install future updates automatically?**
 The default is no, and Steak Pi remembers either answer.
 
-- `/steak-update`: check now and open the dialog.
-- `/steak-update check`: report only.
-- `/steak-update status`: show the automatic-update setting, the skipped version and the last failure.
+- `/update` (or `/steak-update`): check now and open the update picker (`/update now` installs and reloads immediately).
+- `/update skip`: hide this version until a newer release.
+- `/update check`: report only.
+- `/update status`: show the automatic-update setting, the skipped version and the last failure.
+- `/update auto on|off`: toggle background automatic updates.
 
 Print, JSON, RPC and worker sessions never check, show a notice or ask anything.
 
