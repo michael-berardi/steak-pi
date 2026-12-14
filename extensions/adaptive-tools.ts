@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { setToolActive } from "../src/deferred-tools.ts";
 import {
-  adaptiveState, CALL_THRESHOLD, DISPATCH_TOOL, growthGuidance, growTools, LIGHT_OFF_TOOLS, LOADER_TOOL,
+  adaptiveState, CALL_THRESHOLD, DISPATCH_TOOL, growthGuidance, growTools, isOneShotMode, LIGHT_OFF_TOOLS, LOADER_TOOL,
   lightShapeWanted, promptAsksForHeavyTools,
 } from "../src/adaptive-tools.ts";
 
@@ -31,15 +31,10 @@ export default function adaptiveTools(pi: ExtensionAPI): void {
       return;
     }
     state.light = true;
+    state.oneShot = isOneShotMode(ctx.mode);
     if (state.signal) { state.grown = true; state.reason = state.signal; return; } // a start signal (todo plan, checkpointed runs) already asked for the tools
     if (state.grown) return;
     for (const name of LIGHT_OFF_TOOLS) setToolActive(pi, name, false);
-  });
-
-  // Switching from a light local session onto a hosted model loads the full toolset immediately.
-  pi.on("model_select", (event) => {
-    const state = adaptiveState();
-    if (state.light && !state.grown && event.model?.provider !== "local") growTools(pi, "model");
   });
 
   // The prompt asks for delegation, parallel work or tracking: load before the system prompt is built, so the

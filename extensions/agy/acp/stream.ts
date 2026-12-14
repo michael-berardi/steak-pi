@@ -67,9 +67,15 @@ export function buildAcpPrompt(messages: readonly any[], fresh: boolean, bridgeT
   const hasBridgeTools = Array.isArray(bridgeTools) ? bridgeTools.length > 0 : Boolean(bridgeTools);
   if (hasBridgeTools) {
     const hasTodo = toolsList.some((tool) => tool.name === "todo");
+    const hasSubagents = toolsList.some((tool) => tool.name === "ultraterm_subagents");
+    const hasLoader = toolsList.some((tool) => tool.name === "load_tools");
     const routing = hasTodo
-      ? "Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_, including pi_todo for task checklists, pi_ultraterm_subagents and pi_ultraterm_hub for subagents) for reading files, searching, editing, running commands, tracking steps/todos, and delegating subagents; built-in Antigravity tools (including update_steps) and external MCP servers are disabled in this Pi-guarded session. For multi-step work (3+ steps) or tracked plans, use pi_todo (op:\"init\" with list:[{phase, items}], then op:\"start\"/\"done\"/\"block\" as you progress) so Steak Pi's pinned TODO panel updates live."
-      : "Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_, including pi_ultraterm_subagents and pi_ultraterm_hub for subagents) for reading files, searching, editing, running commands, and delegating subagents; built-in Antigravity tools and external MCP servers are disabled in this Pi-guarded session.";
+      ? `Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_, including pi_todo for task checklists${hasSubagents ? ", pi_ultraterm_subagents and pi_ultraterm_hub for subagents" : ""}) for reading files, searching, editing, running commands, tracking steps/todos${hasSubagents ? ", and delegating subagents" : ""}; built-in Antigravity tools (including update_steps) and external MCP servers are disabled in this Pi-guarded session. For multi-step work (3+ steps) or tracked plans, use pi_todo (op:\"init\" with list:[{phase, items}], then op:\"start\"/\"done\"/\"block\" as you progress) so Steak Pi's pinned TODO panel updates live.`
+      : hasSubagents
+        ? "Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_, including pi_ultraterm_subagents and pi_ultraterm_hub for subagents) for reading files, searching, editing, running commands, and delegating subagents; built-in Antigravity tools and external MCP servers are disabled in this Pi-guarded session."
+        : hasLoader
+          ? "Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_; call pi_load_tools when you need parallel subagents or task/plan tracking) for reading files, searching, editing, and running commands; built-in Antigravity tools (including update_steps) and external MCP servers are disabled in this Pi-guarded session."
+          : "Tool routing: use ONLY the pi-tools MCP tools (prefixed pi_) for reading files, searching, editing, and running commands; built-in Antigravity tools and external MCP servers are disabled in this Pi-guarded session.";
     systemParts.push(routing);
     const ref = formatCompactedToolReference(toolsList);
     if (ref) systemParts.push(ref);

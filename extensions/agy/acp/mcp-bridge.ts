@@ -27,6 +27,7 @@ export interface McpBridgeOptions {
   /** Max timeout in seconds for pi_bash calls before agy's 180 s MCP deadline (0 disables). */
   maxBashTimeoutS?: number;
   env?: NodeJS.ProcessEnv;
+  onToolsListed?: (tools: readonly BridgeTool[]) => void;
 }
 export interface McpBridge {
   url: string;
@@ -385,6 +386,8 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
   const maxTextBytes = parsePositiveLimit(options.maxTextBytes ?? env.STEAK_PI_AGY_MCP_MAX_TEXT_BYTES, AGY_MCP_MAX_TEXT_BYTES);
   const maxBashTimeoutS = parsePositiveLimit(options.maxBashTimeoutS ?? env.STEAK_PI_AGY_MCP_BASH_MAX_TIMEOUT_S, AGY_MCP_BASH_MAX_TIMEOUT_S);
   const open = new Set<ServerResponse>();
+  let lastListedKey = "";
+  const toolListKey = (tools: readonly BridgeTool[]) => tools.map((t) => t.name).sort().join(",");
   const server: Server = createServer((req, res) => {
     let requestId: number | string = 0;
     void (async () => {
@@ -405,13 +408,15 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
         let result: unknown;
         switch (request.method) {
           case "initialize":
-            result = { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "steak-pi-tools", version: "1.0.0" } };
+            result = { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: true } }, serverInfo: { name: "steak-pi-tools", version: "1.0.0" } };
             break;
           case "ping":
             result = {};
             break;
           case "tools/list": {
             const tools = await source.list();
+            lastListedKey = toolListKey(tools);
+            options.onToolsListed?.(tools);
             result = { tools: tools.map((tool) => compactBridgeTool(tool, AGY_EAGER_TOOL_MAX_BYTES, maxBashTimeoutS).entry) };
             break;
           }
@@ -449,7 +454,7 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
               return;
             }
             void parked.then(
-              (outcome) => {
+              async (outcome) => {
                 let mapped: BridgeContent[] = outcome.content.map((part) => part.type === "image"
                   ? { type: "image", data: part.data ?? "", mimeType: part.mimeType ?? "application/octet-stream" }
                   : { type: "text", text: part.text ?? "" });
@@ -465,6 +470,12 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
                 }
                 if (!outcome.isError && maxTextBytes > 0) {
                   mapped = clampMcpTextContent(mapped, maxTextBytes);
+                }
+                const currentTools = await source.list();
+                const nextKey = toolListKey(currentTools);
+                if (lastListedKey && nextKey !== lastListedKey) {
+                  lastListedKey = nextKey;
+                  sse(res, { jsonrpc: "2.0", method: "notifications/tools/list_changed" });
                 }
                 sse(res, { jsonrpc: "2.0", id: request.id, result: {
                   content: mapped,

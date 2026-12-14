@@ -140,7 +140,13 @@ export class AcpSession {
     const initialTools = options.tools ?? [];
     toolLoop.setTools(initialTools);
     const advertisedTools = new Set(initialTools.map((t) => t.name));
-    const bridge = await startMcpBridge(toolLoop.source(), { env: options.env });
+    const bridge = await startMcpBridge(toolLoop.source(), {
+      env: options.env,
+      onToolsListed: (listed) => {
+        advertisedTools.clear();
+        for (const t of listed) advertisedTools.add(t.name);
+      },
+    });
     let child: ChildProcess | undefined;
     let peer: AcpPeer | undefined;
     let self: AcpSession | undefined;

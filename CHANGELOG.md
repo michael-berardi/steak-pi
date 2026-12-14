@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.54.0 (2026-12-14)
+
+- **Lazy USAP and Plan/Todo by default across all modes (`src/adaptive-tools.ts`, `extensions/adaptive-tools.ts`, `extensions/work-rules.ts`).** Interactive TUI and RPC sessions now start in the same light shape as one-shot runs—leaving `ultraterm_subagents`, `ultraterm_hub`, `todo`, and their guidance/skills out until needed (via `load_tools`, prompt intent, active session plan/runs, or the 10-call threshold) so normal sessions pay zero schema or prompt-bloat tax while keeping full functionality on demand. Brief-reasoning rules stay scoped to one-shot light runs; `STEAK_PI_DEFER_TOOLS=off` or explicit `--tools` still opts out.
+- **Dynamic MCP `notifications/tools/list_changed` on Antigravity ACP (`extensions/agy/acp/mcp-bridge.ts`, `session.ts`, `stream.ts`).** Advertises `capabilities.tools.listChanged: true`, emits `notifications/tools/list_changed` over SSE when lazy tools activate mid-turn so `agy` immediately reloads `tools/list` without restarting the ACP session or busting prompt cache, and trims the ACP tool-routing prompt when lazy.
+
 ## 0.53.1 (2026-12-13)
 
 - **Antigravity ACP 10 KiB MCP output clamp (`extensions/agy/acp/mcp-bridge.ts`).** Caps non-error MCP `tools/call` text responses to `9,800` UTF-8 bytes (`AGY_MCP_MAX_TEXT_BYTES`, overridable via `STEAK_PI_AGY_MCP_MAX_TEXT_BYTES`) with UTF-8/UTF-16-safe 60% head + 40% tail truncation while preserving images verbatim. Keeps `pi_bash`, `pi_read`, `pi_grep`, `pi_find`, and `pi_ultraterm_hub` strictly below `agy`'s 10,240-byte spill-to-disk threshold so outputs arrive inline instead of being replaced with `The output was large and was saved to: ...`.

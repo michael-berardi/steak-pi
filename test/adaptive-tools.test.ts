@@ -28,13 +28,14 @@ beforeEach(() => resetAdaptiveState());
 afterEach(() => resetAdaptiveState());
 
 describe("adaptive tool loadout: decisions", () => {
-  it("is light only for one-shot modes, with deferral on and no explicit tool selection", () => {
+  it("is light by default across all modes (tui, rpc, print, json, local), with deferral on and no explicit tool selection", () => {
     expect(lightShapeWanted("print", {}, [])).toBe(true);
     expect(lightShapeWanted("json", {}, [])).toBe(true);
-    expect(lightShapeWanted("tui", {}, [])).toBe(false);
+    expect(lightShapeWanted("tui", {}, [])).toBe(true);
     expect(lightShapeWanted("tui", {}, [], "local")).toBe(true);
     expect(lightShapeWanted("tui", { STEAK_PI_DEFER_TOOLS: "off" }, [], "local")).toBe(false);
-    expect(lightShapeWanted("rpc", {}, [])).toBe(false);
+    expect(lightShapeWanted("tui", { STEAK_PI_DEFER_TOOLS: "off" }, [])).toBe(false);
+    expect(lightShapeWanted("rpc", {}, [])).toBe(true);
     expect(lightShapeWanted(undefined, {}, [])).toBe(false);
     expect(lightShapeWanted("json", { STEAK_PI_DEFER_TOOLS: "off" }, [])).toBe(false);
     expect(lightShapeWanted("json", {}, ["--tools", "read"])).toBe(false);
@@ -96,27 +97,19 @@ describe("adaptive tool loadout: extension", () => {
     expect(f.active()).toEqual(["read", "bash", "edit", "write", LOADER_TOOL]);
     expect(lightShapeActive()).toBe(true);
   });
-  it("local tui: starts light without heavy tools and grows when switching to a hosted model", () => {
-    const f = fakePi();
-    adaptiveTools(f.pi as any);
-    f.emit("session_start", {}, { mode: "tui", model: { provider: "local", id: "m" } });
-    expect(f.active()).toEqual(["read", "bash", "edit", "write", LOADER_TOOL]);
-    expect(lightShapeActive()).toBe(true);
-    f.emit("model_select", { model: { provider: "hosted", id: "h" } }, { mode: "tui" });
-    expect(f.active()).toEqual(expect.arrayContaining(["ultraterm_subagents", "ultraterm_hub", "todo"]));
-    expect(lightShapeActive()).toBe(false);
-  });
-
-  it("tui and rpc: every tool as before, loader off, no hooks that grow", () => {
+  it("tui and rpc: start lazy without heavy tools, keep loader, and grow on demand", () => {
     for (const mode of ["tui", "rpc"]) {
       resetAdaptiveState();
       const f = fakePi();
       adaptiveTools(f.pi as any);
       f.emit("session_start", {}, { mode });
-      expect(f.active(), mode).toEqual(ALL.filter((name) => name !== LOADER_TOOL));
+      expect(f.active(), mode).toEqual(["read", "bash", "edit", "write", LOADER_TOOL]);
+      expect(lightShapeActive(), mode).toBe(true);
+      // TUI/RPC stay calm without brief reasoning rule
+      expect(workRulesText({}), mode).toBe(WORK_RULES);
       f.emit("input", { text: "delegate in parallel to subagents" }, { mode });
-      for (let i = 0; i < CALL_THRESHOLD + 2; i++) f.emit("tool_result", { toolName: "bash", content: [] }, { mode });
-      expect(f.active(), mode).toEqual(ALL.filter((name) => name !== LOADER_TOOL));
+      expect(f.active(), mode).toEqual(expect.arrayContaining(["ultraterm_subagents", "ultraterm_hub", "todo"]));
+      expect(lightShapeActive(), mode).toBe(false);
     }
   });
   it("without the dispatch tool registered (left out by the operator) the loader goes too", () => {

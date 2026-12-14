@@ -22,24 +22,30 @@ export const GROWN_TOOLS = [DISPATCH_TOOL, HUB_TOOL, TODO_TOOL] as const;  // gr
 /** Short tasks make 4 to 7 tool calls and long ones 10 to 40, so the tenth call marks long work. */
 export const CALL_THRESHOLD = 10;
 
-interface AdaptiveState { light: boolean; grown: boolean; reason?: string; signal?: string; calls: number }
+interface AdaptiveState { light: boolean; oneShot: boolean; grown: boolean; reason?: string; signal?: string; calls: number }
 const KEY = Symbol.for("steak-pi.adaptive-tools");
 
 /** Process-wide on purpose: the extensions that raise a start signal load as separate modules. */
 export function adaptiveState(): AdaptiveState {
   const holder = globalThis as unknown as Record<symbol, AdaptiveState | undefined>;
-  return (holder[KEY] ??= { light: false, grown: false, calls: 0 });
+  return (holder[KEY] ??= { light: false, oneShot: true, grown: false, calls: 0 });
 }
 
 export function resetAdaptiveState(): void {
   const state = adaptiveState();
-  state.light = false; state.grown = false; state.calls = 0; delete state.reason; delete state.signal;
+  state.light = false; state.oneShot = true; state.grown = false; state.calls = 0; delete state.reason; delete state.signal;
 }
 
 /** True while this run is in its light shape (tools not loaded yet). */
 export function lightShapeActive(): boolean {
   const state = adaptiveState();
   return state.light && !state.grown;
+}
+
+/** True while a one-shot run is in its light shape (brief reasoning applies to one-shot light runs, not interactive TUI). */
+export function briefLightShapeActive(): boolean {
+  const state = adaptiveState();
+  return state.light && state.oneShot && !state.grown;
 }
 
 export function isOneShotMode(mode: string | undefined): boolean {
@@ -51,14 +57,16 @@ export function explicitToolSelection(argv: readonly string[] = process.argv): b
   return argv.some((arg) => /^(--tools|--no-tools|--exclude-tools|-t|-nt)(=|$)/.test(arg));
 }
 
-export function lightShapeWanted(mode: string | undefined, env: NodeJS.ProcessEnv = process.env, argv: readonly string[] = process.argv, provider?: string): boolean {
-  return (isOneShotMode(mode) || provider === "local") && deferredToolsEnabled(env) && !explicitToolSelection(argv);
+/** Lazy by default in every mode (tui, rpc, print, json, local) unless deferred tools are disabled or tools are selected explicitly. */
+export function lightShapeWanted(mode: string | undefined, env: NodeJS.ProcessEnv = process.env, argv: readonly string[] = process.argv, _provider?: string): boolean {
+  if (!mode) return false;
+  return deferredToolsEnabled(env) && !explicitToolSelection(argv);
 }
 
 const ASKS_FOR_HEAVY_TOOLS = new RegExp(
-  "\\b(?:sub-?agents?|delegat\\w*|in parallel|parallel(?:ly)? (?:workers?|tasks?|agents?|waves?|work)|fan[- ]?out|" +
+  "\\b(?:usap|sub-?agents?|delegat\\w*|in parallel|parallel(?:ly)? (?:workers?|tasks?|agents?|waves?|work)|fan[- ]?out|" +
   "dispatch (?:the )?(?:tasks?|work|agents?|workers?|sub-?agents?)|spawn (?:\\w+ )?(?:agents?|workers?)|" +
-  "ultraterm_subagents|to-?do (?:list|tool)|todo (?:list|tool)|task (?:list|tracking)|track (?:the |these |your |each )?(?:tasks|steps|progress))\\b",
+  "ultraterm_subagents|to-?do (?:list|tool)|todo (?:list|tool)|task (?:list|tracking)|track (?:the |these |your |each )?(?:tasks|steps|progress|plan))\\b",
   "i",
 );
 

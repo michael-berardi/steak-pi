@@ -270,4 +270,49 @@ describe("agy MCP 10 KiB output clamp, 165 s bash timeout cap, and prompt images
       { data: "NEW2", mimeType: "image/jpeg" },
     ]);
   });
+
+  it("advertises tools.listChanged and emits notifications/tools/list_changed over SSE when a call activates lazy tools", async () => {
+    const loop = new AcpToolLoop();
+    const turn = loop.startTurn();
+    const loader = { name: "load_tools", description: "Load tools", parameters: { type: "object" } };
+    const todo = { name: "todo", description: "Todo tracker", parameters: { type: "object" } };
+    loop.setTools([loader]);
+    const listedSets: string[][] = [];
+    const bridge = await startMcpBridge(loop.source(), {
+      keepAliveMs: 100,
+      onToolsListed: (tools) => listedSets.push(tools.map((t) => t.name)),
+    });
+    try {
+      const initRes = await fetch(bridge.url, {
+        method: "POST",
+        headers: headers(bridge.token),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      });
+      const initJson = await initRes.json() as any;
+      expect(initJson.result.capabilities.tools.listChanged).toBe(true);
+
+      await fetch(bridge.url, {
+        method: "POST",
+        headers: headers(bridge.token),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      expect(listedSets).toEqual([["load_tools"]]);
+
+      const callRes = await fetch(bridge.url, {
+        method: "POST",
+        headers: headers(bridge.token),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pi_load_tools", arguments: {} } }),
+      });
+      const reader = callRes.body!.getReader();
+      await waitFor(() => calls(turn).length === 1);
+      // Simulate load_tools activating todo mid-turn before answering
+      loop.setTools([loader, todo]);
+      turn.answer(calls(turn)[0].id, { content: [{ type: "text", text: "Tools now available: todo" }] });
+      const ssePayload = await readUntil(reader, "\"id\":3");
+      expect(ssePayload).toContain("notifications/tools/list_changed");
+      expect(ssePayload).toContain("Tools now available: todo");
+    } finally {
+      await bridge.close();
+    }
+  });
 });
