@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.53.0 (2026-12-13)
+
+- **Native Google AI Ultra OAuth separation (`extensions/google-ai-plan/index.ts`, `src/model-route-policy.ts`, `src/subscription-first-routing.ts`, `PRIVACY.md`).** Recognizes verified native Pi Google AI Ultra OAuth on the official Interactions endpoint, separates its direct usage from Antigravity, refuses ambiguous Gemini OAuth sessions before sending a prompt, and preserves tool-call rendering on both pinned Pi and Pi 1.10.
+- **Metered weekly OAuth spend attribution (`src/tui/prorated-spend.ts`, `extensions/statusline.ts`, `docs/COMPANION-UI.md`).** Prices OAuth plan sessions using their share of metered weekly spend across provider aliases and displays labeled weekly spend while session attribution catches up.
+- **Confirmed model retirement & recovery (`src/model-retirement.ts`, `src/model-retirement-catalog.ts`).** Tracks confirmed provider withdrawals from accepted catalog refreshes and terminal errors, restores recovered inventory automatically, and preserves user-hidden models without overriding explicit preferences.
+- **Capability-verified visual review routing & stable Responses prefixes (`src/routing-config.ts`, `src/subagents/pi-worker.ts`, `extensions/prompt-order.ts`).** Prioritizes configured visual-review routes backed by verified OAuth, image capability, and quota evidence, and preserves stable Responses prompt prefixes across Pi tool continuations.
+
 ## 0.52.0 (2026-12-13)
 
 - **UltraCompress automatic topic-shift compression (`extensions/ultracompress/src/auto-compress.ts`, `extensions/ultracompress/index.ts`, `extensions/agy/index.ts`).** Automatically folds unrelated prior conversation context into a compact VCC brief with lossless recall whenever a new prompt starts an unrelated task and saves at least 25% tokens, using V6.1 tuned defaults (`threshold: 0.65`, `minPriorTokens: 1500`, `minNewPromptTokens: 3`, `maxWeightedContainment: 0.20`) and resetting stateful AGY ACP sessions on auto-compaction.
