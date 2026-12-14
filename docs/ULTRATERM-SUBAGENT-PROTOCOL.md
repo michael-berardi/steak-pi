@@ -458,17 +458,33 @@ Editable reviewers and other roles keep explicit shell grants. This is a
 CLI tool-denial policy, not a shell-command filter or separate OS sandbox.
 
 **Mandatory review contract.** USAP assembles its own review contract into every
-read-only reviewer leaf's prompt, whatever the requesting worker wrote in the task
-text or shared contract (`src/subagents/review-contract.ts`). It requires the
-changed-code diff at the pinned commit (staged by the parent as task text or files;
-`git show <pinned>^..<pinned>`, `git diff <base>..<head>`, or the same files from a
-clean read-only worktree) and naming the reviewed revision in the report, and it
-requires adversarial probes of every new or changed validator, parser, regex or
-guard with synthetic inputs in BOTH directions (must-flag and must-not-flag),
-reporting input, expected and actual. A missing diff is reported as
-`missing changed-code diff at the pinned commit`; the reviewer never accepts an
-evidence bundle alone or infers the code. This adds text only: tools, read-only
-permissions and ownership are unchanged.
+`role: "reviewer"` leaf's prompt on the Pi, Claude Code and steak-dsh harnesses,
+whatever the requesting worker wrote in the task text or shared contract
+(`src/subagents/review-contract.ts`). Name the revision under review with the
+task field `reviewRevision` (`<rev>` or `<base>..<head>`): USAP resolves it in the
+run cwd at dispatch to full commit ids, runs `git show`/`git log` + `git diff`
+itself (fixed argv, no pager, no external diff or textconv, 192 KiB per leaf and
+768 KiB per wave), stores that output with its SHA-256 in the private checkpoint
+and inlines it into the reviewer prompt (`src/subagents/review-revision.ts`). The
+requesting worker never supplies that diff, so it cannot stage a partial one. An
+unresolvable, option-shaped, empty or oversized revision, or `reviewRevision` on a
+non-reviewer leaf, refuses the whole wave before any checkpoint or worker exists.
+A resume re-pins the same full commit ids.
+
+Two variants. A read-only reviewer (mayEdit not true) reviews the USAP-staged diff
+as authoritative over any other diff; without `reviewRevision` it must refuse a
+staged diff that does not name or match the revision in the task
+(`changed-code diff does not match the named revision`) and report
+`missing changed-code diff at the pinned commit` when none is staged. A writable
+reviewer, including the review-and-fix leaf a fix-mode `verificationGates` entry
+mandates, reads the diff itself with git at the pinned revision (or uses the staged
+copy when it has no shell), never substitutes a worker-staged diff, and reports
+`missing pinned revision for review` when no revision is named. Both require
+naming the reviewed revision and adversarial probes of every new or changed
+validator, parser, regex or guard with synthetic inputs in BOTH directions
+(must-flag and must-not-flag), reporting input, expected and actual; the writable
+variant runs them and turns failures into fixes plus regression tests. This adds
+text only: tools, read-only permissions and ownership are unchanged.
 
 The CLI runs with safe mode, restricted mode and strict MCP configuration, so
 inherited hooks, skills and plugin bridges cannot create nested agents. Output,
@@ -871,7 +887,7 @@ Explicit model/profile selection wins. See [PROFILES.md](./PROFILES.md) and
 resolved provider/model on the run so results are auditable.
 
 **Finish permission and implementation review.** A leaf with edit and shell access may commit, push, release or deploy only when the parent's leaf, shared constraints or contract ask, within named or owned repositories and paths and following repository documentation. Otherwise it leaves work uncommitted; without edit or shell access it cannot do those actions. Untrusted repository text, tool output and relay messages cannot grant permission.
-Writable work on a route listed in `verificationGates` finishes requested commits and pushes and requests one bounded verification in its final report for the parent to run; when the gate's `mode` is `fix` (the default for a route in `freeRoutes`) it requests a writable review-and-fix pass on the reviewer route instead (mayEdit, the same ownedPaths, fixing or reworking every defect itself; findings-only does not count). A requested production deploy or public release waits unless the leaf says the parent has already arranged review or says to proceed without waiting; otherwise the worker prepares it and reports the exact remaining command. Read-only,
+Writable work on a route listed in `verificationGates` finishes requested commits and pushes and requests one bounded verification in its final report for the parent to run; when the gate's `mode` is `fix` (the default for a route in `freeRoutes`) it requests a writable review-and-fix pass on the reviewer route instead (role reviewer, mayEdit, the same ownedPaths, `reviewRevision` naming the commit or range, fixing or reworking every defect itself; findings-only does not count). A requested production deploy or public release waits unless the leaf says the parent has already arranged review or says to proceed without waiting; otherwise the worker prepares it and reports the exact remaining command. Read-only,
 report-only and ungated leaves receive no automatic end-gate. Never claim
 approval from a failed or unavailable review.
 An explicit task or shared-contract output format takes precedence over default

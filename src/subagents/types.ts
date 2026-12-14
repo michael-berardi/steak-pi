@@ -1,3 +1,4 @@
+import type { ReviewRevision } from "./review-revision.ts";
 import type { ClaudeAccountId } from "./claude-account.ts";
 import type { ClaudeCodeEffortSource } from "./claude-code-models.ts";
 import type { MachineCapacitySnapshot } from "./machine-slots.ts";
@@ -127,6 +128,9 @@ export interface SubagentTaskInput {
    * never on a task that may edit. Granted read-only, never writable. */
   readPaths?: string[];
   allowBash?: boolean;
+  /** Reviewer leaves only: the revision under review (`<rev>` or `<base>..<head>`). USAP resolves it in the
+   * run cwd at dispatch and stages the changed-code diff itself (J-5461); the requesting worker never supplies it. */
+  reviewRevision?: string;
   /** Operator-named task class (a lowercase slug). Steers an implicit text wave onto the chain the
    * operator configured for that class (`taskClasses` in routing.json); unknown classes are ignored. */
   taskClass?: string;
@@ -307,6 +311,8 @@ export interface NormalizedTask {
    * written before this field existed; every reader treats absent as empty. */
   readPaths?: string[];
   allowBash: boolean;
+  /** Pinned revision and the diff USAP produced for it at dispatch (reviewer leaves only). */
+  reviewRevision?: ReviewRevision;
   /** The class the dispatch declared for this task (provenance only; the run's route is already frozen). */
   taskClass?: string;
   /** Normalized sibling task IDs that must finish (`state === "done"`) before this task starts. */

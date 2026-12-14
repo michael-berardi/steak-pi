@@ -109,7 +109,7 @@ describe("synthetic: worker output contract", () => {
         try {
           setRoutingConfigOverride({ ...fixtureRouting(), freeRoutes: [{ route: "prov-free/m1", source: "s", evidence: "e" }], verificationGates: gates });
           const fix = build(run(task, "prov-free/m1"), task);
-          expect(fix).toContain("the parent must run a review-and-fix pass on rev/expert (USAP, explicit route): a writable leaf (mayEdit, the same ownedPaths) that checks the work against the task, fixes or reworks every defect itself, reruns the checks and reports what it changed; a findings-only review does not count.");
+          expect(fix).toContain("the parent must run a review-and-fix pass on rev/expert (USAP, explicit route): a writable leaf (role reviewer, mayEdit, the same ownedPaths, reviewRevision naming the commit or range) that checks the work against the task, fixes or reworks every defect itself, reruns the checks and reports what it changed; a findings-only review does not count.");
           expect(fix).toContain("request the explicitly named rev/backup fallback review-and-fix pass through the parent");
           // An unlisted route on the same gate stays a bounded verification.
           const plain = build(run(task, "prov-free/m2"), task);

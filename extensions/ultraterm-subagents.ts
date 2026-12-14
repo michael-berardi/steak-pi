@@ -9,6 +9,7 @@ import { AVAILABILITY_TTL_MS, computeAvailability, freeRouteHeldUntil, holdFreeR
 import { CLAUDE_REVIEW_SHELL_REFUSED, isClaudeReadOnlyReview } from "../src/subagents/claude-review-permissions.ts";
 import { requireRouteReason, ROUTE_REASON_MAX_LENGTH, ROUTE_REASON_MIN_LENGTH } from "../src/subagents/route-reason.ts";
 import { canFallbackReview, implicitReviewFallbackRoute, implicitReviewRoute, isReadOnlyReviewWave, recordReviewFallback } from "../src/subagents/reviewer-fallback.ts";
+import { pinnedRange } from "../src/subagents/review-revision.ts";
 import { missingConfigKey, parseRoute, routeLabel, RoutingConfigError, routingConfigOrEmpty, DSH_ROUTE_PREFIX, isListedFreeEntry, TASK_CLASS_MAX_LENGTH, verificationGateFor, verificationGateMode } from "../src/routing-config.ts";
 import { existsSync, statSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -152,6 +153,7 @@ const TaskSchema = Type.Object({
     { maxItems: 16, description: "Read-only artifact dirs outside cwd (private agent homes only; mayEdit must be false; refused on claude-code-api)." },
   )),
   allowBash: Type.Optional(Type.Boolean({ description: "Enable unsandboxed shell access (default false; Claude read-only reviewers never get Bash)." })),
+  reviewRevision: Type.Optional(Type.String({ minLength: 1, maxLength: 401, description: "Reviewer leaves: commit or <base>..<head> under review; USAP resolves it in cwd and stages the diff itself." })),
   taskClass: Type.Optional(Type.String({ pattern: "^[a-z0-9]+(-[a-z0-9]+)*$", minLength: 1, maxLength: TASK_CLASS_MAX_LENGTH, description: "Operator taskClasses slug from routing.json (same class across a wave; omit when unsure)." })),
   dependsOn: Type.Optional(Type.Array(
     Type.String({ minLength: 1, maxLength: 160 }),
@@ -173,7 +175,7 @@ export const ultratermSubagentsSchema = Type.Object({
   workspace: Type.Optional(Type.Unsafe<WorkspaceMode>({ ...WorkspaceSchema, description: "auto (default: worktrees for >=2 independent mayEdit tasks in clean git; dirty-checkout stays shared), worktree (forced), or shared." })),
   requireImages: Type.Optional(Type.Boolean({ description: "Require image input (no silent fallback; refused on text-only harnesses)." })),
   constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4_000 }), { maxItems: 64 })),
-  contract: Type.Optional(Type.String({ minLength: 1, maxLength: 8_000, description: "Shared run contract. A read-only reviewer's prompt always carries USAP's own review contract (changed-code diff at the pinned commit and both-direction adversarial probes) in addition to this text, so a contract scoped to an evidence bundle cannot remove it." })),
+  contract: Type.Optional(Type.String({ minLength: 1, maxLength: 8_000, description: "Shared run contract. Every role=reviewer leaf (read-only, or the writable review-and-fix leaf) always carries USAP's own review contract (changed-code diff at the pinned commit and both-direction adversarial probes) in addition to this text, so a contract scoped to an evidence bundle cannot remove it." })),
   tasks: Type.Array(TaskSchema, { minItems: 1, maxItems: MAX_TASKS }),
   concurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_CONCURRENCY, description: "Optional max parallel workers." })),
   timeoutMs: Type.Optional(Type.Integer({ minimum: 1_000, maximum: MAX_TIMEOUT_MS, description: "Absolute run budget ms (default 10m, max 8h)." })),
@@ -1507,6 +1509,7 @@ function dispatchDetails(run: RunRecord, persistence: Persistence): DispatchDeta
         role: task.role,
         mayEdit: task.mayEdit,
         allowBash: task.allowBash,
+        ...(task.reviewRevision ? { reviewRevision: pinnedRange(task.reviewRevision) } : {}),
         ownedPaths: task.ownedPaths.length,
         readPaths: (task.readPaths ?? []).length,
         modelRoute: run.model,
@@ -2982,7 +2985,7 @@ export function createUltratermSubagentsExtension(
         ? verificationGateFor(`${(piResolved?.model ?? dshModel)!.provider}/${(piResolved?.model ?? dshModel)!.id}`) : undefined;
       const verificationNote = gate
         ? (verificationGateMode(gate, `${(piResolved?.model ?? dshModel)!.provider}/${(piResolved?.model ?? dshModel)!.id}`) === "fix"
-          ? `Verification required: have ${gate.reviewer} review and fix implementation on ${model} before shipping${gate.fallback ? ` (configured fallback if unavailable: ${gate.fallback})` : ""}: a writable leaf (mayEdit, the same ownedPaths) that fixes or reworks every defect itself; a findings-only review does not count.\n`
+          ? `Verification required: have ${gate.reviewer} review and fix implementation on ${model} before shipping${gate.fallback ? ` (configured fallback if unavailable: ${gate.fallback})` : ""}: a writable leaf (role reviewer, mayEdit, the same ownedPaths, reviewRevision naming the commit or range) that fixes or reworks every defect itself; a findings-only review does not count.\n`
           : `Verification required: have ${gate.reviewer} review implementation on ${model} before shipping${gate.fallback ? ` (configured fallback if unavailable: ${gate.fallback})` : ""}.\n`)
         : "";
       const thinking = resolvedThinking;
@@ -3584,6 +3587,8 @@ export function createUltratermSubagentsExtension(
                 ...(task.mayEdit ? { ownedPaths: resumeOwnedPaths(task) } : {}),
                 ...((task.readPaths?.length ?? 0) > 0 ? { readPaths: task.readPaths } : {}),
                 allowBash: task.allowBash,
+                // Re-pinned from the full commit ids, so a resume reviews exactly the same diff.
+                ...(task.reviewRevision ? { reviewRevision: pinnedRange(task.reviewRevision) } : {}),
                 ...(task.taskClass ? { taskClass: task.taskClass } : {}),
                 ...(pendingDeps.length > 0 ? { dependsOn: pendingDeps } : {}),
               };

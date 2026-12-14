@@ -9,6 +9,7 @@
  * resumes without restarting or closing any operator session. It spawns the
  * official CLI only through the worker runner; nothing here talks to the API.
  */
+import { pinnedRange } from "./review-revision.ts";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -45,7 +46,7 @@ export interface ClaudeApiWaveSpec {
 }
 
 const SPEC_KEYS = ["goal", "route", "cwd", "constraints", "contract", "tasks", "concurrency", "timeoutMs", "maxTurns", "thinking", "thinkingReason"];
-const TASK_KEYS = ["label", "task", "role", "mayEdit", "ownedPaths", "readPaths", "allowBash"];
+const TASK_KEYS = ["label", "task", "role", "mayEdit", "ownedPaths", "readPaths", "allowBash", "reviewRevision"];
 
 /** Strict wave spec: unknown keys are errors, so a typo can never widen permissions silently. */
 export function parseWaveSpec(text: string): ClaudeApiWaveSpec {
@@ -247,7 +248,7 @@ export async function resumeClaudeApiRun(runId: string, deps: ClaudeApiWaveDeps 
     const run = normalizeDispatch({
       goal: snapshot.goal, constraints: snapshot.constraints, contract: snapshot.contract, harness: "claude-code", model: snapshot.model,
       thinking: snapshot.thinkingLevel, concurrency: claudeApiConcurrency(snapshot.concurrency, unfinished.length), timeoutMs: snapshot.timeoutMs, maxTurns: snapshot.maxTurns, background: true,
-      tasks: unfinished.map((task) => ({ label: task.label, task: task.task, role: task.role, mayEdit: task.mayEdit, ...(task.mayEdit ? { ownedPaths: task.ownedPaths } : {}), ...((task.readPaths?.length ?? 0) > 0 ? { readPaths: task.readPaths } : {}), allowBash: task.allowBash })),
+      tasks: unfinished.map((task) => ({ label: task.label, task: task.task, role: task.role, mayEdit: task.mayEdit, ...(task.mayEdit ? { ownedPaths: task.ownedPaths } : {}), ...((task.readPaths?.length ?? 0) > 0 ? { readPaths: task.readPaths } : {}), allowBash: task.allowBash, ...(task.reviewRevision ? { reviewRevision: pinnedRange(task.reviewRevision) } : {}) })),
     }, snapshot.cwd, snapshot.model, snapshot.thinkingLevel, deps.now?.() ?? Date.now(), deps.idFactory);
     run.selection = resolveClaudeApiSelection(claudeApiModelOf(snapshot.model)!);
     run.resumedFrom = runId;

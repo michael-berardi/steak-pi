@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.54.1 (2026-12-14)
+
+- **USAP review contract for every reviewer leaf, with a USAP-staged diff (`src/subagents/review-contract.ts`, `src/subagents/review-revision.ts`, `src/subagents/policy.ts`, `src/subagents/dsh-worker.ts`).** The contract now reaches every `role: "reviewer"` leaf on the Pi, Claude Code and steak-dsh harnesses, including the writable review-and-fix leaf that a fix-mode `verificationGates` entry mandates for free and OpenCode Go work. That leaf gets a variant that reads the diff itself with git at the pinned revision and runs the both-direction adversarial probes. A new task field `reviewRevision` (`<rev>` or `<base>..<head>`) makes USAP resolve the revision at dispatch, run git itself and inline that exact diff (with its SHA-256) into the reviewer prompt, so the requesting worker can no longer stage a partial diff. Read-only reviewers stay read-only. Without `reviewRevision` they refuse a diff that does not match the named revision. An unresolvable, option-shaped, empty or oversized revision refuses the wave before any worker starts.
+- **Install examples pinned to the package version again (`README.md`, `docs/INSTALL.md`).** 0.54.0 left them at 0.53.0.
+
 ## 0.54.0 (2026-12-14)
 
 - **Lazy USAP and Plan/Todo by default across all modes (`src/adaptive-tools.ts`, `extensions/adaptive-tools.ts`, `extensions/work-rules.ts`).** Interactive TUI and RPC sessions now start in the same light shape as one-shot runs—leaving `ultraterm_subagents`, `ultraterm_hub`, `todo`, and their guidance/skills out until needed (via `load_tools`, prompt intent, active session plan/runs, or the 10-call threshold) so normal sessions pay zero schema or prompt-bloat tax while keeping full functionality on demand. Brief-reasoning rules stay scoped to one-shot light runs; `STEAK_PI_DEFER_TOOLS=off` or explicit `--tools` still opts out.

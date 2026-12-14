@@ -3,6 +3,7 @@ import { TASK_CLASS_MAX_LENGTH, TASK_CLASS_PATTERN } from "../routing-config.ts"
 import { isClaudeAccountId } from "./claude-account.ts";
 import { claudeOwnedPathRules, printablePath } from "./claude-owned-paths.ts";
 import { normalizeReadPath } from "./read-paths.ts";
+import { pinReviewRevision, REVIEW_DIFF_WAVE_MAX_BYTES, ReviewRevisionError, type ReviewRevision } from "./review-revision.ts";
 import { claudeApiModelOf } from "./claude-api-route.ts";
 import { claudeCodeModelOf } from "./model-selection.ts";
 import { localBudgetFloor } from "./local-budget.ts";
@@ -431,6 +432,7 @@ export function normalizeDispatch(
   const runId = `run-${safeDisplayId(idFactory())}`;
   const labels = new Set<string>();
   const ownership: Array<{ task: string; lexical: string; physical: string }> = [];
+  let reviewDiffBytes = 0;
 
   const tasks = input.tasks.map((source, index) => {
     if (source === null || typeof source !== "object") fail(`tasks[${index}] must be an object`);
@@ -494,6 +496,21 @@ export function normalizeDispatch(
       if (!readPaths.includes(normalized)) readPaths.push(normalized);
     }
 
+    // The diff a reviewer reviews is produced here by USAP from the named revision, never staged by the
+    // requesting worker (J-5461). Refused before any checkpoint, relay peer or worker exists.
+    let reviewRevision: ReviewRevision | undefined;
+    if (source.reviewRevision !== undefined) {
+      if (role !== "reviewer") fail(`${field}.reviewRevision is for reviewer leaves only (role reviewer)`);
+      try {
+        reviewRevision = pinReviewRevision(source.reviewRevision, `${field}.reviewRevision`, root.lexical);
+      } catch (error) {
+        if (error instanceof ReviewRevisionError) fail(error.message);
+        throw error;
+      }
+      reviewDiffBytes += reviewRevision.bytes;
+      if (reviewDiffBytes > REVIEW_DIFF_WAVE_MAX_BYTES) fail(`${field}.reviewRevision: the wave's staged diffs exceed ${REVIEW_DIFF_WAVE_MAX_BYTES} bytes; split the review across waves`);
+    }
+
     const ownedPaths = suppliedPaths.map((ownedPath, ownedIndex) => {
       const ownedField = `${field}.ownedPaths[${ownedIndex}]`;
       let normalized: { lexical: string; physical: string };
@@ -535,6 +552,7 @@ export function normalizeDispatch(
       ownedPaths,
       readPaths,
       allowBash,
+      ...(reviewRevision === undefined ? {} : { reviewRevision }),
       ...(taskClass === undefined ? {} : { taskClass }),
       ...(rawDependsOn && rawDependsOn.length > 0 ? { dependsOn: rawDependsOn } : {}),
       ...(forkFrom === undefined ? {} : { forkFrom }),

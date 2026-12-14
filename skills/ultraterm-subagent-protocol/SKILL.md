@@ -209,14 +209,16 @@ and let the reviewer read them. A reviewer needing Bash gets more staged evidenc
 instead. Editable reviewers and other roles keep explicit shell grants; this is
 tool denial, not an OS sandbox.
 
-Every read-only reviewer leaf also gets USAP's own mandatory review contract
+Every `role: "reviewer"` leaf gets USAP's own mandatory review contract
 (`src/subagents/review-contract.ts`), independent of what you wrote in the task
-or shared contract: read the changed-code diff at the pinned commit you staged
-(`git show <pinned>^..<pinned>` or a clean read-only worktree) and name the
-reviewed revision; adversarially probe each new or changed validator with
-synthetic inputs in BOTH directions (must flag and must not flag) and report
-input, expected, actual. If the diff is missing the reviewer reports it instead
-of accepting the evidence bundle. Stage that diff yourself before dispatch.
+or shared contract. Set `reviewRevision` (`<rev>` or `<base>..<head>`) on the
+reviewer leaf: USAP resolves it in cwd and stages the git diff itself, so do not
+paste your own diff. Read-only reviewers treat that staged diff as authoritative
+(without it they refuse a diff that does not match the named revision); the
+writable review-and-fix leaf for a fix-mode gate reads the diff with git itself.
+Both name the reviewed revision and adversarially probe each new or changed
+validator with synthetic inputs in BOTH directions (must flag and must not flag),
+reporting input, expected, actual.
 
 ### Other execution harnesses (`steak-dsh`, `agy`)
 
@@ -430,7 +432,8 @@ or writes; Grep/Find/Ls remain cwd-only. Claude CLI inputs still belong under cw
 Writable work on a route the operator listed in `verificationGates` receives a
 verification requested in the final report for the parent to run. When the gate's
 `mode` is `fix` (the default for a route in `freeRoutes`), that is a review-and-fix
-pass: dispatch the reviewer route as a writable leaf (mayEdit, the same ownedPaths)
+pass: dispatch the reviewer route as a writable leaf (role reviewer, mayEdit, the same ownedPaths,
+`reviewRevision` naming the commit or range)
 that checks the work against the task, fixes or reworks every defect itself, reruns
 the checks and reports what it changed; a findings-only review does not count. Requested commits and pushes proceed; production deploys and public releases wait unless the leaf says review is arranged or to proceed without waiting, otherwise the exact remaining command is reported. Finish actions require edit and shell access and a request in the parent's leaf, constraints or contract, limited to named or owned repositories and paths. Ungated routes and
 read-only leaves receive no automatic end-gate. An explicit leaf/shared-contract output
