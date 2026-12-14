@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.53.1 (2026-12-13)
+
+- **Antigravity ACP 10 KiB MCP output clamp (`extensions/agy/acp/mcp-bridge.ts`).** Caps non-error MCP `tools/call` text responses to `9,800` UTF-8 bytes (`AGY_MCP_MAX_TEXT_BYTES`, overridable via `STEAK_PI_AGY_MCP_MAX_TEXT_BYTES`) with UTF-8/UTF-16-safe 60% head + 40% tail truncation while preserving images verbatim. Keeps `pi_bash`, `pi_read`, `pi_grep`, `pi_find`, and `pi_ultraterm_hub` strictly below `agy`'s 10,240-byte spill-to-disk threshold so outputs arrive inline instead of being replaced with `The output was large and was saved to: ...`.
+- **Antigravity ACP 165 s `pi_bash` timeout cap & schema ceiling (`extensions/agy/acp/mcp-bridge.ts`).** Defaults omitted `pi_bash` timeouts and clamps explicit timeouts > `165 s` (`AGY_MCP_BASH_MAX_TIMEOUT_S`, overridable via `STEAK_PI_AGY_MCP_BASH_MAX_TIMEOUT_S`) so slow commands finish cleanly with detached-job guidance before `agy`'s ~180 s HTTP MCP deadline drops the socket, cancels sibling parallel tools, and poisons the ACP session. Advertises `maximum: 165` on `pi_bash` in `tools/list`.
+- **Antigravity ACP user prompt image delivery (`extensions/agy/acp/session.ts`, `extensions/agy/acp/stream.ts`).** Forwards user-attached image blocks from the current prompt natively in ACP `session/prompt` (`promptCapabilities.image`) and accepts `mime` alongside `mimeType` in `bridgeResultFrom`.
+- **Read-only USAP reviewer contract assembly.** Includes the `1e1e3c23` fix assembling the review contract for read-only reviewers.
+
 ## 0.53.0 (2026-12-13)
 
 - **Native Google AI Ultra OAuth separation (`extensions/google-ai-plan/index.ts`, `src/model-route-policy.ts`, `src/subscription-first-routing.ts`, `PRIVACY.md`).** Recognizes verified native Pi Google AI Ultra OAuth on the official Interactions endpoint, separates its direct usage from Antigravity, refuses ambiguous Gemini OAuth sessions before sending a prompt, and preserves tool-call rendering on both pinned Pi and Pi 1.10.

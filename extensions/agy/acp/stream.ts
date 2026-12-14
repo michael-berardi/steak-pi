@@ -40,7 +40,7 @@ export function bridgeResultFrom(message: any): BridgeToolResult {
   const content = Array.isArray(message?.content) ? message.content : [{ type: "text", text: textOf(message?.content) }];
   return {
     content: content.flatMap((part: any) => part?.type === "image"
-      ? [{ type: "image" as const, data: String(part.data ?? ""), mimeType: String(part.mimeType ?? "application/octet-stream") }]
+      ? [{ type: "image" as const, data: String(part.data ?? ""), mimeType: String(part.mimeType ?? part.mime ?? "application/octet-stream") }]
       : part?.type === "text" ? [{ type: "text" as const, text: String(part.text ?? "") }] : []),
     isError: Boolean(message?.isError),
   };
@@ -101,6 +101,23 @@ export function buildAcpPrompt(messages: readonly any[], fresh: boolean, bridgeT
     if (trailing) parts.push(`[Pi tool work already done, for context only]\n${tailBytes(trailing, 40_000)}`);
   }
   return tailBytes(parts.join("\n\n"), PROMPT_MAX_BYTES + 60_000);
+}
+
+/** Extract user-attached image blocks from the current unfinished user message(s) for ACP session/prompt. */
+export function imagesFromCurrentPrompt(messages: readonly any[]): Array<{ data: string; mimeType: string }> {
+  let last = -1;
+  for (let i = messages.length - 1; i >= 0; i--) if (messages[i]?.role === "user") { last = i; break; }
+  if (last < 0) return [];
+  const images: Array<{ data: string; mimeType: string }> = [];
+  for (const m of messages.slice(last)) {
+    if (m?.role !== "user" || !Array.isArray(m.content)) continue;
+    for (const part of m.content) {
+      if (part?.type === "image" && typeof part.data === "string" && part.data) {
+        images.push({ data: part.data, mimeType: String(part.mimeType ?? part.mime ?? "image/png") });
+      }
+    }
+  }
+  return images;
 }
 
 const emptyUsage = (): AssistantMessage["usage"] => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
@@ -286,6 +303,7 @@ export function streamAgyAcp(
 
       if (freshTurn) {
         const promptText = buildAcpPrompt(context.messages, session.isFresh, tools);
+        const promptImages = imagesFromCurrentPrompt(context.messages);
         // One ACP `session/prompt` spans an entire multi-step tool loop (including long test suites), so use an
         // inactivity timeout (reset on every ACP frame and paused while Pi runs a parked MCP tool call) rather than
         // a wall-clock deadline that would kill an actively progressing turn; cancellation still flows via `options.signal`.
@@ -293,7 +311,7 @@ export function streamAgyAcp(
         const turnTimeoutMs = Number.isFinite(envIdleTimeout) && envIdleTimeout > 0
           ? envIdleTimeout
           : Math.max(options?.timeoutMs ?? 0, 600_000);
-        void session.prompt(promptText, { modelId: model.id, reasoning: options?.reasoning, signal: options?.signal, timeoutMs: turnTimeoutMs })
+        void session.prompt(promptText, { modelId: model.id, reasoning: options?.reasoning, images: promptImages, signal: options?.signal, timeoutMs: turnTimeoutMs })
           .then((result) => turn!.settle({ stopReason: result.stopReason }), (error) => turn!.settle({ error }));
       }
 

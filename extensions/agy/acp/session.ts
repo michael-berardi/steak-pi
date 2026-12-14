@@ -140,7 +140,7 @@ export class AcpSession {
     const initialTools = options.tools ?? [];
     toolLoop.setTools(initialTools);
     const advertisedTools = new Set(initialTools.map((t) => t.name));
-    const bridge = await startMcpBridge(toolLoop.source());
+    const bridge = await startMcpBridge(toolLoop.source(), { env: options.env });
     let child: ChildProcess | undefined;
     let peer: AcpPeer | undefined;
     let self: AcpSession | undefined;
@@ -348,6 +348,7 @@ export class AcpSession {
   async prompt(text: string, options: {
     modelId?: string;
     reasoning?: string;
+    images?: readonly { data: string; mimeType: string }[];
     signal?: AbortSignal;
     timeoutMs?: number;
     onPermission?: AcpPermissionHandler;
@@ -361,9 +362,17 @@ export class AcpSession {
     try {
       this.onPermission = options.onPermission ?? this.onPermission;
       this.turns++;
+      const promptBlocks: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [
+        { type: "text", text },
+      ];
+      for (const img of options.images ?? []) {
+        if (img && typeof img.data === "string" && img.data) {
+          promptBlocks.push({ type: "image", data: img.data, mimeType: img.mimeType || "image/png" });
+        }
+      }
       const result = await this.peer.request<{ stopReason?: string; usage?: RawAcpUsage }>("session/prompt", {
         sessionId: this.sessionId,
-        prompt: [{ type: "text", text }],
+        prompt: promptBlocks,
       }, {
         signal: options.signal,
         timeoutMs: options.timeoutMs ?? 600_000,

@@ -1,7 +1,15 @@
 // The MCP client (agy) can time out a slow tools/call and close the HTTP socket while the call is parked. The
 // bridge must unpark that call, release its response, and keep serving the next tools/call immediately.
 import { describe, expect, it } from "vitest";
-import { startMcpBridge } from "../../extensions/agy/acp/mcp-bridge.ts";
+import {
+  AGY_MCP_BASH_MAX_TIMEOUT_S,
+  AGY_MCP_MAX_TEXT_BYTES,
+  clampBashToolArgs,
+  clampMcpTextContent,
+  compactBridgeTool,
+  startMcpBridge,
+} from "../../extensions/agy/acp/mcp-bridge.ts";
+import { imagesFromCurrentPrompt } from "../../extensions/agy/acp/stream.ts";
 import { AcpToolLoop, type ParkedCall } from "../../extensions/agy/acp/tool-loop.ts";
 
 const TOOL = { name: "read", description: "Read a file", parameters: { type: "object" } };
@@ -142,5 +150,124 @@ describe("the MCP bridge when the client drops a parked tools/call", () => {
     // Never emitted to Pi: there is nothing left to run.
     expect(calls(turn)[0]).toMatchObject({ answered: true });
     expect(turn.takePendingCalls()).toHaveLength(0);
+  });
+});
+
+describe("agy MCP 10 KiB output clamp, 165 s bash timeout cap, and prompt images", () => {
+  it("clamps oversized non-error MCP text below agy's 10 KiB spill cliff while keeping images and well-formed UTF-16", async () => {
+    const emoji = "HEAD_MARK\n" + "🔥".repeat(4000) + "\nTAIL_MARK";
+    const clamped = clampMcpTextContent([
+      { type: "text", text: emoji },
+      { type: "image", data: "QUJD", mimeType: "image/png" },
+    ], AGY_MCP_MAX_TEXT_BYTES);
+    expect(clamped).toHaveLength(2);
+    expect(clamped[0].type).toBe("text");
+    expect((clamped[0].text as unknown as { isWellFormed(): boolean }).isWellFormed()).toBe(true);
+    expect(Buffer.byteLength(clamped[0].text!, "utf8")).toBeLessThanOrEqual(AGY_MCP_MAX_TEXT_BYTES);
+    expect(AGY_MCP_MAX_TEXT_BYTES).toBeLessThan(10240);
+    expect(clamped[0].text).toContain("HEAD_MARK");
+    expect(clamped[0].text).toContain("TAIL_MARK");
+    expect(clamped[1]).toEqual({ type: "image", data: "QUJD", mimeType: "image/png" });
+
+    // End-to-end through startMcpBridge SSE
+    const loop = new AcpToolLoop();
+    const turn = loop.startTurn();
+    loop.setTools([TOOL]);
+    const bridge = await startMcpBridge(loop.source(), { keepAliveMs: 100 });
+    try {
+      const res = await fetch(bridge.url, { method: "POST", headers: headers(bridge.token), body: toolCall(10) });
+      const reader = res.body!.getReader();
+      await waitFor(() => calls(turn).length === 1);
+      const c = calls(turn)[0];
+      turn.answer(c.id, { content: [{ type: "text", text: "BEGIN\n" + "x".repeat(25_000) + "\nEND" }] });
+      const ssePayload = await readUntil(reader, "\"id\":10");
+      const dataLine = ssePayload.split("\n").find((l) => l.startsWith("data: "));
+      expect(dataLine).toBeTruthy();
+      const parsed = JSON.parse(dataLine!.slice(6));
+      const outText: string = parsed.result.content[0].text;
+      expect(Buffer.byteLength(outText, "utf8")).toBeLessThanOrEqual(AGY_MCP_MAX_TEXT_BYTES);
+      expect(outText).toContain("BEGIN");
+      expect(outText).toContain("END");
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("defaults and clamps pi_bash timeout below agy's 180 s MCP deadline and advertises the ceiling in tools/list", async () => {
+    const bashTool = {
+      name: "bash",
+      description: "Execute a bash command.",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "Shell command" },
+          timeout: { type: "number", description: "Timeout in seconds (optional, no default timeout)" },
+        },
+        required: ["command"],
+      },
+    };
+    const compacted = compactBridgeTool(bashTool);
+    const timeoutProp = (compacted.entry.inputSchema.properties as any).timeout;
+    expect(timeoutProp.maximum).toBe(AGY_MCP_BASH_MAX_TIMEOUT_S);
+    expect(timeoutProp.description).toContain(String(AGY_MCP_BASH_MAX_TIMEOUT_S));
+    // Original schema object was not mutated
+    expect((bashTool.parameters.properties.timeout as any).maximum).toBeUndefined();
+
+    expect(clampBashToolArgs("bash", { command: "echo hi" })).toEqual({
+      args: { command: "echo hi", timeout: AGY_MCP_BASH_MAX_TIMEOUT_S },
+      clamped: false,
+      defaulted: true,
+    });
+    expect(clampBashToolArgs("bash", { command: "echo hi", timeout: 300 })).toEqual({
+      args: { command: "echo hi", timeout: AGY_MCP_BASH_MAX_TIMEOUT_S },
+      clamped: true,
+      defaulted: false,
+      requestedTimeout: 300,
+    });
+    expect(clampBashToolArgs("bash", { command: "echo hi", timeout: 45 })).toEqual({
+      args: { command: "echo hi", timeout: 45 },
+      clamped: false,
+      defaulted: false,
+    });
+
+    // End-to-end through startMcpBridge: clamped timeout + detached guidance on timeout error
+    const loop = new AcpToolLoop();
+    const turn = loop.startTurn();
+    loop.setTools([bashTool]);
+    const bridge = await startMcpBridge(loop.source(), { keepAliveMs: 100 });
+    try {
+      const body = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: { name: "pi_bash", arguments: { command: "sleep 300", timeout: 300 } },
+      });
+      const res = await fetch(bridge.url, { method: "POST", headers: headers(bridge.token), body });
+      const reader = res.body!.getReader();
+      await waitFor(() => calls(turn).length === 1);
+      const c = calls(turn)[0];
+      expect(c.arguments.timeout).toBe(AGY_MCP_BASH_MAX_TIMEOUT_S);
+      turn.answer(c.id, { content: [{ type: "text", text: "Command timed out after 165 seconds" }], isError: true });
+      const ssePayload = await readUntil(reader, "\"id\":20");
+      const dataLine = ssePayload.split("\n").find((l) => l.startsWith("data: "));
+      const parsed = JSON.parse(dataLine!.slice(6));
+      const allText = parsed.result.content.map((p: any) => p.text).join("\n");
+      expect(allText).toContain("capped at 165s (requested 300s)");
+      expect(allText).toContain("nohup");
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("extracts image blocks from the current unfinished user message(s) for ACP session/prompt", () => {
+    const imgs = imagesFromCurrentPrompt([
+      { role: "user", content: [{ type: "image", data: "OLD", mimeType: "image/png" }] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      { role: "user", content: [{ type: "text", text: "check" }, { type: "image", data: "NEW1", mimeType: "image/png" }, { type: "image", data: "NEW2", mime: "image/jpeg" }] },
+    ]);
+    expect(imgs).toEqual([
+      { data: "NEW1", mimeType: "image/png" },
+      { data: "NEW2", mimeType: "image/jpeg" },
+    ]);
   });
 });

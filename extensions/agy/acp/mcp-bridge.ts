@@ -20,7 +20,14 @@ export interface BridgeToolSource {
   list(): BridgeTool[] | Promise<BridgeTool[]>;
   call(request: BridgeCallRequest): Promise<BridgeToolResult>;
 }
-export interface McpBridgeOptions { keepAliveMs?: number }
+export interface McpBridgeOptions {
+  keepAliveMs?: number;
+  /** Max UTF-8 bytes of text in a non-error MCP tools/call response (0 disables). */
+  maxTextBytes?: number;
+  /** Max timeout in seconds for pi_bash calls before agy's 180 s MCP deadline (0 disables). */
+  maxBashTimeoutS?: number;
+  env?: NodeJS.ProcessEnv;
+}
 export interface McpBridge {
   url: string;
   token: string;
@@ -41,6 +48,112 @@ const MAX_BODY = 1_048_576;
 const KEEPALIVE_MS = 15_000;
 /** agy's SplitEnabledToolsByEagerLazy demotes MCP tools above ~640 serialized bytes to lazy (inaccessible in ACP). */
 export const AGY_EAGER_TOOL_MAX_BYTES = 560;
+/** agy spills non-error MCP tools/call text above 10 KiB (10,240 B) to disk, replacing the output with a file path. */
+export const AGY_MCP_MAX_TEXT_BYTES = 9_800;
+/** Cap single pi_bash calls safely below agy's ~180 s HTTP MCP client timeout so slow commands never poison the ACP session. */
+export const AGY_MCP_BASH_MAX_TIMEOUT_S = 165;
+
+function parsePositiveLimit(value: unknown, fallback: number): number {
+  if (value === undefined || value === null || value === "") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return n > 0 ? Math.floor(n) : 0;
+}
+
+/** Head slice bounded by UTF-8 bytes without splitting a code point or UTF-16 surrogate pair. */
+export function headUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return "";
+  if (text.length <= maxBytes && Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const n = Buffer.byteLength(ch, "utf8");
+    if (bytes + n > maxBytes) break;
+    bytes += n;
+    end += ch.length;
+  }
+  return text.slice(0, end);
+}
+
+/** Tail slice bounded by UTF-8 bytes without splitting a code point or UTF-16 surrogate pair. */
+export function tailUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return "";
+  if (text.length <= maxBytes && Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = 0;
+  let i = text.length;
+  while (i > 0) {
+    let step = 1;
+    if (i >= 2) {
+      const lo = text.charCodeAt(i - 1);
+      const hi = text.charCodeAt(i - 2);
+      if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) step = 2;
+    }
+    const ch = text.slice(i - step, i);
+    const n = Buffer.byteLength(ch, "utf8");
+    if (bytes + n > maxBytes) break;
+    bytes += n;
+    i -= step;
+  }
+  return text.slice(i);
+}
+
+/** Keep non-error MCP text responses under agy's 10 KiB spill threshold while preserving images and head+tail context. */
+export function clampMcpTextContent(content: readonly BridgeContent[], maxBytes = AGY_MCP_MAX_TEXT_BYTES): BridgeContent[] {
+  if (!maxBytes || maxBytes <= 0) return [...content];
+  let totalTextBytes = 0;
+  const textParts: string[] = [];
+  const imageParts: BridgeContent[] = [];
+  for (const part of content) {
+    if (part.type === "image") {
+      imageParts.push(part);
+    } else {
+      const t = part.text ?? "";
+      totalTextBytes += Buffer.byteLength(t, "utf8");
+      textParts.push(t);
+    }
+  }
+  if (totalTextBytes <= maxBytes) return [...content];
+  const combined = textParts.join("\n");
+  const combinedBytes = Buffer.byteLength(combined, "utf8");
+  const hint = `to stay below agy's 10 KiB MCP limit; pass smaller limit/offset or slice output`;
+  const markerMaxBytes = Buffer.byteLength(`\n... [${combined.length} chars (${combinedBytes}B total) omitted ${hint}] ...\n`, "utf8");
+  const avail = Math.max(0, maxBytes - markerMaxBytes);
+  let clamped: string;
+  if (avail > 0) {
+    const headBudget = Math.floor(avail * 0.6);
+    const tailBudget = Math.max(0, avail - headBudget);
+    const head = headUtf8Bytes(combined, headBudget);
+    let tail = tailUtf8Bytes(combined, tailBudget);
+    if (head.length + tail.length >= combined.length) {
+      tail = tailUtf8Bytes(tail, Math.max(0, tailBudget - 16));
+    }
+    const omitted = Math.max(0, combined.length - head.length - tail.length);
+    clamped = `${head}\n... [${omitted} chars (${combinedBytes}B total) omitted ${hint}] ...\n${tail}`;
+  } else {
+    clamped = headUtf8Bytes(`... [${combined.length} chars (${combinedBytes}B total) omitted ${hint}] ...`, maxBytes);
+  }
+  return [{ type: "text", text: clamped }, ...imageParts];
+}
+
+/** Clamp pi_bash timeouts so slow commands finish cleanly before agy's ~180 s HTTP MCP deadline drops the socket. */
+export function clampBashToolArgs(
+  toolName: string,
+  args: Record<string, unknown>,
+  maxTimeoutS = AGY_MCP_BASH_MAX_TIMEOUT_S,
+): { args: Record<string, unknown>; clamped: boolean; defaulted: boolean; requestedTimeout?: number } {
+  if (toolName !== "bash" || !maxTimeoutS || maxTimeoutS <= 0) {
+    return { args, clamped: false, defaulted: false };
+  }
+  const raw = args.timeout;
+  if (raw === undefined || raw === null) {
+    return { args: { ...args, timeout: maxTimeoutS }, clamped: false, defaulted: true };
+  }
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > maxTimeoutS) {
+    return { args: { ...args, timeout: maxTimeoutS }, clamped: true, defaulted: false, requestedTimeout: n };
+  }
+  return { args, clamped: false, defaulted: false };
+}
 
 export interface CompactedMcpTool {
   entry: { name: string; description: string; inputSchema: Record<string, unknown> };
@@ -116,10 +229,30 @@ function compactSchemaNode(schema: unknown, depth: number, collapseNestedObjects
  * Compact one Pi tool declaration so agy keeps it in Eager MCP declarations (ACP has no call_mcp_tool for lazy tools).
  * Tools already within maxBytes pass through unchanged.
  */
-export function compactBridgeTool(tool: BridgeTool, maxBytes = AGY_EAGER_TOOL_MAX_BYTES): CompactedMcpTool {
-  const rawSchema = (tool.parameters && typeof tool.parameters === "object")
+export function compactBridgeTool(
+  tool: BridgeTool,
+  maxBytes = AGY_EAGER_TOOL_MAX_BYTES,
+  maxBashTimeoutS = AGY_MCP_BASH_MAX_TIMEOUT_S,
+): CompactedMcpTool {
+  let rawSchema: Record<string, unknown> = (tool.parameters && typeof tool.parameters === "object")
     ? tool.parameters
     : { type: "object" };
+  if (tool.name === "bash" && maxBashTimeoutS > 0 && rawSchema.properties && typeof rawSchema.properties === "object") {
+    const props = rawSchema.properties as Record<string, unknown>;
+    if (props.timeout && typeof props.timeout === "object") {
+      rawSchema = {
+        ...rawSchema,
+        properties: {
+          ...props,
+          timeout: {
+            ...(props.timeout as Record<string, unknown>),
+            maximum: maxBashTimeoutS,
+            description: `Timeout in seconds (max ${maxBashTimeoutS}; run longer jobs detached)`,
+          },
+        },
+      };
+    }
+  }
   const rawEntry = { name: `${PREFIX}${tool.name}`, description: tool.description ?? "", inputSchema: rawSchema };
   if (Buffer.byteLength(JSON.stringify(rawEntry)) <= maxBytes) {
     return { entry: rawEntry, compacted: false };
@@ -248,6 +381,9 @@ async function readBody(req: IncomingMessage): Promise<string> {
 export async function startMcpBridge(source: BridgeToolSource, options: McpBridgeOptions = {}): Promise<McpBridge> {
   const token = randomBytes(32).toString("base64url"); // 256 bits, new for every session, never logged
   const keepAliveMs = options.keepAliveMs ?? KEEPALIVE_MS;
+  const env = options.env ?? process.env;
+  const maxTextBytes = parsePositiveLimit(options.maxTextBytes ?? env.STEAK_PI_AGY_MCP_MAX_TEXT_BYTES, AGY_MCP_MAX_TEXT_BYTES);
+  const maxBashTimeoutS = parsePositiveLimit(options.maxBashTimeoutS ?? env.STEAK_PI_AGY_MCP_BASH_MAX_TIMEOUT_S, AGY_MCP_BASH_MAX_TIMEOUT_S);
   const open = new Set<ServerResponse>();
   const server: Server = createServer((req, res) => {
     let requestId: number | string = 0;
@@ -276,7 +412,7 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
             break;
           case "tools/list": {
             const tools = await source.list();
-            result = { tools: tools.map((tool) => compactBridgeTool(tool).entry) };
+            result = { tools: tools.map((tool) => compactBridgeTool(tool, AGY_EAGER_TOOL_MAX_BYTES, maxBashTimeoutS).entry) };
             break;
           }
           case "tools/call": {
@@ -301,7 +437,9 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
             const allowed = await source.list();
             if (!allowed.some((tool) => tool.name === real)) { json(res, 200, { jsonrpc: "2.0", id: request.id, error: { code: -32602, message: `unknown tool ${name}` } }); return; }
             if (controller.signal.aborted) { res.destroy(); return; }
-            const args = (request.params?.arguments && typeof request.params.arguments === "object" && !Array.isArray(request.params.arguments)) ? request.params.arguments as Record<string, unknown> : {};
+            const rawArgs = (request.params?.arguments && typeof request.params.arguments === "object" && !Array.isArray(request.params.arguments)) ? request.params.arguments as Record<string, unknown> : {};
+            const bashClamp = clampBashToolArgs(real, rawArgs, maxBashTimeoutS);
+            const args = bashClamp.args;
             const progressToken = request.params?._meta?.progressToken;
             let parked: Promise<BridgeToolResult>;
             try {
@@ -311,12 +449,28 @@ export async function startMcpBridge(source: BridgeToolSource, options: McpBridg
               return;
             }
             void parked.then(
-              (outcome) => sse(res, { jsonrpc: "2.0", id: request.id, result: {
-                content: outcome.content.map((part) => part.type === "image"
+              (outcome) => {
+                let mapped: BridgeContent[] = outcome.content.map((part) => part.type === "image"
                   ? { type: "image", data: part.data ?? "", mimeType: part.mimeType ?? "application/octet-stream" }
-                  : { type: "text", text: part.text ?? "" }),
-                ...(outcome.isError ? { isError: true } : {}),
-              } }),
+                  : { type: "text", text: part.text ?? "" });
+                if (real === "bash" && maxBashTimeoutS > 0 && outcome.isError && (bashClamp.clamped || bashClamp.defaulted)) {
+                  const combined = mapped.filter((p) => p.type === "text").map((p) => p.text ?? "").join("\n");
+                  if (/timed out/i.test(combined)) {
+                    const reqNote = bashClamp.clamped && bashClamp.requestedTimeout ? ` (requested ${bashClamp.requestedTimeout}s)` : "";
+                    mapped = [...mapped, {
+                      type: "text",
+                      text: `[agy MCP deadline: single bash calls are capped at ${maxBashTimeoutS}s${reqNote} to stay below agy's 180s MCP timeout. Run longer builds/tests detached (nohup CMD > LOG 2>&1 &) and poll.]`,
+                    }];
+                  }
+                }
+                if (!outcome.isError && maxTextBytes > 0) {
+                  mapped = clampMcpTextContent(mapped, maxTextBytes);
+                }
+                sse(res, { jsonrpc: "2.0", id: request.id, result: {
+                  content: mapped,
+                  ...(outcome.isError ? { isError: true } : {}),
+                } });
+              },
               (error) => sse(res, { jsonrpc: "2.0", id: request.id, error: { code: -32000, message: messageOf(error) } }),
             ).finally(() => {
               if (keepAlive) clearInterval(keepAlive);
