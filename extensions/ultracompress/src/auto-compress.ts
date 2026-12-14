@@ -16,9 +16,9 @@ export const DEFAULT_AUTO_COMPRESS: AutoCompressSettings = {
   enabled: true,
   minPriorTokens: 1500,
   minPriorTurns: 1,
-  threshold: 0.62,
-  minNewPromptTokens: 4,
-  maxWeightedContainment: 0.22,
+  threshold: 0.65,
+  minNewPromptTokens: 3,
+  maxWeightedContainment: 0.20,
   minSavingsPct: 25,
   summaryMaxBytes: 8192,
 };
