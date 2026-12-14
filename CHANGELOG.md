@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.52.0 (2026-12-13)
+
+- **UltraCompress automatic topic-shift compression (`extensions/ultracompress/src/auto-compress.ts`, `extensions/ultracompress/index.ts`, `extensions/agy/index.ts`).** Automatically folds unrelated prior conversation context into a compact VCC brief with lossless recall whenever a new prompt starts an unrelated task and saves at least 25% tokens, using V6.1 tuned defaults (`threshold: 0.65`, `minPriorTokens: 1500`, `minNewPromptTokens: 3`, `maxWeightedContainment: 0.20`) and resetting stateful AGY ACP sessions on auto-compaction.
+- **Shorten hold-delete input clear threshold to 1.3 s (`src/tui/hold-delete-editor.ts`).** Reduced `HOLD_DELETE_CLEAR_MS` from 1.5 s to 1.3 s.
+
 ## 0.51.0 (2026-12-13)
 
 - **Above-editor TUI update banner and seamless `/update` command (`extensions/update-notice.ts`, `src/tui/pinned-panels.ts`, `docs/updates.md`).** When a newer non-skipped Steak Pi release is available, an update banner (`↑ Update available: Steak Pi <new> (you have <cur>) · /update`) renders directly above the prompt editor via the composite `steak-pinned-panels` widget (`placement: "aboveEditor"`) and stays visible across sessions until updated or skipped. Registered `/update` alongside `/steak-update` (supporting `/update`, `/update now`, `/update check`, `/update skip`, `/update status`, and `/update auto on|off`) so installing and reloading takes one seamless step.
