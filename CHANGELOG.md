@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.54.2 (2026-12-14)
+
+- **Codex CLI OAuth fallback for `openai-codex` (plan + ChatGPT credits).** Merged `src/codex-cli-auth.ts` (`withCodexCliAuthFallback` / `registerCodexCliAuth`) into `src/catalog-extras.ts` so isolated agent directories without a duplicated `auth.json` OAuth entry fall back cleanly to `$CODEX_HOME/auth.json` (`~/.codex/auth.json`), keeping `{ type: "oauth" }` semantics and preserving explicit `api_key` rejection.
+
 ## 0.54.1 (2026-12-14)
 
 - **USAP review contract for every reviewer leaf, with a USAP-staged diff (`src/subagents/review-contract.ts`, `src/subagents/review-revision.ts`, `src/subagents/policy.ts`, `src/subagents/dsh-worker.ts`).** The contract now reaches every `role: "reviewer"` leaf on the Pi, Claude Code and steak-dsh harnesses, including the writable review-and-fix leaf that a fix-mode `verificationGates` entry mandates for free and OpenCode Go work. That leaf gets a variant that reads the diff itself with git at the pinned revision and runs the both-direction adversarial probes. A new task field `reviewRevision` (`<rev>` or `<base>..<head>`) makes USAP resolve the revision at dispatch, run git itself and inline that exact diff (with its SHA-256) into the reviewer prompt, so the requesting worker can no longer stage a partial diff. Read-only reviewers stay read-only. Without `reviewRevision` they refuse a diff that does not match the named revision. An unresolvable, option-shaped, empty or oversized revision refuses the wave before any worker starts.
