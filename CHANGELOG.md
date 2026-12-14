@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.54.3 (2026-12-14)
+
+- Include `package-lock.json` in the release tarball so `steak-pi update` installs cleanly from the immutable release asset.
+
 ## 0.54.2 (2026-12-14)
 
 - **Codex CLI OAuth fallback for `openai-codex` (plan + ChatGPT credits).** Merged `src/codex-cli-auth.ts` (`withCodexCliAuthFallback` / `registerCodexCliAuth`) into `src/catalog-extras.ts` so isolated agent directories without a duplicated `auth.json` OAuth entry fall back cleanly to `$CODEX_HOME/auth.json` (`~/.codex/auth.json`), keeping `{ type: "oauth" }` semantics and preserving explicit `api_key` rejection.
