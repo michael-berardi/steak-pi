@@ -20,8 +20,8 @@ export function holdDeleteEnabled(path?: string): boolean {
   }
 }
 
-/** How long Backspace must be held before the whole input clears (1.5 s since 0.18.8; was 2 s). */
-export const HOLD_DELETE_CLEAR_MS = 1500;
+/** How long Backspace must be held before the whole input clears (1.3 s; was 1.5 s). */
+export const HOLD_DELETE_CLEAR_MS = 1300;
 
 export class HoldDeleteEditor extends PasteSafeEditor {
   wantsKeyRelease = true;

@@ -57,26 +57,26 @@ beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(0); settings.text = "{}"
 afterEach(() => vi.useRealTimers());
 
 describe("hold Backspace", () => {
-  it("clears all lines after >1.5 seconds without submit or interrupt", () => {
+  it("clears all lines after >1.3 seconds without submit or interrupt", () => {
     const e = editor(); const submit = vi.fn(); const interrupt = vi.fn();
     e.onSubmit = submit; e.onEscape = interrupt; e.setText("first line\n" + "x".repeat(80));
-    repeat(e, 16); expect(e.getText()).not.toBe("");
+    repeat(e, 14); expect(e.getText()).not.toBe("");
     e.handleInput("\x7f"); expect(e.getText()).toBe("");
     repeat(e, 3); expect(submit).not.toHaveBeenCalled(); expect(interrupt).not.toHaveBeenCalled();
   });
-  it("preserves normal deletion under 1.5 seconds", () => {
+  it("preserves normal deletion under 1.3 seconds", () => {
     const e = editor(); e.setText("abcdef"); repeat(e, 3); expect(e.getText()).toBe("abc");
   });
-  it("waits the full 1.5 seconds", () => {
-    expect(HOLD_DELETE_CLEAR_MS).toBe(1500);
-    const e = editor(); e.setText("first\n" + "x".repeat(80)); repeat(e, 15); expect(e.getText()).toBe("first\n" + "x".repeat(65));
+  it("waits the full 1.3 seconds", () => {
+    expect(HOLD_DELETE_CLEAR_MS).toBe(1300);
+    const e = editor(); e.setText("first\n" + "x".repeat(80)); repeat(e, 14); expect(e.getText()).toBe("first\n" + "x".repeat(66));
   });
   it("does not clear on separated taps", () => {
     const e = editor(); e.setText("first\n" + "x".repeat(80)); repeat(e, 25, 200); expect(e.getText()).toBe("first\n" + "x".repeat(55));
   });
   it("resets on another key and accepts legacy 0x08", () => {
     const e = editor(); e.setText("first\n" + "x".repeat(80));
-    repeat(e, 15, 100, "\x08"); e.handleInput("a"); repeat(e, 10, 100, "\x08");
+    repeat(e, 13, 100, "\x08"); e.handleInput("a"); repeat(e, 10, 100, "\x08");
     expect(e.getText()).not.toBe("");
   });
   it("uses kitty repeat flags even across long repeat gaps", () => {
@@ -86,11 +86,11 @@ describe("hold Backspace", () => {
   });
   it("clears on batched DEL chunks as tmux forwards autorepeat", () => {
     const e = editor(); e.setText("first line\n" + "x".repeat(80));
-    repeatChunk(e, 16); expect(e.getText()).not.toBe("");
+    repeatChunk(e, 14); expect(e.getText()).not.toBe("");
     e.handleInput("\x7f\x7f\x7f"); expect(e.getText()).toBe("");
     e.handleInput("\x7f"); expect(e.getText()).toBe("");
   });
-  it("batched DEL chunks still delete one char per byte under 1.5 seconds", () => {
+  it("batched DEL chunks still delete one char per byte under 1.3 seconds", () => {
     const e = editor(); e.setText("abcdef");
     repeatChunk(e, 2); expect(e.getText()).toBe("");
   });
@@ -118,7 +118,7 @@ describe("hold Backspace", () => {
   });
   it("ends a kitty hold on release and starts a new one on press", () => {
     const e = editor(); e.setText("first\n" + "x".repeat(80));
-    e.handleInput("\x1b[127u"); repeat(e, 15, 100, "\x1b[127;1:2u");
+    e.handleInput("\x1b[127u"); repeat(e, 13, 100, "\x1b[127;1:2u");
     e.handleInput("\x1b[127;1:3u"); e.handleInput("\x1b[127u");
     repeat(e, 10, 100, "\x1b[127;1:2u"); expect(e.getText()).not.toBe("");
   });
