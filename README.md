@@ -1,6 +1,13 @@
 # Steak Pi
 
-[![Latest release](https://img.shields.io/github/v/release/michael-berardi/steak-pi?label=release)](https://github.com/michael-berardi/steak-pi/releases/latest) [![MIT License](https://img.shields.io/github/license/michael-berardi/steak-pi)](LICENSE) ![Pi 0.87+](https://img.shields.io/badge/Pi-0.87%2B-8A2BE2) ![Node.js 22.19+](https://img.shields.io/badge/node-22.19%2B-339933)
+[![Latest release](https://img.shields.io/github/v/release/michael-berardi/steak-pi?style=flat-square&label=release)](https://github.com/michael-berardi/steak-pi/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Pi 0.87+](https://img.shields.io/badge/Pi-0.87%2B-6d28d9?style=flat-square)](package.json)
+[![Node.js 22.19+](https://img.shields.io/badge/node-22.19%2B-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
+
+**Adaptive subagents, local compaction, and edit checks for the Pi coding agent.**
+
+[Measured](#measured) · [Install](#install) · [First use](#first-use) · [What you get](#what-you-get) · [Local models](#local-models) · [Privacy](#privacy)
 
 Subagents, local compaction and edit verification for the [Pi coding agent](https://pi.dev).
 For developers working through multi-file changes and long terminal sessions:
@@ -9,11 +16,13 @@ keep Pi's editor and tools, add bounded workers, a session plan and a status lin
 Provider-neutral: no model, provider preference or paid route is selected for you.
 Use your own Pi credentials and model selection; configure worker routes separately.
 
-Steak Pi also ships inside [UltraTerm](https://paretocybernetics.com/software/).
+Steak Pi also ships inside UltraTerm.
 
 ## Measured
 
 ParetoBench harness runs on 2026-12-11 (20 small Python tasks, two repeats, hidden deterministic checkers, paired on task and repeat; Steak Pi 0.50.2 on Pi 1.0.4, every harness stock): on a frontier subscription model Steak Pi solved 40/40 at 0.52x the reference harness's cost (95% CI 0.46 to 0.58) and 1.29x its time; on a low-cost API model it solved 40/40 at 0.56x the stock reference harness's cost (0.45 to 0.72) and 0.71x its time (0.60 to 0.83). Small tasks, not a claim about every workload; cost is list price applied to token counts. Its workers, compaction and checks are built for long sessions, which costs time on 10 to 15 second tasks. Per-model tables and full rows are published with ParetoBench. Harness overhead on the scripted fixtures (startup, memory, first-request size) is in [benchmarks/overhead](benchmarks/overhead/README.md).
+
+If Steak Pi cut your Pi token spend or kept multi-file sessions on track, starring the repo helps other developers find it. Rough edges → [open an issue](https://github.com/michael-berardi/steak-pi/issues).
 
 ## Install
 
@@ -144,5 +153,9 @@ npm run verify
 isolated TUI tests (which require tmux and Python 3).
 No runtime npm dependencies beyond Pi peers. See [CONTRIBUTING.md](CONTRIBUTING.md).
 [MIT license](LICENSE).
+
+---
+
+**Works well with** [UltraCompress](https://github.com/michael-berardi/ultracompress) (local compaction) · [UltraPlan](https://github.com/michael-berardi/ultraplan) (phased task files) · [ParetoBench](https://github.com/michael-berardi/paretobench) (harness benchmarks) · [All projects →](https://github.com/michael-berardi)
 
 Part of [Pareto Cybernetics](https://paretocybernetics.com/projects/steak-pi/): free, private, open-source tools for working with AI agents.
