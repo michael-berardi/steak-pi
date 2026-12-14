@@ -173,7 +173,7 @@ export const ultratermSubagentsSchema = Type.Object({
   workspace: Type.Optional(Type.Unsafe<WorkspaceMode>({ ...WorkspaceSchema, description: "auto (default: worktrees for >=2 independent mayEdit tasks in clean git; dirty-checkout stays shared), worktree (forced), or shared." })),
   requireImages: Type.Optional(Type.Boolean({ description: "Require image input (no silent fallback; refused on text-only harnesses)." })),
   constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4_000 }), { maxItems: 64 })),
-  contract: Type.Optional(Type.String({ minLength: 1, maxLength: 8_000 })),
+  contract: Type.Optional(Type.String({ minLength: 1, maxLength: 8_000, description: "Shared run contract. A read-only reviewer's prompt always carries USAP's own review contract (changed-code diff at the pinned commit and both-direction adversarial probes) in addition to this text, so a contract scoped to an evidence bundle cannot remove it." })),
   tasks: Type.Array(TaskSchema, { minItems: 1, maxItems: MAX_TASKS }),
   concurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_CONCURRENCY, description: "Optional max parallel workers." })),
   timeoutMs: Type.Optional(Type.Integer({ minimum: 1_000, maximum: MAX_TIMEOUT_MS, description: "Absolute run budget ms (default 10m, max 8h)." })),

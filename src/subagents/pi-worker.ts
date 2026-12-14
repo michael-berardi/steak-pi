@@ -38,6 +38,7 @@ import { PROCESS_LISTING_GUIDANCE } from "./process-listing-guidance.ts";
 import { providerUsageLimit, reportsSpentPlan } from "./provider-quota.ts";
 import { assertOwnedPath } from "./policy.ts";
 import { readPathPromptLines, readUnderDeclaredRoots } from "./read-paths.ts";
+import { reviewContractLines } from "./review-contract.ts";
 import { finalWorkerReport, workerJournal } from "./coordinator.ts";
 import { assertActiveModelSelector } from "../retired-model-selection.ts";
 import { assertWorkerDependencies, resolveWorkerDependency } from "./dependency-preflight.ts";
@@ -377,6 +378,7 @@ export function buildPiWorkerSystemPrompt(run: RunRecord, task: TaskRecord): str
   const ownership = task.ownedPaths.length > 0
     ? task.ownedPaths.map((value) => `- ${value}`).join("\n")
     : "- No writable paths; this leaf is read-only.";
+  const review = reviewContractLines(task);
 
   return [
     "You are one bounded child under the UltraTerm Subagent Protocol (USAP). The parent is the only orchestrator.",
@@ -422,6 +424,8 @@ export function buildPiWorkerSystemPrompt(run: RunRecord, task: TaskRecord): str
     "Reads are restricted to the run cwd, except native Read may open individual regular files explicitly named in this leaf under ~/.cache/ut-overseer/<job>/, and the read-only artifact roots the parent granted below. Cache directories, unassigned files, and symlink escapes are denied. Writes, when enabled, remain restricted to the owned paths above.",
     ...readPathPromptLines(task.readPaths, "Read-only artifact roots granted by the parent (reads only, never writes):"),
     "",
+    ...review,
+    ...(review.length > 0 ? [""] : []),
     ...workerFinalReportInstructions(),
   ].join("\n");
 }

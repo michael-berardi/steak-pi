@@ -457,6 +457,19 @@ evidence, not a shell grant.
 Editable reviewers and other roles keep explicit shell grants. This is a
 CLI tool-denial policy, not a shell-command filter or separate OS sandbox.
 
+**Mandatory review contract.** USAP assembles its own review contract into every
+read-only reviewer leaf's prompt, whatever the requesting worker wrote in the task
+text or shared contract (`src/subagents/review-contract.ts`). It requires the
+changed-code diff at the pinned commit (staged by the parent as task text or files;
+`git show <pinned>^..<pinned>`, `git diff <base>..<head>`, or the same files from a
+clean read-only worktree) and naming the reviewed revision in the report, and it
+requires adversarial probes of every new or changed validator, parser, regex or
+guard with synthetic inputs in BOTH directions (must-flag and must-not-flag),
+reporting input, expected and actual. A missing diff is reported as
+`missing changed-code diff at the pinned commit`; the reviewer never accepts an
+evidence bundle alone or infers the code. This adds text only: tools, read-only
+permissions and ownership are unchanged.
+
 The CLI runs with safe mode, restricted mode and strict MCP configuration, so
 inherited hooks, skills and plugin bridges cannot create nested agents. Output,
 turns, lifetime and cancellation are bounded. The child is not an OS sandbox;

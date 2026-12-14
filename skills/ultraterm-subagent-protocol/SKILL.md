@@ -209,6 +209,15 @@ and let the reviewer read them. A reviewer needing Bash gets more staged evidenc
 instead. Editable reviewers and other roles keep explicit shell grants; this is
 tool denial, not an OS sandbox.
 
+Every read-only reviewer leaf also gets USAP's own mandatory review contract
+(`src/subagents/review-contract.ts`), independent of what you wrote in the task
+or shared contract: read the changed-code diff at the pinned commit you staged
+(`git show <pinned>^..<pinned>` or a clean read-only worktree) and name the
+reviewed revision; adversarially probe each new or changed validator with
+synthetic inputs in BOTH directions (must flag and must not flag) and report
+input, expected, actual. If the diff is missing the reviewer reports it instead
+of accepting the evidence bundle. Stage that diff yourself before dispatch.
+
 ### Other execution harnesses (`steak-dsh`, `agy`)
 
 - `harness: "steak-dsh"` (or an exact `steak-dsh/<provider>/<model-id>` route)
