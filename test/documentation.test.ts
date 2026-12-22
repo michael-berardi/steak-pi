@@ -14,7 +14,7 @@ describe("getting-started documentation", () => {
     expect(readme).toContain("https://paretocybernetics.com/projects/steak-pi/");
     expect(readme).toContain("Part of [Pareto Cybernetics](https://paretocybernetics.com/projects/steak-pi/)");
     expect(readme).toContain("https://img.shields.io/github/v/release/michael-berardi/steak-pi");
-    expect(readme).toContain("https://img.shields.io/github/license/michael-berardi/steak-pi");
+    expect(readme).toContain("https://img.shields.io/badge/license-MIT-green");
     expect(readme.match(/```sh\n([^\n]+)/)?.[1]).toBe("curl -fsSL https://github.com/michael-berardi/steak-pi/releases/latest/download/install.sh | sh");
     expect(readme).toContain("## Measured");
   });
