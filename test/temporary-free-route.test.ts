@@ -468,7 +468,7 @@ describe("synthetic: bounded generic approved free route", () => {
     expect(transport).toHaveBeenCalledTimes(4);
     rmSync(path); await expect(runtime.resolveModel(virtual, [], { reason: "continuation", thinkingLevel: "high" })).rejects.toThrow(RETURN_TO_NORMAL);
     expect(transport).toHaveBeenCalledTimes(4); // Never dispatched Sol under the virtual worker's unleased namespace.
-  });
+  }, 30_000); // Loads the real model runtime: over the default 5 s on a busy machine.
   it("direct free dispatch lazily verifies metadata and refuses revocation before transport", async () => {
     const { path } = fixture(); const id = "example/direct-worker:free";
     writeFileSync(path, JSON.stringify({ ...config(), model: id })); vi.stubGlobal("fetch", officialFetch(id));

@@ -73,12 +73,13 @@ const allowedTechnicalLine = (path: string, text: string) =>
 
 // Names of the people and organisations Steak Pi was first built for: never in the shipped tool.
 // Matched case-insensitively; the only exemption is the checked distribution-URL allowlist below.
+// The README's sibling-project links and its owner-profile link are publication metadata too.
 // The project's own distribution URLs must name the real GitHub owner so installs, badges,
 // upgrades and vulnerability reports resolve. These are publication metadata like package.json
 // "repository", not routing choices. Only these URL forms in these files are exempt, and each
 // file is checked to still contain a real personal-name hit, so the exemption cannot cover
 // nothing or silently widen.
-const DISTRIBUTION_URL = /(?:https?:\/\/)?(?:github\.com\/michael-berardi\/(?:steak-pi|ultracompress|ultra-inference-optimization)(?![\w-])[^\s)\]"']*|img\.shields\.io\/github\/(?:v\/release|license)\/michael-berardi\/steak-pi(?![\w-])[^\s)\]"']*|api\.github\.com\/repos\/michael-berardi\/steak-pi(?![\w-])[^\s)\]"']*|brew (?:install|upgrade) michael-berardi\/pareto-software-distribution\/steak-pi)/;
+const DISTRIBUTION_URL = /(?:https?:\/\/)?(?:github\.com\/michael-berardi\/(?:steak-pi|ultracompress|ultraplan|paretobench|ultra-inference-optimization)(?![\w-])[^\s)\]"']*|github\.com\/michael-berardi(?=\)|$)|img\.shields\.io\/github\/(?:v\/release|license)\/michael-berardi\/steak-pi(?![\w-])[^\s)\]"']*|api\.github\.com\/repos\/michael-berardi\/steak-pi(?![\w-])[^\s)\]"']*|brew (?:install|upgrade) michael-berardi\/pareto-software-distribution\/steak-pi)/;
 const DISTRIBUTION_FILES = [
   "README.md",
   "CONTRIBUTING.md",

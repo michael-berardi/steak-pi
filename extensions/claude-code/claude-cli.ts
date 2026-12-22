@@ -878,6 +878,47 @@ function removeRepeatedUserReminders(messages: NativeRequestMessage[], prefix: u
   }
 }
 
+/// The content of every tool result in the history, by tool call, exactly as Pi holds it.
+export function canonicalToolResults(frames: readonly NativeFrame[]): Map<string, unknown> {
+  const results = new Map<string, unknown>();
+  for (const frame of frames) {
+    if (frame.type !== "user") continue;
+    for (const block of frame.message.content as Array<Record<string, unknown> | undefined>) {
+      if (block?.type === "tool_result" && typeof block.tool_use_id === "string") results.set(block.tool_use_id, block.content);
+    }
+  }
+  return results;
+}
+
+/// Claude Code drops the line end of a tool output when it attaches its context to it, and it does that
+/// to the newest result only. The next request then carries the same result with its line end, which is
+/// different text, so the copy just written to the cache is never read and the result is written again
+/// on the next step. Put the line end back: only trailing whitespace is ever changed here.
+function restoreToolResultEnds(messages: NativeRequestMessage[], canonical: ReadonlyMap<string, unknown> | undefined): void {
+  if (!canonical?.size) return;
+  const restored = (current: unknown, saved: unknown): string | undefined =>
+    typeof current === "string" && typeof saved === "string" && current !== saved && current.trimEnd() === saved.trimEnd()
+      ? saved
+      : undefined;
+  for (const message of messages) {
+    if (message?.role !== "user" || !Array.isArray(message.content)) continue;
+    for (const block of message.content as Array<Record<string, unknown> | undefined>) {
+      if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
+      const saved = canonical.get(block.tool_use_id);
+      if (typeof block.content === "string") {
+        block.content = restored(block.content, saved) ?? block.content;
+        continue;
+      }
+      if (!Array.isArray(block.content)) continue;
+      const savedBlocks = typeof saved === "string" ? [{ text: saved }] : Array.isArray(saved) ? (saved as Array<Record<string, unknown>>) : [];
+      if (savedBlocks.length !== block.content.length) continue;
+      for (const [index, part] of (block.content as Array<Record<string, unknown> | undefined>).entries()) {
+        if (part?.type === "text") part.text = restored(part.text, savedBlocks[index]?.text) ?? part.text;
+      }
+    }
+  }
+}
+
 function injectNativeSystemMessages(
   messages: NativeRequestMessage[],
   injections: NativeSystemInjection[],
@@ -926,6 +967,7 @@ export function rewriteInitialRequest(
   canonicalContent: unknown[],
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
+  toolResults?: ReadonlyMap<string, unknown>,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
@@ -955,7 +997,10 @@ export function rewriteInitialRequest(
   }
   // Independent of the saved system messages: a replay without them still gets the context
   // re-attached to its newest tool result.
-  if (messages) removeRepeatedUserReminders(messages, prefix);
+  if (messages) {
+    removeRepeatedUserReminders(messages, prefix);
+    restoreToolResultEnds(messages, toolResults);
+  }
 
   if (nativeSystemInjections) {
     messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
@@ -1027,6 +1072,8 @@ export function buildRequestTransform(input: {
   initialSystemMessages?: NativeRequestMessage[];
   nativeSystemInjections?: NativeSystemInjection[];
   canonicalInitialUser: unknown[];
+  /** Tool results as Pi holds them, from `canonicalToolResults`. */
+  toolResults?: ReadonlyMap<string, unknown>;
 }): (body: Buffer) => Buffer {
   return (body) => {
     // A history saved before the context was recorded has no prefix: read it from this request.
@@ -1039,6 +1086,7 @@ export function buildRequestTransform(input: {
             input.canonicalInitialUser,
             input.initialSystemMessages,
             input.nativeSystemInjections,
+            input.toolResults,
           )
         : body;
     return capRequestCacheBreakpoints(shaped);
@@ -1311,6 +1359,7 @@ class ClaudeProcess {
           initialSystemMessages: input.initialSystemMessages as NativeRequestMessage[] | undefined,
           nativeSystemInjections: input.nativeSystemInjections,
           canonicalInitialUser,
+          toolResults: canonicalToolResults(input.frames),
         }),
         input.betas,
         () => this.queue.touch(),

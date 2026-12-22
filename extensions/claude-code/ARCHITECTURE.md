@@ -70,7 +70,8 @@ tool execution. In particular, it:
 - records Claude Code's initial native user and system reminders, then restores
   their stable layout during full-history replay. It removes redundant moving
   reminders and adjusts cache breakpoints so tool rounds do not continually
-  invalidate the prompt-cache prefix;
+  invalidate the prompt-cache prefix, and sends every tool result with the
+  same line end on every request (Claude Code drops it on the newest one);
 - injects supported mid-conversation tool additions and removals at their
   original assistant boundaries and adds the corresponding Anthropic beta
   header; and

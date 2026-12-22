@@ -135,7 +135,9 @@ describe("synthetic: native Terra catalog", () => {
     const augmented = withTerraCatalog(provider);
     expect(augmented.getModels()).toEqual([sol, TERRA_MODEL]);
     expect(augmented.getAllModels!()).toEqual([sol, TERRA_MODEL]);
-    expect(augmented.auth).toBe((provider as typeof augmented).auth);
+    // The provider keeps its own auth; Steak Pi only adds the Codex CLI login beside it.
+    expect(augmented.auth).toMatchObject((provider as typeof augmented).auth as object);
+    expect(Object.keys(augmented.auth ?? {}).sort()).toEqual(["apiKey", "marker"]);
     expect(augmented.streamSimple).toBe((provider as typeof augmented).streamSimple);
     expect(withTerraCatalog(augmented)).toBe(augmented);
     const nativeTerra = { ...TERRA_MODEL, contextWindow: 2_000_000 };
@@ -145,7 +147,8 @@ describe("synthetic: native Terra catalog", () => {
     const provider = { id: "openai-codex", getModels: () => [sol] } as never;
     const registerNativeProvider = vi.fn();
     registerTerraRuntime({ getProvider: () => provider, registerNativeProvider } as never);
-    expect(registerNativeProvider.mock.calls[0][0].getModels()).toContainEqual(TERRA_MODEL);
+    // First the Codex CLI sign-in fallback, then the catalog with the extra model.
+    expect(registerNativeProvider.mock.calls.at(-1)![0].getModels()).toContainEqual(TERRA_MODEL);
     const other = { id: "openrouter", getModels: () => [sol] } as never;
     expect(withTerraCatalog(other)).toBe(other);
   });

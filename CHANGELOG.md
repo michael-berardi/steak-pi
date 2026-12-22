@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.54.4 (2026-12-22)
+
+- **A tool result on the Claude route is written to the prompt cache once, not twice (`extensions/claude-code/claude-cli.ts`).** Claude Code drops the line end of the newest tool output when it attaches its context to it. Steak Pi removed that context again but not the lost line end, so the next request carried different text: the cached copy was never read, and every result that ends in a line break was paid for a second time on the following step. The result now goes out exactly as Pi holds it. In a four-step run with two 60-line files, cache writes fell from 6,800 to 3,400 tokens. Only trailing whitespace is ever restored.
+- **The test suite matches 0.54.2 again (`test/`).** Five tests still described the Codex sign-in and the README links as they were before that release, and one test that loads the real model runtime had too little time on a busy machine.
+
 ## 0.54.3 (2026-12-14)
 
 - Include `package-lock.json` in the release tarball so `steak-pi update` installs cleanly from the immutable release asset.

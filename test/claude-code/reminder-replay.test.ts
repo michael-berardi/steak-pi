@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
-import { buildRequestTransform, rewriteInitialRequest } from "../../extensions/claude-code/claude-cli.ts";
+import { buildRequestTransform, canonicalToolResults, rewriteInitialRequest } from "../../extensions/claude-code/claude-cli.ts";
 
 const memory = "<system-reminder>\nCodebase and user instructions are shown below.\n# MEMORY\n- index entry\n</system-reminder>\n";
 const email = "<system-reminder>\n# userEmail\nThe user's email address is a@b.test.\n</system-reminder>\n";
@@ -147,5 +147,48 @@ describe("request transform without saved metadata", () => {
     const body = request("out-2\n\nplain");
     const transform = buildRequestTransform({ canonicalInitialUser: [{ type: "text", text: "nothing" }] });
     assert.equal(transform(body).toString("utf8"), body.toString("utf8"));
+  });
+});
+
+describe("a tool result keeps its line end from one request to the next", () => {
+  const saved = (content: unknown) =>
+    canonicalToolResults([
+      { type: "user", message: { role: "user", content: canonical } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "bash", input: {} }] } },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content }] } },
+    ]);
+  const last = (sent: unknown, held: unknown, attach = true) => {
+    const transform = buildRequestTransform({ initialUserPrefix: prefix, canonicalInitialUser: canonical, toolResults: saved(held) });
+    const context = `\n\n${memory.trim()}\n\n${email.trim()}\n`;
+    const content = !attach ? sent : typeof sent === "string" ? sent + context : [{ type: "text", text: `${(sent as Block[])[0]!.text}${context}` }];
+    const out = JSON.parse(transform(request(content)).toString("utf8")) as { messages: Message[] };
+    return toolResults(out.messages).at(-1)?.content;
+  };
+
+  // Claude Code sends "one\ntwo" plus its context on the step that made the result, and "one\ntwo\n" on every later one.
+  test("the newest result is sent exactly as the next request will repeat it", () => {
+    for (const held of ["one\ntwo\n", "one\ntwo\n\n", "one\ntwo  \n", "one\ntwo"]) {
+      const first = last(held.trimEnd(), held);
+      const next = last(held, held, false);
+      assert.equal(first, held);
+      assert.deepEqual(first, next);
+    }
+  });
+
+  test("a result sent as a text block is repaired the same way", () => {
+    assert.deepEqual(last([{ type: "text", text: "one\ntwo" }], "one\ntwo\n"), [{ type: "text", text: "one\ntwo\n" }]);
+    assert.deepEqual(last([{ type: "text", text: "one\ntwo" }], [{ type: "text", text: "one\ntwo\n" }]), [{ type: "text", text: "one\ntwo\n" }]);
+  });
+
+  test("text that differs in anything but its end is never replaced", () => {
+    assert.equal(last("one\nTWO", "one\ntwo\n"), "one\nTWO");
+    assert.equal(last(" one\ntwo", "one\ntwo\n"), " one\ntwo");
+    assert.equal(last("one", "one\ntwo\n"), "one");
+  });
+
+  test("a result the history does not hold is left alone", () => {
+    const transform = buildRequestTransform({ initialUserPrefix: prefix, canonicalInitialUser: canonical, toolResults: new Map() });
+    const out = JSON.parse(transform(request(`out-2\n\n${memory}${email}`)).toString("utf8")) as { messages: Message[] };
+    assert.equal(toolResults(out.messages).at(-1)?.content, "out-2");
   });
 });

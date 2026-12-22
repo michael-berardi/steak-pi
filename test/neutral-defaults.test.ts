@@ -3,7 +3,9 @@
 // dispatch fails naming the config key; explicit selectors are still served; the tool starts.
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createRequire, findPackageJSON } from "node:module";
+import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { catalogExtras, catalogStartupProviders } from "../src/catalog-extras.ts";
 import { createAllowlistApproval, createExplicitPaidApproval, findPaidRoute, isAllowlistedPaidRoute, readApprovedPaidRoutes, reviewedPaidRoutes } from "../src/explicit-paid-route.ts";
@@ -66,7 +68,13 @@ describe("shipped defaults are empty", () => {
     expect(configuredWorkerProfiles()[0].model).toBe("steak-pi/preferred-free");
     expect(isRetiredModelSelector("provider-a/any-model")).toBe(false);
     expect(catalogExtras()).toEqual([]);
-    expect(catalogStartupProviders()).toEqual([]);
+    // The one startup provider only adds the user's own Codex CLI login as a way to sign in: no model is added.
+    const startup = catalogStartupProviders();
+    const sdk = findPackageJSON(import.meta.resolve("@earendil-works/pi-coding-agent"))!;
+    const ai = findPackageJSON("@earendil-works/pi-ai", pathToFileURL(sdk))!;
+    const stock = createRequire(sdk)(join(dirname(ai), "dist/providers/openai-codex.js")).openaiCodexProvider();
+    expect(startup.map((provider) => provider.id)).toEqual(["openai-codex"]);
+    expect(startup[0]!.getModels()).toEqual(stock.getModels());
     expect(isHiddenModel({ provider: "provider-b", id: "any-model" })).toBe(false);
     expect(quotaChain()).toEqual([]);
     expect(quotaProviderOf({ provider: "provider-a", id: "model-name" })).toBeUndefined();
@@ -148,8 +156,8 @@ describe("implicit and explicit dispatch with no configuration", () => {
   it("starts the policy extension and registers no catalog extra", () => {
     const registerProvider = vi.fn();
     modelRoutePolicy({ registerProvider, registerVirtualModel: vi.fn(), registerFlag: vi.fn(), on: vi.fn(), getFlag: vi.fn() } as never);
-    // Only the free-tier adapter's own provider composition; no operator catalog extra.
-    expect(registerProvider).toHaveBeenCalledTimes(1);
+    // The free-tier adapter's own provider and the Codex CLI sign-in fallback; no operator catalog extra.
+    expect(registerProvider.mock.calls.map(([provider]) => (provider as { id: string }).id).sort()).toEqual(["openai-codex", "openrouter"]);
   });
 });
 
