@@ -82,6 +82,7 @@ const allowedTechnicalLine = (path: string, text: string) =>
 const DISTRIBUTION_URL = /(?:https?:\/\/)?(?:github\.com\/michael-berardi\/(?:steak-pi|ultracompress|ultraplan|paretobench|ultra-inference-optimization)(?![\w-])[^\s)\]"']*|github\.com\/michael-berardi(?=\)|$)|img\.shields\.io\/github\/(?:v\/release|license)\/michael-berardi\/steak-pi(?![\w-])[^\s)\]"']*|api\.github\.com\/repos\/michael-berardi\/steak-pi(?![\w-])[^\s)\]"']*|brew (?:install|upgrade) michael-berardi\/pareto-software-distribution\/steak-pi)/;
 const DISTRIBUTION_FILES = [
   "README.md",
+  "docs/guide.md",
   "CONTRIBUTING.md",
   "SECURITY.md",
   // PRIVACY.md names the one endpoint the update check calls: this repository's own release record.
@@ -273,10 +274,10 @@ describe("shipped files are provider-neutral", () => {
     for (const sample of ["llama-server", "llama.cpp", "my-model", "owner/repo:quant", "huggingface.co/api/models/x/tree", "https://huggingface.co/${model.repo}/resolve"]) {
       expect(MODEL_FAMILY.test(sample) || HF_REPO_LITERAL.test(sample) || QUANT_FILE.test(sample), sample).toBe(false);
     }
-    const readme = join(root, "README.md");
-    const section = readFileSync(readme, "utf8").split(/^## /m).find((part) => part.startsWith("Local models")) ?? "";
-    expect(section.length, "README keeps its Local models section").toBeGreaterThan(200);
-    expect(section.trim().split("\n").slice(1).filter((line) => line.trim()).length, "the README section stays five lines").toBe(5);
+    const guide = join(root, "docs/guide.md");
+    const section = readFileSync(guide, "utf8").split(/^## /m).find((part) => part.startsWith("Local models")) ?? "";
+    expect(section.length, "the guide keeps its Local models section").toBeGreaterThan(200);
+    expect(section.trim().split("\n").slice(1).filter((line) => line.trim()).length, "the section stays five lines").toBe(5);
     const module = shipped.filter((path) => {
       const rel = relative(root, path);
       return rel.startsWith("src/local/") || rel.startsWith("extensions/local/") || rel === "docs/LOCAL-MODELS.md";
@@ -288,8 +289,8 @@ describe("shipped files are provider-neutral", () => {
     ]);
     // The local module's own tests ship in the repo too: they name no model family, repo or quant either.
     const localTests = readdirSync(join(root, "test")).filter((name) => /^local-.*\.test\.ts$/.test(name)).map((name) => join(root, "test", name));
-    const scanned = [...module, readme];
-    const named = (pattern: RegExp) => hits(scanned, pattern).filter((hit) => hit.path !== "README.md" || section.includes(hit.text)).map(describeHit);
+    const scanned = [...module, guide];
+    const named = (pattern: RegExp) => hits(scanned, pattern).filter((hit) => hit.path !== "docs/guide.md" || section.includes(hit.text)).map(describeHit);
     expect(named(MODEL_FAMILY)).toEqual([]);
     // Fixtures use placeholder repos and file names (owner/x-GGUF); a real model family or id never appears in them.
     expect(hits(localTests, MODEL_FAMILY).map(describeHit)).toEqual([]);

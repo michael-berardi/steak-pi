@@ -9,12 +9,11 @@ const pkg = JSON.parse(read("package.json"));
 const documents = ["README.md", "docs/INSTALL.md", "docs/REFERENCE.md"];
 
 describe("getting-started documentation", () => {
-  it("retains project links, badges and release-first installation", () => {
+  it("retains project links and release-first installation, without badges", () => {
     const readme = read("README.md");
     expect(readme).toContain("https://paretocybernetics.com/projects/steak-pi/");
     expect(readme).toContain("Part of [Pareto Cybernetics](https://paretocybernetics.com/projects/steak-pi/)");
-    expect(readme).toContain("https://img.shields.io/github/v/release/michael-berardi/steak-pi");
-    expect(readme).toContain("https://img.shields.io/badge/license-MIT-green");
+    expect(readme).not.toContain("img.shields.io");
     expect(readme.match(/```sh\n([^\n]+)/)?.[1]).toBe("curl -fsSL https://github.com/michael-berardi/steak-pi/releases/latest/download/install.sh | sh");
     expect(readme).toContain("## Measured");
   });
