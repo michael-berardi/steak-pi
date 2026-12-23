@@ -283,6 +283,8 @@ describe("provider usage-limit wording", () => {
     ["The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.", "usage limit reached"],
     // The Claude Code CLI's own pre-output refusal, in this adapter's fixed wording (J-3759: it matched nothing).
     ["Claude CLI synthetic error: quota limit reached; resets 1pm (America/Buenos_Aires); check Claude usage and retry the same route only after reset; synthetic frame is not a model response or approval", "quota limit reached"],
+    // OpenCode Go's answer once a plan was not renewed: a 403 permission_error that says the plan itself is over.
+    ['opencode-go API error (403): {"type":"permission_error","message":"The OpenCode Go subscription for this API key\'s workspace has ended. An owner or admin can get it back."}', "subscription ended"],
   ])("recognises plan exhaustion in %s", (text, label) => {
     expect(providerUsageLimit(text)).toBe(label);
     expect(isQuotaLaunchFailure(text)).toBe(true);
@@ -305,6 +307,7 @@ describe("provider usage-limit wording", () => {
     "OAuth access token expired; sign in again",
     "spawn ut-provider-accounts ENOENT",
     "401 invalid_api_key",
+    '403: {"type":"permission_error","message":"This API key may not use the subscription models."}',
     "cooling down",
   ])("does not treat %s as a quota cause", (text) => {
     expect(providerUsageLimit(text)).toBeUndefined();

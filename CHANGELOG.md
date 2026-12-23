@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.54.6 (2026-12-22)
+
+- **A subscription that has ended no longer stops the worker chain (`src/subagents/provider-quota.ts`, `src/model-route-policy.ts`).** OpenCode Go answers a plan that was not renewed with a 403 `permission_error`, and permission errors never move a run to the next route. So every run that started on that plan failed there. The answer "the subscription ... has ended" (also "expired" or "lapsed") now counts as a spent plan: the account is held out and the next configured route takes the work. Other permission and sign-in errors still stop the run.
+
 ## 0.54.5 (2026-12-22)
 
 - **One retired or paused model in a harness profile file no longer stops every dispatch (`src/subagents/model-selection.ts`, `src/harness-profiles.ts`).** When a profile file still listed a model that `retiredModelPatterns` refuses, reading the file failed, so each dispatch was refused with that model's message, whatever model it asked for. Such a profile is now left out of the worker profiles and the pickers. Naming it is still refused with the operator's message and never replaced, also when only its model, not its id, is retired. A retired `workerDefault` or `reviewerDefault` is refused when it is used.

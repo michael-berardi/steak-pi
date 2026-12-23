@@ -13,7 +13,7 @@ import { eligibleGoFallback, withOpenCodeGoRouting } from "./opencode-go-routing
 import { assertActiveModelIdentity, isRetiredModelSelector } from "./retired-model-selection.ts";
 import { missingConfigKey, routingConfig, routingConfigOrEmpty, RoutingConfigError, type ExpertReviewConfig, type SubscriptionRouteCheck } from "./routing-config.ts";
 import { DSH_NOT_INSTALLED, dshModelShapeBlock, resolveDshExecutable } from "./subagents/dsh-routes.ts";
-import { hasExplicitZeroPrice, isProvenFreeRoute, type QuotaSnapshot } from "./subagents/provider-quota.ts";
+import { hasExplicitZeroPrice, isProvenFreeRoute, SUBSCRIPTION_ENDED_WORDING, type QuotaSnapshot } from "./subagents/provider-quota.ts";
 import { authHeadersMatch, gatedMeteredStream, googleUltraHeadersMatch, isGoogleUltraRoute, isSubscriptionOrLocalRoute, matchesSubscriptionCheck, subscriptionRouteChecks, SUBSCRIPTION_FIRST_KEY } from "./subscription-first-routing.ts";
 
 type Registry = ExtensionContext["modelRegistry"];
@@ -90,6 +90,7 @@ export const ROUTE_UNAVAILABLE_WORDING = /\b402\b|insufficient[_ ]credits|requir
 /** @deprecated Former name of {@link ROUTE_UNAVAILABLE_WORDING}. */
 export const OPENROUTER_ROUTE_UNAVAILABLE = ROUTE_UNAVAILABLE_WORDING;
 export function eligibleChainFallback(message: string): boolean {
+  if (SUBSCRIPTION_ENDED_WORDING.test(message) && !/abort|cancel/i.test(message)) return true;
   // Auth, permission, region, context and 400-class failures never hop, whatever transient wording they carry.
   // The one 400 that hops is a provider content-filter refusal, named by its error code or type (see content-filter-refusal.ts).
   if (/abort|cancel|auth|permission|region/i.test(message)) return false;

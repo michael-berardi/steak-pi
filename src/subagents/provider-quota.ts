@@ -340,6 +340,10 @@ export async function readProviderQuota(
   return { known: true, providers };
 }
 
+/** The provider's own words that the plan itself is over, not that this request was not allowed: OpenCode Go sends them as a
+ * 403 `permission_error`. Like a spent plan, the next route can serve; a key that was never allowed says something else. */
+export const SUBSCRIPTION_ENDED_WORDING = /\bsubscription\b[^.\n]{0,120}\bhas (?:ended|expired|lapsed)\b/i;
+
 /** A provider's own wording for an exhausted usage plan, as it reaches a worker's failure text. The
  * label is what the router's `limit` report is told. A bare 429 is NOT here: it is a rate limit, and
  * only Go's `GoUsageLimitError` body or Codex's usage-limit wording proves the plan itself is spent. */
@@ -360,6 +364,9 @@ const USAGE_LIMIT_WORDING: ReadonlyArray<readonly [RegExp, string]> = [
   // request no provider endpoint can serve as "No endpoints found" / "0 endpoints out of N requested are
   // available". Either way the next configured tier must take the wave.
   [/\b402\b|insufficient[_ ]credits|requires more credits/i, "gateway credits exhausted"],
+  // The plan was not renewed (OpenCode Go: HTTP 403 "The OpenCode Go subscription ... has ended"): no reset will bring it back,
+  // so the account is held out like a spent one and the next configured tier takes the wave.
+  [SUBSCRIPTION_ENDED_WORDING, "subscription ended"],
   [/no endpoints? (?:found|available)|endpoints? out of \d+ requested are available/i, "gateway has no endpoint for this request"],
 ];
 

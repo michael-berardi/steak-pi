@@ -752,6 +752,11 @@ describe("synthetic: pre-output custom-chain fallback (real provider streams)", 
     ]) {
       expect(eligibleChainFallback(message), message).toBe(true);
     }
+    // A plan that was not renewed is over like a spent one, although the provider calls it a permission error.
+    const ended = '403: {"type":"permission_error","message":"The OpenCode Go subscription for this API key\'s workspace has ended."}';
+    expect(eligibleChainFallback(ended)).toBe(true);
+    expect(eligibleChainFallback(`cancelled after ${ended}`)).toBe(false);
+    expect(eligibleChainFallback('403: {"type":"permission_error","message":"This API key may not use the subscription models."}')).toBe(false);
     // Auth still never hops, whatever credits wording sits beside it.
     expect(eligibleChainFallback("401 auth failed after 402 Insufficient credits")).toBe(false);
     // Same-plan Go retry still refuses the exhaustion signal; only the chain may leave.
