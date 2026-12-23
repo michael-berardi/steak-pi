@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.54.9 (2026-12-23)
+
+- **A command that hangs no longer holds the session for good (`extensions/bash-time-limit.ts`).** Pi's `bash` has no time limit unless the model sets one, so a script waiting for input or a server in the foreground blocked a headless run until it was killed from outside. A command without `timeout` is now stopped after 300 seconds, the model is told so in advance, and the result says how to allow more. `STEAK_PI_BASH_TIMEOUT_S` changes the seconds; `0` switches it off. A `timeout` the model sets is kept as it is.
+
 ## 0.54.8 (2026-12-23)
 
 - **Haiku thinks in headless runs again (`extensions/claude-code/model-catalog.ts`).** The Claude Code adapter's built-in row for Haiku did not say that it can think, so a run without the live model list (`pi -p`) ignored `--thinking` and sent every request with thinking off. The model then wrote its reasoning into the reply, and some of those replies were stopped as a possible copy of model reasoning, which ended the run. The row now says what Claude Code reports, and a test covers every built-in row.

@@ -198,6 +198,7 @@ Keep a rule only when a before/after run on the same tasks shows it helps.
 | `~/.pi/agent/steak-pi.json` → `modelGuidance` | none | Per-model guidance (see below) |
 | `STEAK_PI_MODEL_GUIDANCE=off` | on | Leave per-model guidance out |
 | `STEAK_PI_WRITE_GUARD=off` | on | Allow `write` to replace a file the session has not read |
+| `STEAK_PI_BASH_TIMEOUT_S` | `300` | Seconds after which a `bash` command without its own `timeout` is stopped; `0` means never |
 | `STEAK_PI_WORK_RULES=off` | on | Leave the working rules out of the system prompt (`STEAK_PI_WORK_RULES_TEXT` replaces them) |
 | `STEAK_PI_WORK_RULES_BRIEF=0\|1` | follows the light shape | Short-reasoning line: on while a one-shot run is light, off once tools load; `1` forces it on (`run --lean` sets it), `0` keeps it out |
 | `STEAK_PI_DEFER_TOOLS=off` | on | Expose every tool from the first request (also turns the light one-shot start off) |

@@ -25,7 +25,7 @@ irm https://github.com/michael-berardi/steak-pi/releases/latest/download/install
 The installer adds Node.js and Pi if you do not have them. If you already have Pi 0.87 or newer, you can add Steak Pi to it instead:
 
 ```sh
-pi install git:github.com/michael-berardi/steak-pi@v0.54.8
+pi install git:github.com/michael-berardi/steak-pi@v0.54.9
 ```
 
 [More about installing and removing it](docs/INSTALL.md)
