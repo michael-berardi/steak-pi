@@ -25,7 +25,7 @@ irm https://github.com/michael-berardi/steak-pi/releases/latest/download/install
 The installer adds Node.js and Pi if you do not have them. If you already have Pi 0.87 or newer, you can add Steak Pi to it instead:
 
 ```sh
-pi install git:github.com/michael-berardi/steak-pi@v0.54.7
+pi install git:github.com/michael-berardi/steak-pi@v0.54.8
 ```
 
 [More about installing and removing it](docs/INSTALL.md)
@@ -53,7 +53,7 @@ Sign in with `/login`, choose a model with `/model`, and ask for something small
 
 ## Measured
 
-On 20 small coding tasks, run three times each on Claude Sonnet 5.6, Steak Pi 0.54.7 cost 42% less than Claude Code. Both solved every task. Steak Pi took longer on these tasks.
+On 20 small coding tasks, run three times each on the same model, Steak Pi 0.54.7 cost 42% less than Claude Code. Both solved every task. Steak Pi took longer on these tasks.
 
 Costs are list prices for the tokens used, and the tasks are too small to show how it does on a large project. [All results](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md)
 

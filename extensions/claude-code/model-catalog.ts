@@ -91,6 +91,11 @@ export const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
     resolvedModel: "claude-haiku-5-5",
     displayName: "Haiku",
     description: "Haiku 5.5 with 1M context · Fastest for quick answers",
+    // Without these the row registered as a model that cannot think, and a headless run ignored `--thinking`.
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+    supportsAdaptiveThinking: true,
+    supportsAutoMode: true,
   },
 ];
 

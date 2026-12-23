@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import { resolveCliModel } from "@earendil-works/pi-coding-agent";
 import { test } from "vitest";
 import {
@@ -49,6 +50,15 @@ test("replaces Fable 5.1 with exactly one Fable 5.2 row, in the Opus position", 
   // No Fable 5.1 row, id or alias survives the replacement.
   assert.equal(modelForDiscoveredRoute("claude-fable-5-1"), undefined);
   assert.equal(isClaudeCodeCatalogModel("claude-fable-5-1"), false);
+});
+
+test("every shipped row can think at the level a run asks for", () => {
+  // A headless run (`pi -p --thinking medium`) uses these rows, not the live list. Haiku had no flags and always ran without thinking.
+  for (const model of CLAUDE_CODE_MODELS) {
+    assert.equal(model.reasoning, true, model.id);
+    assert.equal(supportsAdaptiveThinking(model.id), true, model.id);
+    assert.equal(clampThinkingLevel(model, "medium"), "medium", model.id);
+  }
 });
 
 test("the fable alias selects Fable 5.2", () => {

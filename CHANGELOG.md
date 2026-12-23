@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.54.8 (2026-12-23)
+
+- **Haiku thinks in headless runs again (`extensions/claude-code/model-catalog.ts`).** The Claude Code adapter's built-in row for Haiku did not say that it can think, so a run without the live model list (`pi -p`) ignored `--thinking` and sent every request with thinking off. The model then wrote its reasoning into the reply, and some of those replies were stopped as a possible copy of model reasoning, which ended the run. The row now says what Claude Code reports, and a test covers every built-in row.
+
 ## 0.54.7 (2026-12-23)
 
 - **The Claude Code adapter's Opus and Sonnet pins move to version 5.6.** The built-in routes, the model list, the `opus` and `sonnet` short names and the two Claude API routes now use 5.6, registered with a 1M context window and 128,000 output tokens. Update an approval record or `routing.json` entry that names a 5.5 route.
