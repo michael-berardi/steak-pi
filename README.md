@@ -4,6 +4,8 @@ Steak Pi adds helpers, a visible plan and automatic checks to the [Pi coding age
 
 [Website](https://paretocybernetics.com/projects/steak-pi/) · [Reference](docs/REFERENCE.md) · [Releases](https://github.com/michael-berardi/steak-pi/releases) · [Changelog](CHANGELOG.md)
 
+Big jobs tend to go wrong in the same ways: the agent loses the plan, breaks something it did not look at, or stops early and calls it done. Steak Pi keeps the plan on screen, can run your tests after each change, and asks the agent to finish what it started. On 20 small tasks, it also cost 32% less than Claude Code. [See the numbers](#measured)
+
 You keep Pi's editor, your models and your logins. Steak Pi never chooses a model or a paid service for you.
 
 ![The Steak Pi status line in a Pi session](docs/assets/status-wide-dark.png)
