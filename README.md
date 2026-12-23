@@ -8,11 +8,6 @@ Big jobs tend to go wrong in the same ways: the agent loses the plan, breaks som
 
 You keep Pi's editor, your models and your logins. Steak Pi never chooses a model or a paid service for you.
 
-<picture>
-  <source media="(max-width: 700px)" srcset="docs/assets/status-compact-dark.png">
-  <img src="docs/assets/status-wide-dark.png" alt="The Steak Pi status line in a Pi session: folder, model, context used, cache and cost">
-</picture>
-
 ## Install
 
 On macOS and Linux:
