@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertModelRoute, assertSubscriptionRequest, guardProvider, isModelRouteAllowed, selectWorkerModel } from "../src/model-route-policy.ts";
 import { RetiredModelSelectionError } from "../src/retired-model-selection.ts";
-import { loadWorkerProfiles, resolveWorkerSelection } from "../src/subagents/model-selection.ts";
+import { loadWorkerProfiles, resolveWorkerSelection, retiredWorkerProfile } from "../src/subagents/model-selection.ts";
 import { normalizeDispatch } from "../src/subagents/policy.ts";
 import { catalogModels, decodeRequest, readProfiles } from "../extensions/ultraterm-ui.ts";
 import modelRoutePolicy from "../extensions/model-route-policy.ts";
@@ -32,17 +32,23 @@ function fixture(check: (directory: string) => void) {
 function manifest(directory: string, profile: unknown) {
   writeFileSync(join(directory, "steak-pi.json"), JSON.stringify({ id: "steak-pi", schemaVersion: 1, profiles: [profile] }));
 }
+/** The profile is in neither catalog, and naming it says it was retired. */
+function leftOut(directory: string, id: string) {
+  expect(loadWorkerProfiles(directory).map(p => p.id)).not.toContain(`steak-pi/${id}`);
+  expect(readHarnessProfiles(directory, "steak-pi").map(p => p.id)).not.toContain(id);
+  expect(readProfiles(directory).map(p => p.profileId)).not.toContain(`steak-pi/${id}`);
+  expect(retiredWorkerProfile(`steak-pi/${id}`, directory)).toBeInstanceOf(RetiredModelSelectionError);
+}
 const profile = { id: "friendly", name: "Friendly", args: ["--model", SOL_MODEL_ROUTE, "--thinking", "medium"] };
 
 describe("synthetic: GPT-6.0 Sol retirement (2026-10-05)", () => {
   // The fixtures are Steak Pi manifests: never read the harness of the shell running the tests.
   beforeEach(() => { vi.stubEnv("ULTRATERM_HARNESS_ID", "steak-pi"); vi.stubEnv("ULTRATERM_HARNESS", "steak-pi"); });
   afterEach(() => { vi.unstubAllEnvs(); });
-  it.each(aliases)("rejects %s at profile ingestion and child resolution with one named error", alias => {
+  it.each(aliases)("leaves %s out at profile ingestion and refuses it at child resolution with one named error", alias => {
     fixture(directory => {
       manifest(directory, { ...profile, args: ["--model", alias, "--thinking", "medium"] });
-      expect(() => loadWorkerProfiles(directory)).toThrow(RetiredModelSelectionError);
-      expect(() => readProfiles(directory)).toThrow(RetiredModelSelectionError);
+      leftOut(directory, "friendly");
     });
     const r = registry();
     for (const field of ["model", "profile"] as const) {
@@ -51,10 +57,10 @@ describe("synthetic: GPT-6.0 Sol retirement (2026-10-05)", () => {
     }
     expect(r.find).not.toHaveBeenCalled();
   });
-  it.each(["workerDefault", "reviewerDefault"])("rejects retired %s during ingestion and resolution", field => {
+  it.each(["workerDefault", "reviewerDefault"])("loads a profile with a retired %s and refuses the default when it is used", field => {
     fixture(directory => {
       manifest(directory, { ...profile, [field]: { profile: "steak-pi/gpt-6-sol" } });
-      expect(() => loadWorkerProfiles(directory)).toThrow(RetiredModelSelectionError);
+      expect(loadWorkerProfiles(directory).find(p => p.id === "steak-pi/friendly")).toMatchObject({ model: SOL_MODEL_ROUTE, [field]: { profile: "steak-pi/gpt-6-sol" } });
     });
     const profiles = [{ id: SOL_PROFILE, model: SOL_MODEL_ROUTE, [field]: { model: "openai-codex/gpt-6-sol" } }];
     const tasks = [{ label: "leaf", task: "test", role: field === "reviewerDefault" ? "reviewer" as const : "worker" as const }];
@@ -72,8 +78,7 @@ describe("synthetic: GPT-6.0 Sol retirement (2026-10-05)", () => {
   it("rejects retired profile identities even if remapped to 6.1; rejects aliases pointing to 6.0", () => {
     fixture(directory => {
       manifest(directory, { ...profile, id: "gpt-6-sol" });
-      expect(() => loadWorkerProfiles(directory)).toThrow(RetiredModelSelectionError);
-      expect(() => readProfiles(directory)).toThrow(RetiredModelSelectionError);
+      leftOut(directory, "gpt-6-sol");
     });
     const profiles = [{ id: "steak-pi/friendly-sol", model: "openai-codex/gpt-6-sol" }];
     expect(() => resolveWorkerSelection(astra, "medium", { ...input, profile: profiles[0].id }, registry() as never, profiles, "")).toThrow(RetiredModelSelectionError);
@@ -135,19 +140,35 @@ describe("synthetic: GPT-6.0 Sol retirement (2026-10-05)", () => {
       expect(() => handlers.get(hook)!({ model: sol }, { model: sol, modelRegistry })).not.toThrow();
     }
   });
-  it("refuses a retired profile in an otherwise ignorable or merged harness manifest, never a 6.1 one", () => {
+  it("leaves out a retired profile of an otherwise ignorable or merged harness manifest, never a 6.1 one", () => {
     const named = (extra: Record<string, unknown>) => ({ id: "friendly", name: "Friendly", args: ["--model", SOL_MODEL_ROUTE, "--thinking", "medium"], ...extra });
-    for (const entry of [named({ name: "GPT-6.0 Sol" }), named({ name: "GPT 6 Sol (old)" }), named({ id: "gpt-6-0-sol" }), named({ workerDefault: { model: "openai-codex/gpt-6.0-sol" } }), named({ args: ["--model=openai-codex/gpt-6-sol", "--thinking", "medium"] })]) {
+    for (const entry of [named({ name: "GPT-6.0 Sol" }), named({ name: "GPT 6 Sol (old)" }), named({ id: "gpt-6-0-sol" }), named({ args: ["--model=openai-codex/gpt-6-sol", "--thinking", "medium"] })]) {
       fixture(directory => {
         manifest(directory, entry);
-        expect(() => readHarnessProfiles(directory, "steak-pi")).toThrow(RetiredModelSelectionError);
-        expect(() => loadWorkerProfiles(directory)).toThrow(RetiredModelSelectionError);
+        leftOut(directory, entry.id);
       });
     }
     fixture(directory => {
       manifest(directory, named({ id: "gpt-6-1-sol", name: "GPT-6.1 Sol" }));
       expect(readHarnessProfiles(directory, "steak-pi").map(p => p.id)).toContain(SOL_MODEL_ID);
       expect(loadWorkerProfiles(directory).some(p => p.id === "steak-pi/gpt-6-1-sol")).toBe(true);
+    });
+  });
+  it("dispatches to every other profile while one manifest keeps a paused one, and refuses only that one", () => {
+    fixture(directory => {
+      vi.stubEnv("HOME", directory);
+      const harnesses = join(directory, ".config", "ultraterm", "harnesses");
+      mkdirSync(harnesses, { recursive: true });
+      const write = (id: string, profiles: unknown[]) => writeFileSync(join(harnesses, `${id}.json`), JSON.stringify({ id, schemaVersion: 1, profiles }));
+      write("steak-pi", [profile]);
+      // The shape that stopped every dispatch: another harness lists the paused model by provider and bare id.
+      write("other-harness", [{ id: "gpt-6-0-sol", name: "GPT-6.0 Sol", args: ["--provider", "openai-codex", "--model", "gpt-6.0-sol", "--effort", "high"] }]);
+      const result = resolveWorkerSelection(astra, "medium", { ...input, profile: "steak-pi/friendly" }, registry() as never, undefined, "");
+      expect(result.model).toBe(sol);
+      expect(() => resolveWorkerSelection(astra, "medium", { ...input, profile: "other-harness/gpt-6-0-sol" }, registry() as never, undefined, "")).toThrow(RetiredModelSelectionError);
+      // An innocent id in front of a retired route is named as retired too, not as missing.
+      write("steak-pi", [{ ...profile, args: ["--model", "openai-codex/gpt-6-sol", "--thinking", "medium"] }]);
+      expect(() => resolveWorkerSelection(astra, "medium", { ...input, profile: "steak-pi/friendly" }, registry() as never, undefined, "")).toThrow(RetiredModelSelectionError);
     });
   });
 });

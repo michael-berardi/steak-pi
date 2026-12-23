@@ -157,24 +157,22 @@ function nativeManifestError(config: Record<string, any>, builtIn: boolean): str
   return undefined;
 }
 
-/** Operator-retired models are refused wherever a manifest profile names them (id,
- * label, model arguments, worker/reviewer defaults), before any shape skip so a
- * retired route cannot hide in an entry the curated extraction would drop. */
-function assertProfileActive(p: unknown, harness: unknown): void {
-  if (!object(p)) return;
+/** Whether the operator retired or paused what a manifest profile names (id, label or model arguments). Such a
+ * profile is left out of the catalog. It is no error: a manifest may keep one that is to come back, and it must
+ * not take every other profile with it. Selecting the model itself is refused at each request boundary. */
+function isRetiredProfile(p: Record<string, any>, harness: string): boolean {
+  try { assertProfileActive(p, harness); return false; }
+  catch (error) { if (error instanceof RetiredModelSelectionError) return true; throw error; }
+}
+
+function assertProfileActive(p: Record<string, any>, harness: string): void {
   assertActiveModelSelector(p.id);
-  assertActiveModelSelector(typeof p.id === "string" && typeof harness === "string" ? `${harness}/${p.id}` : undefined);
+  assertActiveModelSelector(typeof p.id === "string" ? `${harness}/${p.id}` : undefined);
   assertActiveModelSelector(p.name);
   if (Array.isArray(p.args)) {
     for (const [index, arg] of p.args.entries()) {
       if (arg === "--model") assertActiveModelSelector(p.args[index + 1]);
       if (typeof arg === "string" && arg.startsWith("--model=")) assertActiveModelSelector(arg.slice("--model=".length));
-    }
-  }
-  for (const defaults of [p.workerDefault, p.reviewerDefault]) {
-    if (object(defaults)) {
-      assertActiveModelSelector(defaults.model);
-      assertActiveModelSelector(defaults.profile);
     }
   }
 }
@@ -188,7 +186,6 @@ function parseManifestConfig(raw: Buffer): Record<string, any> {
   if (!object(config) || config.schemaVersion !== HARNESS_SCHEMA_VERSION || !Array.isArray(config.profiles)) {
     throw new HarnessProfileError("Unsupported profile schema");
   }
-  for (const p of config.profiles) assertProfileActive(p, config.id);
   return config;
 }
 
@@ -210,6 +207,7 @@ function curatedProfiles(config: Record<string, any>, harness: string): HarnessP
     // Deliberately refuse tool/system-prompt/extension/launcher overrides: no profile transfer.
     if (!object(p) || !clean(p.id) || !clean(p.name) || !Array.isArray(p.args) || !p.args.every(clean) ||
         Object.keys(p).some(k => !["id", "name", "description", "args", "workerDefault", "reviewerDefault"].includes(k))) continue;
+    if (isRetiredProfile(p, harness)) continue;
     // This flag authorizes the launch, not a transferable tool/prompt override.
     // Recognize it only when it names the same model; execution remains guarded.
     const args: string[] = [], grants: string[] = [];
@@ -253,11 +251,7 @@ function externalCandidate(directory: string, harness: string): Candidate | unde
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat || !stat.isFile() || stat.size > MAX_MANIFEST_BYTES) return undefined;
     return { path, config: parseManifestConfig(readFileSync(path)) };
-  } catch (error) {
-    // Retirement is authoritative: an otherwise ignorable manifest still fails loudly.
-    if (error instanceof RetiredModelSelectionError) throw error;
-    return undefined;
-  }
+  } catch { return undefined; }
 }
 
 /** The effective catalog for the selected harness: the bundled manifest merged

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.54.5 (2026-12-22)
+
+- **One retired or paused model in a harness profile file no longer stops every dispatch (`src/subagents/model-selection.ts`, `src/harness-profiles.ts`).** When a profile file still listed a model that `retiredModelPatterns` refuses, reading the file failed, so each dispatch was refused with that model's message, whatever model it asked for. Such a profile is now left out of the worker profiles and the pickers. Naming it is still refused with the operator's message and never replaced, also when only its model, not its id, is retired. A retired `workerDefault` or `reviewerDefault` is refused when it is used.
+
 ## 0.54.4 (2026-12-22)
 
 - **A tool result on the Claude route is written to the prompt cache once, not twice (`extensions/claude-code/claude-cli.ts`).** Claude Code drops the line end of the newest tool output when it attaches its context to it. Steak Pi removed that context again but not the lost line end, so the next request carried different text: the cached copy was never read, and every result that ends in a line break was paid for a second time on the following step. The result now goes out exactly as Pi holds it. In a four-step run with two 60-line files, cache writes fell from 6,800 to 3,400 tokens. Only trailing whitespace is ever restored.

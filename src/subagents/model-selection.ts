@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { assertActiveModelIdentity, assertActiveModelSelector, isRetiredRoute, retiredRouteError } from "../retired-model-selection.ts";
+import { assertActiveModelIdentity, assertActiveModelSelector, isRetiredRoute, RetiredModelSelectionError, retiredRouteError } from "../retired-model-selection.ts";
 import type { TaskClassRanking } from "../model-route-policy.ts";
 import { NoChainRouteError, assertModelRoute, assertSubscriptionRequest, selectChainedWorkerStep, selectWorkerModel, selectWorkerThinking,
   workerChainFor, type ChainOptions, type WorkerRouteStep } from "../model-route-policy.ts";
@@ -54,12 +54,18 @@ const thinkingLevels = new Set(["off", "minimal", "low", "medium", "high", "xhig
 export const RETIRED_ROUTE = { test: (route: string): boolean => isRetiredRoute(route) };
 
 function selector(value: WorkerSelector, label: string): WorkerSelector {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be a model/profile selector.`);
-  assertActiveModelSelector(value.model);
-  assertActiveModelSelector(value.profile);
-  for (const route of [value.model, value.profile]) {
-    if (typeof route === "string" && isRetiredRoute(route)) throw new Error(`${label}: ${retiredRouteError(route)}`);
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    assertActiveModelSelector(value.model);
+    assertActiveModelSelector(value.profile);
+    for (const route of [value.model, value.profile]) {
+      if (typeof route === "string" && isRetiredRoute(route)) throw new Error(`${label}: ${retiredRouteError(route)}`);
+    }
   }
+  return selectorShape(value, label);
+}
+
+function selectorShape(value: WorkerSelector, label: string): WorkerSelector {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be a model/profile selector.`);
   if (value.model !== undefined && value.profile !== undefined) throw new Error(`${label}: model and profile conflict; specify exactly one.`);
   for (const [key, field] of Object.entries(value)) {
     if (!["model", "profile"].includes(key) || typeof field !== "string" || !field.trim() || field !== field.trim() || field.length > 256) {
@@ -81,8 +87,10 @@ export function loadRoleDefaults(path = routingConfigPath()): RoleDefaults {
     .map(key => [key, selector(config[key], `USAP routing.json ${key}`)]));
 }
 
-/** Read route metadata only. Never execute profile args, commands, or credentials. */
-export function loadWorkerProfiles(directory = join(homedir(), ".config", "ultraterm", "harnesses")): WorkerProfile[] {
+/** Read route metadata only. Never execute profile args, commands, or credentials.
+ * A profile the operator retired or paused is left out, never an error: a manifest may keep one that is to come back,
+ * and it must not stop a dispatch that names another route. Selecting it is still refused ({@link retiredWorkerProfile}). */
+export function loadWorkerProfiles(directory = join(homedir(), ".config", "ultraterm", "harnesses"), onRetired?: (id: string, error: RetiredModelSelectionError) => void): WorkerProfile[] {
   const profiles = new Map(configuredWorkerProfiles().map((profile) => [profile.id, { ...profile }]));
   const retired = new Set(routingConfig().retiredProfiles ?? []);
   let files: string[];
@@ -102,26 +110,20 @@ export function loadWorkerProfiles(directory = join(homedir(), ".config", "ultra
     for (const entry of manifest.profiles) {
       if (manifest.id === "steak-pi" && typeof entry.id === "string" && retired.has(entry.id)) continue;
       if (typeof entry.id !== "string") continue;
-      // Operator-retired models are refused wherever the manifest names them, before any
-      // CLI-only or foreign-harness skip, so a retired route cannot hide there.
-      assertActiveModelSelector(entry.id);
-      assertActiveModelSelector(entry.name);
-      assertActiveModelSelector(`${manifest.id}/${entry.id}`);
-      for (const defaults of [entry.workerDefault, entry.reviewerDefault]) {
-        if (defaults && typeof defaults === "object") {
-          assertActiveModelSelector(defaults.model);
-          assertActiveModelSelector(defaults.profile);
-        }
+      // Checked before any CLI-only or foreign-harness skip, so a retired route cannot hide there.
+      try { assertActiveProfile(manifest.id, entry); }
+      catch (error) {
+        if (!(error instanceof RetiredModelSelectionError)) throw error;
+        // A configured profile of the same id must not stand in for the retired one.
+        profiles.delete(`${manifest.id}/${entry.id}`);
+        onRetired?.(`${manifest.id}/${entry.id}`, error);
+        continue;
       }
       if (!Array.isArray(entry.args)) continue;
-      for (const arg of entry.args) {
-        if (typeof arg === "string" && arg.startsWith("--model=")) assertActiveModelSelector(arg.slice("--model=".length));
-      }
       const modelFlags = entry.args.filter((arg) => arg === "--model");
       if (modelFlags.length === 0) continue; // CLI-only profiles are not native model routes.
       if (modelFlags.length !== 1) throw new Error(`Ambiguous model route in profile ${manifest.id}/${entry.id}.`);
       const model = entry.args[entry.args.indexOf("--model") + 1];
-      assertActiveModelSelector(model);
       if (typeof model !== "string" || !model.includes("/")) {
         if (!piFamily) continue;
         throw new Error(`Profile ${manifest.id}/${entry.id} needs a provider/model route.`);
@@ -135,12 +137,31 @@ export function loadWorkerProfiles(directory = join(homedir(), ".config", "ultra
       profiles.set(id, {
         ...inherited, id, model,
         ...(entry.args.includes("--thinking") ? { thinking: thinkingLevels.has(thinking) ? thinking as Thinking : undefined } : {}),
-        ...(entry.workerDefault !== undefined ? { workerDefault: selector(entry.workerDefault, `${id}.workerDefault`) } : {}),
-        ...(entry.reviewerDefault !== undefined ? { reviewerDefault: selector(entry.reviewerDefault, `${id}.reviewerDefault`) } : {}),
+        // A retired default is refused when it is used, like any other selection.
+        ...(entry.workerDefault !== undefined ? { workerDefault: selectorShape(entry.workerDefault, `${id}.workerDefault`) } : {}),
+        ...(entry.reviewerDefault !== undefined ? { reviewerDefault: selectorShape(entry.reviewerDefault, `${id}.reviewerDefault`) } : {}),
       });
     }
   }
   return [...profiles.values()];
+}
+
+function assertActiveProfile(harness: string, entry: { id?: string; name?: string; args?: string[] }): void {
+  assertActiveModelSelector(entry.id);
+  assertActiveModelSelector(entry.name);
+  assertActiveModelSelector(`${harness}/${entry.id}`);
+  if (!Array.isArray(entry.args)) return;
+  for (const [index, arg] of entry.args.entries()) {
+    if (arg === "--model") assertActiveModelSelector(entry.args[index + 1]);
+    if (typeof arg === "string" && arg.startsWith("--model=")) assertActiveModelSelector(arg.slice("--model=".length));
+  }
+}
+
+/** Why a listed profile cannot be selected, when the operator retired what it names. */
+export function retiredWorkerProfile(id: string, directory?: string): RetiredModelSelectionError | undefined {
+  let found: RetiredModelSelectionError | undefined;
+  loadWorkerProfiles(directory, (listed, error) => { if (listed === id || (!id.includes("/") && listed === `steak-pi/${id}`)) found = error; });
+  return found;
 }
 
 /** The loaded profile ids closest to a missing one, for the not-found message. */
@@ -280,6 +301,8 @@ export function resolveWorkerSelection(
     assertActiveModelSelector(id);
     const matches = profiles.filter((p) => p.id === id || (!id.includes("/") && p.id === `steak-pi/${id}`));
     if (matches.length === 0) {
+      const refused = retiredWorkerProfile(id);
+      if (refused) throw refused;
       const near = nearestProfileIds(id, profiles.map((p) => p.id));
       throw new Error(`USAP profile ${id} is unavailable: not found in the loaded worker profiles${near.length > 0 ? ` (nearest available ids: ${near.join(", ")})` : " (none are loaded)"}; use its harness/profile identity.`);
     }

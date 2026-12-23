@@ -93,6 +93,8 @@ JavaScript sources, case-insensitive unless noted. Unknown keys are ignored
   // Retired selectors and identities, refused with RetiredModelSelectionError and
   // the message ({route} is replaced). selectorsOnly: refuse only where the route is
   // named as a dispatch or role-default selection, never in a catalog or identity.
+  // A harness profile that names a retired model is left out of the worker profiles and the
+  // pickers; the other profiles of that file stay usable.
   "retiredModelPatterns": [
     { "pattern": "(?:^|/)old-model(?:$|[-:/])", "message": "{route} was retired; select provider-a/model-name explicitly." }
   ],
