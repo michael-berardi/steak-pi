@@ -4,7 +4,7 @@ Steak Pi adds helpers, a visible plan and automatic checks to the [Pi coding age
 
 [Website](https://paretocybernetics.com/projects/steak-pi/) · [Reference](docs/REFERENCE.md) · [Releases](https://github.com/michael-berardi/steak-pi/releases) · [Changelog](CHANGELOG.md)
 
-Big jobs tend to go wrong in the same ways: the agent loses the plan, breaks something it did not look at, or stops early and calls it done. Steak Pi keeps the plan on screen, can run your tests after each change, and asks the agent to finish what it started. On 20 small tasks, it also cost 32% less than Claude Code. [See the numbers](#measured)
+Big jobs tend to go wrong in the same ways: the agent loses the plan, breaks something it did not look at, or stops early and calls it done. Steak Pi keeps the plan on screen, can run your tests after each change, and asks the agent to finish what it started. On 20 small tasks, it also cost 42% less than Claude Code. [See the numbers](#measured)
 
 You keep Pi's editor, your models and your logins. Steak Pi never chooses a model or a paid service for you.
 
@@ -53,7 +53,7 @@ Sign in with `/login`, choose a model with `/model`, and ask for something small
 
 ## Measured
 
-On 20 small coding tasks, run three times each on the same model, Steak Pi 0.54.4 cost 32% less than Claude Code. Both solved every task. Steak Pi took longer on these tasks.
+On 20 small coding tasks, run three times each on Claude Sonnet 5.6, Steak Pi 0.54.7 cost 42% less than Claude Code. Both solved every task. Steak Pi took longer on these tasks.
 
 Costs are list prices for the tokens used, and the tasks are too small to show how it does on a large project. [All results](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md)
 
