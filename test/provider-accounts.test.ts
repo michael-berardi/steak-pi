@@ -43,7 +43,7 @@ describe("credential-free account contract", () => {
 });
 
 describe("automatic-only official review fallback", () => {
-  const run = () => ({ model: "claude-code/claude-opus-5-5", selection: { automaticReview: true, reviewRequiresImages: false }, tasks: [{ role: "reviewer" }] }) as RunRecord;
+  const run = () => ({ model: "claude-code/claude-opus-5-6", selection: { automaticReview: true, reviewRequiresImages: false }, tasks: [{ role: "reviewer" }] }) as RunRecord;
   const result = () => ({ state: "failed" as const, turns: 0, output: "", usage: emptyUsage(), reviewFallbackReason: "quota" as const });
   it("accepts only trusted pre-output quota/auth classification", () => {
     expect(canFallbackReview(run(), result(), new AbortController().signal)).toBe(true);
@@ -51,7 +51,7 @@ describe("automatic-only official review fallback", () => {
     expect(canFallbackReview(run(), { ...result(), reviewFallbackReason: undefined, error: "quota exceeded" }, new AbortController().signal)).toBe(false);
     const task = {} as TaskRecord;
     recordReviewFallback(task, "quota");
-    expect(task.reviewFallback).toEqual({ from: "claude-code/claude-opus-5-5", to: "openai-codex/gpt-6.1-terra", reason: "quota" });
+    expect(task.reviewFallback).toEqual({ from: "claude-code/claude-opus-5-6", to: "openai-codex/gpt-6.1-terra", reason: "quota" });
   });
   it.each([{ mayEdit: true }, { allowBash: true }, { ownedPaths: ["src/[slug].astro"] }])("never falls back a privileged reviewer after quota/auth: %j", (permissions) => {
     const privileged = run(); Object.assign(privileged.tasks[0], permissions);
@@ -82,9 +82,9 @@ describe("real default-runner automatic fallback wiring (offline)", () => {
   const model = { provider: "openai-codex", id: "gpt-6.1-terra", api: "openai-codex-responses", baseUrl: "https://chatgpt.com/backend-api", input: ["text"] } as any;
   /** An implicit Opus review whose Claude child fails before output on a weekly-limit message. */
   function quotaFixture(permissions: { allowBash?: boolean } = {}) {
-    const run = normalizeDispatch({ goal: "review", tasks: [{ label: "review", role: "reviewer", task: "inspect only", ...permissions }] }, process.cwd(), "claude-code/claude-opus-5-5", "xhigh", 0, () => "run-review-fixture");
+    const run = normalizeDispatch({ goal: "review", tasks: [{ label: "review", role: "reviewer", task: "inspect only", ...permissions }] }, process.cwd(), "claude-code/claude-opus-5-6", "xhigh", 0, () => "run-review-fixture");
     run.harness = "claude-code";
-    run.selection = { provider: "claude-code", modelId: "claude-opus-5-5", source: "override", harness: "claude-code", images: true, tools: true, automaticReview: true, reviewRequiresImages: false };
+    run.selection = { provider: "claude-code", modelId: "claude-opus-5-6", source: "override", harness: "claude-code", images: true, tools: true, automaticReview: true, reviewRequiresImages: false };
     const task = run.tasks[0];
     const relay = new RelayBroker(); relay.createRun(run.id, ["parent", task.id]);
     const runtimes = new Map([[`${run.id}:review-fallback`, { model, thinkingLevel: "high" as const }]]);
@@ -115,7 +115,7 @@ describe("real default-runner automatic fallback wiring (offline)", () => {
     expect(accountCommand).not.toHaveBeenCalled();
     expect(task.reviewFallback).toBeUndefined();
     expect(task.allowBash).toBe(true);
-    expect(run.model).toBe("claude-code/claude-opus-5-5");
+    expect(run.model).toBe("claude-code/claude-opus-5-6");
   });
   it.each([false, true])("records actual Terra fallback completion or failure (failure=%s)", async failure => {
     const { run, task, relay, runtimes, spawn } = quotaFixture();
@@ -134,7 +134,7 @@ describe("real default-runner automatic fallback wiring (offline)", () => {
     expect(result.state).toBe(failure ? "failed" : "done");
     expect(task.reviewFallback?.to).toBe("openai-codex/gpt-6.1-terra");
     expect(task.allowBash).toBe(false);
-    expect(run.model).toBe("claude-code/claude-opus-5-5");
+    expect(run.model).toBe("claude-code/claude-opus-5-6");
     task.state = result.state;
     expect(reviewFallbackReceipt(run, "/fixture")).toBe(failure ? "" : `GPT-6.1 Terra fallback review: USAP ${run.id} receipt=/fixture/${run.id}.json report=${task.id}`);
   });

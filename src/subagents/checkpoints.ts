@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { isClaudeAccountId } from "./claude-account.ts";
 import { ownPidStart, pidIdentityStatus } from "./machine-slots.ts";
-import { claudeCodeModelOf } from "./model-selection.ts";
+import { claudeCodeRouteModel } from "./model-selection.ts";
 import { removeClaudeWorkerSession } from "./claude-session.ts";
 import { MAX_ACTIVE_RUNS, MAX_RETAINED_TERMINAL_RUNS, MAX_TASKS, OUTPUT_LIMIT, TURN_BUDGET_ERROR, type RunRecord } from "./types.ts";
 
@@ -351,8 +351,8 @@ export class CheckpointStore {
           const run = checkpoint.run;
           if (checkpoint.version !== 1 || !run || !ID.test(run.id) || `${run.id}.json` !== file || !Array.isArray(run.tasks) || run.tasks.length < 1 || run.tasks.length > MAX_TASKS || typeof run.cwd !== "string" || typeof run.model !== "string") throw new Error("Invalid checkpoint shape");
           if (run.tasks.some((task) => !object(task) || !validQueue(task.launchQueue) || !validQueue(task.lastLaunchQueue))) throw new Error("Invalid checkpoint queue metadata");
-          if (run.claudeAccount !== undefined && (run.harness !== "claude-code" || claudeCodeModelOf(run.model) === undefined || !isClaudeAccountId(run.claudeAccount))) throw new Error("Invalid checkpoint Claude account");
-          if (run.tasks.some((task) => !validSubscriptionReceipt(task.subscriptionReceipt) || (task.subscriptionReceipt !== undefined && (run.harness !== "claude-code" || claudeCodeModelOf(run.model) === undefined || task.subscriptionReceipt.account !== run.claudeAccount)))) throw new Error("Invalid checkpoint Claude subscription receipt");
+          if (run.claudeAccount !== undefined && (run.harness !== "claude-code" || claudeCodeRouteModel(run.model) === undefined || !isClaudeAccountId(run.claudeAccount))) throw new Error("Invalid checkpoint Claude account");
+          if (run.tasks.some((task) => !validSubscriptionReceipt(task.subscriptionReceipt) || (task.subscriptionReceipt !== undefined && (run.harness !== "claude-code" || claudeCodeRouteModel(run.model) === undefined || task.subscriptionReceipt.account !== run.claudeAccount)))) throw new Error("Invalid checkpoint Claude subscription receipt");
           if (this.ownerSessionId && ((run.ownerSessionId && run.ownerSessionId !== this.ownerSessionId)
             || (!run.ownerSessionId && !this.allowLegacy)
             || (run.ownerSessionFile && canonicalSessionFile(run.ownerSessionFile) !== this.ownerSessionFile))) throw new Error("Foreign-session checkpoint");

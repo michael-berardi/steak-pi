@@ -11,13 +11,13 @@ import type { DispatchInput, ModelSelection, SubagentTaskInput } from "./types.t
 import { CLAUDE_CODE_EFFORTS, missingConfigKey, routingConfig, RoutingConfigError, type ClaudeCodeEffort } from "../routing-config.ts";
 export { CLAUDE_CODE_EFFORTS, type ClaudeCodeEffort };
 
-/** Exact spellings pinned by the candidate manifest (docs/opus-5-5.models.json):
- * model ids `claude-sonnet-5-5` and `claude-opus-5-5`. The `claude-code`
+/** Exact spellings of the current Claude Code pins: model ids `claude-sonnet-5-6`
+ * and `claude-opus-5-6`. The `claude-code`
  * provider namespace is deliberately NOT `anthropic/…`: that Pi registry route
  * would imply API-key billing, which this harness never touches (CLI OAuth
  * existing auth only, with API-key/billing override env stripped at spawn). */
-export const CLAUDE_CODE_OPUS_MODEL = "claude-opus-5-5" as const;
-export const CLAUDE_CODE_SONNET_MODEL = "claude-sonnet-5-5" as const;
+export const CLAUDE_CODE_OPUS_MODEL = "claude-opus-5-6" as const;
+export const CLAUDE_CODE_SONNET_MODEL = "claude-sonnet-5-6" as const;
 /** Haiku is an explicit subscription route like Sonnet and Opus (the operator's standing worker
  * chain includes it as a worker tier), with the same effort, account, quota and image rules.
  * It is still never a default: only an operator-configured tier or an exact name selects it. */

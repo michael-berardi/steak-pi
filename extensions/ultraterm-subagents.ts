@@ -25,7 +25,7 @@ import { budgetFloorNote, normalizeDispatch, SubagentPolicyError } from "../src/
 import { clampResumeBudget } from "../src/subagents/local-budget.ts";
 import { assertKnownClaudeAccount, resolveClaudeAccount } from "../src/subagents/claude-account.ts";
 import { assertActiveModelSelector } from "../src/retired-model-selection.ts";
-import { loadWorkerProfiles, resolveWorkerSelection, resolveClaudeCodeSelection, assertClaudeCodeImageAdmission, admitClaudeCodeRoute, claudeCodeModelName, claudeCodeRouteModel, claudeCodeRouteOfProfile, claudeFallbackTier, defaultClaudeCodeRoute, isClaudeCodeEffort, resolveClaudeCodeEffortDetail, CLAUDE_CODE_EFFORTS, CLAUDE_CODE_ROUTES, type ClaudeFallbackTier, type ResolvedClaudeCodeEffort, type WorkerProfile } from "../src/subagents/model-selection.ts";
+import { loadWorkerProfiles, resolveWorkerSelection, resolveClaudeCodeSelection, assertClaudeCodeImageAdmission, admitClaudeCodeRoute, claudeCodeModelName, claudeCodeRouteModel, claudeCodeRouteOfProfile, claudeFallbackTier, defaultClaudeCodeRoute, isClaudeCodeEffort, resolveClaudeCodeEffortDetail, CLAUDE_CODE_EFFORTS, CLAUDE_CODE_ROUTES, claudeCodeRouteRefusal, type ClaudeFallbackTier, type ResolvedClaudeCodeEffort, type WorkerProfile } from "../src/subagents/model-selection.ts";
 import { admitClaudeApiRoute, claudeApiConcurrency, claudeApiModelOf, CLAUDE_API_ROUTES, formatClaudeApiReceipt, isClaudeApiRoute, resolveClaudeApiSelection, stampClaudeApiRun } from "../src/subagents/claude-api-route.ts";
 import { isProviderRetired } from "../src/model-retirement.ts";
 import { AUTOMATIC_CHAIN_APPROVAL, NoChainRouteError, defaultWorkerChain, dshStepBlockReason, isAdmittedFreeStep, isDefaultChainExhausted, onlyWhenSkipReason, type ChainOptions, type TaskClassStep, type TaskClassWalk, type WorkerRouteStep } from "../src/model-route-policy.ts";
@@ -3611,6 +3611,12 @@ export function createUltratermSubagentsExtension(
           // The explicit API route resumes only on itself, after the operator approval,
           // settings contract and the leaf's remaining budget are admitted again.
           const resumeApi = claudeResume && isClaudeApiRoute(snapshot.model);
+          // A saved run whose Claude model is no longer served is refused by name, never moved to another one.
+          if (claudeResume && !resumeApi && claudeAdmittedModel(snapshot.model) === undefined) {
+            throw new Error(`Resume refused: ${snapshot.model.startsWith("claude-code-api/")
+              ? `${snapshot.model} is not a current Claude API route (${CLAUDE_API_ROUTES.join(" or ")}); no run was started.`
+              : claudeCodeRouteRefusal(snapshot.model)}`);
+          }
           const resumeSelection: ModelSelection = resolved ? resolved.selection
             : dshResume && dshResolvedModel ? { provider: dshResolvedModel.provider, modelId: dshResolvedModel.id, source: "override" as const, harness: "steak-dsh" as const, images: false, tools: true }
             : resumeApi ? resolveClaudeApiSelection(claudeApiModelOf(snapshot.model)!)

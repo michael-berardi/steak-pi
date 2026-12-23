@@ -175,7 +175,7 @@ for await (const line of input) {
         request_id: frame.request_id,
         response: {
           models: [
-            {value: "default", resolvedModel: "claude-opus-5-5[1m]", displayName: "Default", description: "Opus with 1M context"},
+            {value: "default", resolvedModel: "claude-opus-5-6[1m]", displayName: "Default", description: "Opus with 1M context"},
             {value: "sonnet", resolvedModel: "claude-sonnet-5", displayName: "Sonnet", description: "Efficient", supportsAdaptiveThinking: true}
           ]
         }

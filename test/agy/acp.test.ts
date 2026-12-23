@@ -127,7 +127,7 @@ describe("an ACP turn", () => {
     expect(entries().filter((e) => e.event === "config").map((e) => [e.configId, e.value])).toContainEqual(["model", "gemini-x-low"]);
   });
   it("maps a listed effort variant (claude-y-high) to the session's base model plus its effort (2026-12-11)", async () => {
-    expect(acpModelSelection("claude-opus-5-5-high", ["gemini-4-neon", "claude-opus-5-5"])).toEqual({ model: "claude-opus-5-5", effort: "high" });
+    expect(acpModelSelection("claude-opus-5-6-high", ["gemini-4-neon", "claude-opus-5-6"])).toEqual({ model: "claude-opus-5-6", effort: "high" });
     expect(acpModelSelection("gemini-4-neon", ["gemini-4-neon"])).toEqual({ model: "gemini-4-neon" });
     expect(acpModelSelection("nope-high", ["gemini-4-neon"])).toBeUndefined();
     const m = model(); m.id = "claude-y-high";

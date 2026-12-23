@@ -13,8 +13,8 @@ const fixtures: ApiFixture[] = [];
 const fresh = () => { const fixture = apiFixture(); fixtures.push(fixture); return fixture; };
 afterEach(() => { while (fixtures.length) fixtures.pop()!.cleanup(); });
 
-const SONNET = "claude-code-api/claude-sonnet-5-5";
-const OPUS = "claude-code-api/claude-opus-5-5";
+const SONNET = "claude-code-api/claude-sonnet-5-6";
+const OPUS = "claude-code-api/claude-opus-5-6";
 
 function failure(run: () => unknown): ClaudeApiAdmissionError {
   try { run(); } catch (error) { expect(error).toBeInstanceOf(ClaudeApiAdmissionError); return error as ClaudeApiAdmissionError; }
@@ -24,18 +24,18 @@ function failure(run: () => unknown): ClaudeApiAdmissionError {
 describe("claude API route identity", () => {
   it("is an exact, distinct namespace that the subscription helpers never resolve", () => {
     expect(CLAUDE_API_ROUTES).toEqual([SONNET, OPUS]);
-    expect(claudeApiModelOf(SONNET)).toBe("claude-sonnet-5-5");
-    expect(claudeApiModelOf(OPUS)).toBe("claude-opus-5-5");
+    expect(claudeApiModelOf(SONNET)).toBe("claude-sonnet-5-6");
+    expect(claudeApiModelOf(OPUS)).toBe("claude-opus-5-6");
     for (const route of CLAUDE_CODE_ROUTES) {
       expect(claudeApiModelOf(route)).toBeUndefined();
       expect(isClaudeApiRoute(route)).toBe(false);
     }
     for (const route of CLAUDE_API_ROUTES) expect(claudeCodeModelOf(route)).toBeUndefined();
-    expect(anyClaudeRouteModelOf(SONNET)).toBe("claude-sonnet-5-5");
-    expect(anyClaudeRouteModelOf(CLAUDE_CODE_OPUS_ROUTE)).toBe("claude-opus-5-5");
+    expect(anyClaudeRouteModelOf(SONNET)).toBe("claude-sonnet-5-6");
+    expect(anyClaudeRouteModelOf(CLAUDE_CODE_OPUS_ROUTE)).toBe("claude-opus-5-6");
   });
 
-  it.each([`${SONNET}/`, ` ${SONNET}`, SONNET.toUpperCase(), "claude-code-api/claude-sonnet-5-5-other", "claude-code-api", "claude-api/claude-sonnet-5-5", "anthropic/claude-sonnet-5-5", "", undefined])(
+  it.each([`${SONNET}/`, ` ${SONNET}`, SONNET.toUpperCase(), "claude-code-api/claude-sonnet-5-6-other", "claude-code-api", "claude-api/claude-sonnet-5-6", "anthropic/claude-sonnet-5-6", "", undefined])(
     "never fuzzy-matches %j", (route) => {
       expect(claudeApiModelOf(route as string | undefined)).toBeUndefined();
       expect(failure(() => admitClaudeApiRoute({ route: route as string | undefined, taskCount: 1 }, fresh().options)).code).toBe("route-not-api");
@@ -47,7 +47,7 @@ describe("claude API route identity", () => {
   });
 
   it("selection is an explicit override on the claude-code harness with no image capability", () => {
-    expect(resolveClaudeApiSelection("claude-sonnet-5-5")).toEqual({ provider: "claude-code-api", modelId: "claude-sonnet-5-5", source: "override", harness: "claude-code", images: false, tools: true });
+    expect(resolveClaudeApiSelection("claude-sonnet-5-6")).toEqual({ provider: "claude-code-api", modelId: "claude-sonnet-5-6", source: "override", harness: "claude-code", images: false, tools: true });
   });
 });
 
@@ -60,7 +60,7 @@ describe("approval record contract", () => {
     expect(config.approvalId).toMatch(/^[0-9a-f]{12}$/);
     expect(config.settingsDigest).toMatch(/^[0-9a-f]{12}$/);
     const admission = admitClaudeApiRoute({ route: SONNET, taskCount: 1 }, f.options);
-    expect(admission).toMatchObject({ route: SONNET, model: "claude-sonnet-5-5", leafBudgetUsd: 1, leafCapUsd: 1, runCapUsd: 2, priorSpendUsd: 0 });
+    expect(admission).toMatchObject({ route: SONNET, model: "claude-sonnet-5-6", leafBudgetUsd: 1, leafCapUsd: 1, runCapUsd: 2, priorSpendUsd: 0 });
   });
 
   it("resolves the path from the environment variable and refuses a relative one", () => {
@@ -102,7 +102,7 @@ describe("approval record contract", () => {
     ["unknown top-level key", { apiKey: "x" }, /unsupported key/],
     ["wrong version", { version: 2 }, /version must be 1/],
     ["no routes", { routes: [] }, /routes must list/],
-    ["unknown route", { routes: ["claude-code/claude-sonnet-5-5"] }, /routes must list/],
+    ["unknown route", { routes: ["claude-code/claude-sonnet-5-6"] }, /routes must list/],
     ["duplicate route", { routes: [SONNET, SONNET] }, /routes must list/],
     ["missing roles", { roles: undefined }, /roles must list/],
     ["empty roles", { roles: [] }, /roles must list/],
@@ -144,7 +144,7 @@ describe("approval record contract", () => {
     expect(admitClaudeApiRoute({ route: SONNET, taskCount: 1 }, f.options).route).toBe(SONNET);
     f.writeConfig({ routes: [OPUS] });
     expect(failure(() => admitClaudeApiRoute({ route: SONNET, taskCount: 1 }, f.options)).code).toBe("route-not-approved");
-    expect(admitClaudeApiRoute({ route: OPUS, taskCount: 1 }, f.options).model).toBe("claude-opus-5-5");
+    expect(admitClaudeApiRoute({ route: OPUS, taskCount: 1 }, f.options).model).toBe("claude-opus-5-6");
     expect(failure(() => admitClaudeApiRoute({ route: OPUS, taskCount: 1 }, { ...f.options, now: () => NOW + 30 * 86_400_000 })).code).toBe("approval-expired");
   });
 
@@ -307,11 +307,11 @@ describe("CLI-reported authentication and receipts", () => {
   it("builds a bounded receipt that drops anything identifier-unsafe", () => {
     const f = fresh();
     const admission = admitClaudeApiRoute({ route: SONNET, taskCount: 1 }, f.options);
-    const receipt = claudeApiReceipt({ admission, sessionId: "11111111-2222-4333-8444-555555555555", servedModels: ["claude-sonnet-5-5", "claude-sonnet-5-5", `bad ${CANARY_KEY}`, "x".repeat(200)],
+    const receipt = claudeApiReceipt({ admission, sessionId: "11111111-2222-4333-8444-555555555555", servedModels: ["claude-sonnet-5-6", "claude-sonnet-5-6", `bad ${CANARY_KEY}`, "x".repeat(200)],
       cliVersion: "2.1.296 (Claude Code) secret", preflight: true, init: true, spentUsd: 0.123456789 });
     expect(receipt.approval).toEqual({ id: admission.approval.id, task: "sonnet-usap-api-test", approvedBy: "operator", source: "phase-A brief", roles: ["scout", "worker", "reviewer"], expiresAt: "2026-10-20T00:00:00Z" });
-    expect(receipt).toMatchObject({ kind: "claude-code-api", route: SONNET, model: "claude-sonnet-5-5", auth: { method: "api_key_helper", provider: "firstParty", keySource: "apiKeyHelper" },
-      attested: { preflight: true, init: true }, servedModels: ["claude-sonnet-5-5"], budget: { leafCapUsd: 1, runCapUsd: 2, priorSpendUsd: 0, spentUsd: 0.123457 } });
+    expect(receipt).toMatchObject({ kind: "claude-code-api", route: SONNET, model: "claude-sonnet-5-6", auth: { method: "api_key_helper", provider: "firstParty", keySource: "apiKeyHelper" },
+      attested: { preflight: true, init: true }, servedModels: ["claude-sonnet-5-6"], budget: { leafCapUsd: 1, runCapUsd: 2, priorSpendUsd: 0, spentUsd: 0.123457 } });
     expect(receipt.cliVersion).toBeUndefined();
     const text = JSON.stringify(receipt) + formatClaudeApiReceipt(receipt);
     for (const canary of [CANARY_KEY, CANARY_WORKSPACE, f.helperPath, f.settingsPath, f.configPath]) expect(text).not.toContain(canary);

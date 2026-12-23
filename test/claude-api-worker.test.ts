@@ -14,8 +14,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const SONNET = "claude-code-api/claude-sonnet-5-5";
-const OPUS = "claude-code-api/claude-opus-5-5";
+const SONNET = "claude-code-api/claude-sonnet-5-6";
+const OPUS = "claude-code-api/claude-opus-5-6";
 const SESSION = "11111111-2222-4333-8444-555555555555";
 const GOOD_STATUS = { loggedIn: true, authMethod: "api_key_helper", apiProvider: "firstParty", apiKeySource: "apiKeyHelper" };
 
@@ -59,12 +59,12 @@ class FakeProcess implements ClaudeSpawnHandle {
 }
 
 const frame = (value: unknown) => `${JSON.stringify(value)}\n`;
-const init = (extra: Record<string, unknown> = {}, model = "claude-sonnet-5-5") =>
+const init = (extra: Record<string, unknown> = {}, model = "claude-sonnet-5-6") =>
   frame({ type: "system", subtype: "init", model, apiKeySource: "apiKeyHelper", claude_code_version: "2.1.296", session_id: SESSION, ...extra });
 let messageNo = 0;
-const assistant = (text: string, model = "claude-sonnet-5-5", extra: Record<string, unknown> = {}) =>
+const assistant = (text: string, model = "claude-sonnet-5-6", extra: Record<string, unknown> = {}) =>
   frame({ type: "assistant", message: { id: `api-msg-${++messageNo}`, model, content: [{ type: "text", text }], usage: { input_tokens: 10, output_tokens: 5 } }, ...extra });
-const success = (text: string, cost = 0.07, model = "claude-sonnet-5-5") =>
+const success = (text: string, cost = 0.07, model = "claude-sonnet-5-6") =>
   frame({ type: "result", subtype: "success", is_error: false, result: text, usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: cost, num_turns: 1, modelUsage: { [model]: {} } });
 
 interface Call { command: string; args: string[]; env: NodeJS.ProcessEnv; cwd: string; child: FakeProcess }
@@ -81,23 +81,23 @@ const ok = (child: FakeProcess, text = "done") => { child.stdout(init()); child.
 
 describe("API argv and environment", () => {
   it("is the subscription argv behind --bare with the approved settings path and a session budget", () => {
-    const subscription = claudeWorkerArgs(8, { role: "scout" }, undefined, "claude-sonnet-5-5", { id: SESSION, resume: false });
-    const api = claudeApiWorkerArgs(8, { role: "scout" }, undefined, "claude-sonnet-5-5", { id: SESSION, resume: false }, { settingsPath: "/approved/settings.json", maxBudgetUsd: 0.5 });
+    const subscription = claudeWorkerArgs(8, { role: "scout" }, undefined, "claude-sonnet-5-6", { id: SESSION, resume: false });
+    const api = claudeApiWorkerArgs(8, { role: "scout" }, undefined, "claude-sonnet-5-6", { id: SESSION, resume: false }, { settingsPath: "/approved/settings.json", maxBudgetUsd: 0.5 });
     expect(api[0]).toBe("--bare");
     expect(api.slice(1, 1 + subscription.length)).toEqual(subscription);
     expect(api.slice(1 + subscription.length)).toEqual(["--settings", "/approved/settings.json", "--max-budget-usd", "0.5"]);
-    expect(api).toContain("--model"); expect(api[api.indexOf("--model") + 1]).toBe("claude-sonnet-5-5");
+    expect(api).toContain("--model"); expect(api[api.indexOf("--model") + 1]).toBe("claude-sonnet-5-6");
     expect(api[api.indexOf("--tools") + 1]).toBe("Read,Grep,Glob");
     expect(api[api.indexOf("--permission-mode") + 1]).toBe("dontAsk");
   });
 
   it("subscription argv keeps the permission baseline plus realtime stream-json input", () => {
-    expect(claudeWorkerArgs(8, { role: "scout" }, undefined, "claude-sonnet-5-5", undefined)).toEqual([
-      "--print", "--output-format", "stream-json", "--input-format", "stream-json", "--replay-user-messages", "--verbose", "--model", "claude-sonnet-5-5", "--effort", "medium", "--no-session-persistence",
+    expect(claudeWorkerArgs(8, { role: "scout" }, undefined, "claude-sonnet-5-6", undefined)).toEqual([
+      "--print", "--output-format", "stream-json", "--input-format", "stream-json", "--replay-user-messages", "--verbose", "--model", "claude-sonnet-5-6", "--effort", "medium", "--no-session-persistence",
       "--permission-mode", "dontAsk", "--safe-mode", "--restricted", "--setting-sources", "", "--max-turns", "8", "--strict-mcp-config", "--tools", "Read,Grep,Glob",
     ]);
-    expect(claudeWorkerArgs(8, { role: "scout" }, undefined, "claude-opus-5-5", undefined)).not.toContain("--bare");
-    expect(claudeWorkerArgs(8, { role: "scout" }, undefined, "claude-opus-5-5", undefined)).not.toContain("--settings");
+    expect(claudeWorkerArgs(8, { role: "scout" }, undefined, "claude-opus-5-6", undefined)).not.toContain("--bare");
+    expect(claudeWorkerArgs(8, { role: "scout" }, undefined, "claude-opus-5-6", undefined)).not.toContain("--settings");
   });
 
   it.each([
@@ -107,31 +107,31 @@ describe("API argv and environment", () => {
     [{ settingsPath: "/ok/settings.json", maxBudgetUsd: 26 }, /at most 25/],
     [{ settingsPath: "/ok/settings.json", maxBudgetUsd: Number.NaN }, /budget must be a positive/],
   ])("refuses an unsafe launch contract %j", (launch, pattern) => {
-    expect(() => claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", undefined, launch)).toThrow(pattern);
+    expect(() => claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", undefined, launch)).toThrow(pattern);
   });
 
   it("keeps owned-path edit rules, shell policy and read-only invariants identical to the subscription route", () => {
     const resolve = (value: string) => value;
     const edit = { role: "worker", mayEdit: true, ownedPaths: ["/repo/src/a.ts"] };
-    const sub = claudeWorkerArgs(8, edit, resolve, "claude-sonnet-5-5", undefined);
-    const api = claudeApiWorkerArgs(8, edit, resolve, "claude-sonnet-5-5", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 });
+    const sub = claudeWorkerArgs(8, edit, resolve, "claude-sonnet-5-6", undefined);
+    const api = claudeApiWorkerArgs(8, edit, resolve, "claude-sonnet-5-6", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 });
     expect(api.slice(1, 1 + sub.length)).toEqual(sub);
     expect(api).toContain("Edit(//repo/src/a.ts)"); expect(api).toContain("Edit(//repo/src/a.ts/**)");
     // Read-only reviewers never receive Bash, even when requested.
-    const reviewer = claudeApiWorkerArgs(8, { role: "reviewer", allowBash: true }, undefined, "claude-opus-5-5", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 });
+    const reviewer = claudeApiWorkerArgs(8, { role: "reviewer", allowBash: true }, undefined, "claude-opus-5-6", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 });
     expect(reviewer[reviewer.indexOf("--tools") + 1]).toBe("Read,Grep,Glob");
     expect(reviewer).not.toContain("Bash");
-    expect(() => claudeApiWorkerArgs(8, { mayEdit: true, ownedPaths: [] }, undefined, "claude-sonnet-5-5", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 })).toThrow(/require at least one owned path/);
-    expect(() => claudeApiWorkerArgs(8, { mayEdit: false, ownedPaths: ["/repo/a"] }, undefined, "claude-sonnet-5-5", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 })).toThrow(/read-only leaves cannot own writable paths/);
-    expect(() => claudeApiWorkerArgs(8, { mayEdit: true, ownedPaths: ["/repo/a?"] }, undefined, "claude-sonnet-5-5", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 })).toThrow(/metacharacter/);
+    expect(() => claudeApiWorkerArgs(8, { mayEdit: true, ownedPaths: [] }, undefined, "claude-sonnet-5-6", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 })).toThrow(/require at least one owned path/);
+    expect(() => claudeApiWorkerArgs(8, { mayEdit: false, ownedPaths: ["/repo/a"] }, undefined, "claude-sonnet-5-6", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 })).toThrow(/read-only leaves cannot own writable paths/);
+    expect(() => claudeApiWorkerArgs(8, { mayEdit: true, ownedPaths: ["/repo/a?"] }, undefined, "claude-sonnet-5-6", undefined, { settingsPath: "/s.json", maxBudgetUsd: 1 })).toThrow(/metacharacter/);
   });
 
   it("session id and resume flags work behind --bare", () => {
-    const fresh = claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", { id: SESSION, resume: false }, { settingsPath: "/s.json", maxBudgetUsd: 1 });
+    const fresh = claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", { id: SESSION, resume: false }, { settingsPath: "/s.json", maxBudgetUsd: 1 });
     expect(fresh[fresh.indexOf("--session-id") + 1]).toBe(SESSION);
-    const resumed = claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", { id: SESSION, resume: true }, { settingsPath: "/s.json", maxBudgetUsd: 1 });
+    const resumed = claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", { id: SESSION, resume: true }, { settingsPath: "/s.json", maxBudgetUsd: 1 });
     expect(resumed[resumed.indexOf("--resume") + 1]).toBe(SESSION);
-    expect(() => claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", { id: "not-a-uuid", resume: false }, { settingsPath: "/s.json", maxBudgetUsd: 1 })).toThrow(/lowercase UUID/);
+    expect(() => claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", { id: "not-a-uuid", resume: false }, { settingsPath: "/s.json", maxBudgetUsd: 1 })).toThrow(/lowercase UUID/);
   });
 
   it("the child environment never carries API, OAuth, base-URL, cloud-provider or config-dir variables", () => {
@@ -154,8 +154,8 @@ describe("API runner", () => {
     expect(result.output).toContain("The entrypoint is index.ts");
     expect(result.usage.cost.total).toBe(0.07);
     expect(result.apiReceipt).toMatchObject({
-      kind: "claude-code-api", route: SONNET, model: "claude-sonnet-5-5", auth: { method: "api_key_helper", provider: "firstParty", keySource: "apiKeyHelper" },
-      attested: { preflight: true, init: true }, servedModels: ["claude-sonnet-5-5"], cliVersion: "2.1.296", budget: { leafCapUsd: 1, runCapUsd: 2, priorSpendUsd: 0, spentUsd: 0.07 },
+      kind: "claude-code-api", route: SONNET, model: "claude-sonnet-5-6", auth: { method: "api_key_helper", provider: "firstParty", keySource: "apiKeyHelper" },
+      attested: { preflight: true, init: true }, servedModels: ["claude-sonnet-5-6"], cliVersion: "2.1.296", budget: { leafCapUsd: 1, runCapUsd: 2, priorSpendUsd: 0, spentUsd: 0.07 },
     });
     expect(progress.some((p) => (p as { apiReceipt?: unknown }).apiReceipt !== undefined)).toBe(true);
     const [call] = calls;
@@ -185,7 +185,7 @@ describe("API runner", () => {
     const f = fresh();
     const { spawn } = fakeSpawn((child) => {
       child.stdout(init());
-      child.stdout(frame({ type: "result", subtype: "error_during_execution", is_error: true, result: `request failed ${CANARY_KEY} ${CANARY_HEADER}`, modelUsage: { "claude-sonnet-5-5": {} } }));
+      child.stdout(frame({ type: "result", subtype: "error_during_execution", is_error: true, result: `request failed ${CANARY_KEY} ${CANARY_HEADER}`, modelUsage: { "claude-sonnet-5-6": {} } }));
       child.exit();
     });
     const result = await createClaudeWorkerRunner(options(f, spawn))(ctx(run(), task()));
@@ -219,31 +219,31 @@ describe("API runner", () => {
   });
 
   it("the init frame parser exposes key source and CLI version", () => {
-    expect(parseClaudeStreamLine(init())).toMatchObject({ kind: "identity", model: "claude-sonnet-5-5", apiKeySource: "apiKeyHelper", cliVersion: "2.1.296" });
-    expect(parseClaudeStreamLine(init({ apiKeySource: undefined }))).toEqual({ kind: "identity", model: "claude-sonnet-5-5", cliVersion: "2.1.296" });
+    expect(parseClaudeStreamLine(init())).toMatchObject({ kind: "identity", model: "claude-sonnet-5-6", apiKeySource: "apiKeyHelper", cliVersion: "2.1.296" });
+    expect(parseClaudeStreamLine(init({ apiKeySource: undefined }))).toEqual({ kind: "identity", model: "claude-sonnet-5-6", cliVersion: "2.1.296" });
   });
 
   it("fails when a served frame is not the pinned model, even on the API route", async () => {
     const f = fresh();
-    const { spawn } = fakeSpawn((child) => { child.stdout(init()); child.stdout(assistant("x", "claude-opus-5-5")); child.exit(); });
+    const { spawn } = fakeSpawn((child) => { child.stdout(init()); child.stdout(assistant("x", "claude-opus-5-6")); child.exit(); });
     const result = await createClaudeWorkerRunner(options(f, spawn))(ctx(run(), task()));
     expect(result.state).toBe("failed");
-    expect(result.error).toMatch(/claude-opus-5-5, not the pinned Sonnet 5.5/);
-    expect(result.apiReceipt?.servedModels ?? []).not.toContain("claude-opus-5-5");
+    expect(result.error).toMatch(/claude-opus-5-6, not the pinned Sonnet 5.6/);
+    expect(result.apiReceipt?.servedModels ?? []).not.toContain("claude-opus-5-6");
   });
 
   it("the Opus API route pins Opus", async () => {
     const f = fresh();
-    const { spawn, calls } = fakeSpawn((child) => { child.stdout(init({}, "claude-opus-5-5")); child.stdout(assistant("x", "claude-opus-5-5")); child.stdout(success("x", 0.1, "claude-opus-5-5")); child.exit(); });
+    const { spawn, calls } = fakeSpawn((child) => { child.stdout(init({}, "claude-opus-5-6")); child.stdout(assistant("x", "claude-opus-5-6")); child.stdout(success("x", 0.1, "claude-opus-5-6")); child.exit(); });
     const result = await createClaudeWorkerRunner(options(f, spawn))(ctx(run(OPUS), task()));
     expect(result.state).toBe("done");
-    expect(result.apiReceipt).toMatchObject({ route: OPUS, model: "claude-opus-5-5", servedModels: ["claude-opus-5-5"] });
-    expect(calls[0].args[calls[0].args.indexOf("--model") + 1]).toBe("claude-opus-5-5");
+    expect(result.apiReceipt).toMatchObject({ route: OPUS, model: "claude-opus-5-6", servedModels: ["claude-opus-5-6"] });
+    expect(calls[0].args[calls[0].args.indexOf("--model") + 1]).toBe("claude-opus-5-6");
   });
 
   it("tells an API-route worker that bare mode may omit Grep and Glob, and leaves the subscription prompt unchanged", () => {
     const api = buildClaudeWorkerPrompt(run(), task());
-    const sub = buildClaudeWorkerPrompt(run("claude-code/claude-sonnet-5-5"), task());
+    const sub = buildClaudeWorkerPrompt(run("claude-code/claude-sonnet-5-6"), task());
     expect(api).toContain("minimal bare mode: Grep, Glob, Write and NotebookEdit may not be provided");
     expect(sub).not.toContain("bare mode");
     expect(api.replace(/\nThis session runs in the CLI's minimal bare mode[^\n]*/, "")).toBe(sub);
@@ -257,24 +257,24 @@ describe("API runner", () => {
     for (const level of ["low", "max"]) {
       expect((await runner(ctx(run(SONNET, { thinkingLevel: level }), task()))).error).toMatch(/^ClaudeCodeEffortError: Claude Code effort must be medium, high, xhigh/);
     }
-    expect((await runner(ctx(run("claude-code-api/claude-sonnet-5-5-other"), task()))).error).toMatch(/requires the configured Claude Code route/);
+    expect((await runner(ctx(run("claude-code-api/claude-sonnet-5-6-other"), task()))).error).toMatch(/requires the configured Claude Code route/);
     expect(calls).toHaveLength(0);
   });
 
   it("passes the API run's effort to the CLI: medium by default, high or xhigh as recorded", () => {
     const effort = (args: string[]) => args[args.indexOf("--effort") + 1];
     const api = { settingsPath: "/s.json", maxBudgetUsd: 1 };
-    expect(effort(claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", undefined, api))).toBe("medium");
-    expect(effort(claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", undefined, api, "high"))).toBe("high");
-    expect(effort(claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", { id: SESSION, resume: true }, api, "xhigh"))).toBe("xhigh");
-    expect(() => claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", undefined, api, "max" as never)).toThrow(/medium, high, xhigh/);
+    expect(effort(claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", undefined, api))).toBe("medium");
+    expect(effort(claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", undefined, api, "high"))).toBe("high");
+    expect(effort(claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", { id: SESSION, resume: true }, api, "xhigh"))).toBe("xhigh");
+    expect(() => claudeApiWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", undefined, api, "max" as never)).toThrow(/medium, high, xhigh/);
   });
 });
 
 describe("admission at launch (fail closed, no fallback)", () => {
   it("a missing approval fails before any spawn with the exact blocker, while the subscription route is unaffected", async () => {
     const f = fresh();
-    const { spawn, calls } = fakeSpawn((child) => { child.stdout(init({ apiKeySource: undefined }, "claude-sonnet-5-5")); child.stdout(assistant("sub", "claude-sonnet-5-5")); child.stdout(success("sub")); child.exit(); });
+    const { spawn, calls } = fakeSpawn((child) => { child.stdout(init({ apiKeySource: undefined }, "claude-sonnet-5-6")); child.stdout(assistant("sub", "claude-sonnet-5-6")); child.stdout(success("sub")); child.exit(); });
     const missing = join(f.dir, "absent.json");
     const apiResult = await createClaudeWorkerRunner(options(f, spawn, { api: { configPath: missing, now: f.options.now } }))(ctx(run(), task()));
     expect(apiResult.state).toBe("failed");
@@ -283,7 +283,7 @@ describe("admission at launch (fail closed, no fallback)", () => {
     expect(apiResult.reviewFallbackReason).toBeUndefined();
     expect(calls).toHaveLength(0);
     // Subscription route: same runner, same injected spawn, never consults the API record.
-    const subscription = await createClaudeWorkerRunner(options(f, spawn, { api: { configPath: missing, now: f.options.now } }))(ctx(run("claude-code/claude-sonnet-5-5"), task()));
+    const subscription = await createClaudeWorkerRunner(options(f, spawn, { api: { configPath: missing, now: f.options.now } }))(ctx(run("claude-code/claude-sonnet-5-6"), task()));
     expect(subscription.state).toBe("done");
     expect(calls[0].args).not.toContain("--bare");
     expect(calls[0].args).not.toContain("--settings");
@@ -376,7 +376,7 @@ describe("API session budget", () => {
     const f = fresh();
     const { spawn } = fakeSpawn((child) => {
       child.stdout(init()); child.stdout(assistant("partial findings"));
-      child.stdout(frame({ type: "result", subtype: "error_max_budget_usd", is_error: false, usage: { input_tokens: 1, output_tokens: 1 }, total_cost_usd: 1.02, num_turns: 2, modelUsage: { "claude-sonnet-5-5": {} } }));
+      child.stdout(frame({ type: "result", subtype: "error_max_budget_usd", is_error: false, usage: { input_tokens: 1, output_tokens: 1 }, total_cost_usd: 1.02, num_turns: 2, modelUsage: { "claude-sonnet-5-6": {} } }));
       child.exit();
     });
     const result = await createClaudeWorkerRunner(options(f, spawn))(ctx(run(), task()));
@@ -391,16 +391,16 @@ describe("API session budget", () => {
   it("credit exhaustion is reported as quota, names no fallback, and sets no review fallback", async () => {
     const f = fresh();
     const { spawn } = fakeSpawn((child) => {
-      child.stdout(init({}, "claude-opus-5-5"));
+      child.stdout(init({}, "claude-opus-5-6"));
       child.stdout(frame({ type: "assistant", message: { id: "synthetic-1", model: "<synthetic>", content: [{ type: "text", text: `Credit balance is too low ${CANARY_KEY}` }] }, error: "billing_error" }));
       child.exit();
     });
-    const result = await createClaudeWorkerRunner(options(f, spawn))(ctx(run(OPUS, { selection: { provider: "claude-code-api", modelId: "claude-opus-5-5", source: "override", harness: "claude-code", images: false, tools: true, automaticReview: true } }), task({ role: "reviewer" })));
+    const result = await createClaudeWorkerRunner(options(f, spawn))(ctx(run(OPUS, { selection: { provider: "claude-code-api", modelId: "claude-opus-5-6", source: "override", harness: "claude-code", images: false, tools: true, automaticReview: true } }), task({ role: "reviewer" })));
     expect(result.state).toBe("failed");
     expect(result.error).toMatch(/API credit balance exhausted\); no fallback, purchase or top-up was attempted/);
     expect(JSON.stringify(result)).not.toContain(CANARY_KEY);
     expect(result.reviewFallbackReason).toBeUndefined();
-    expect(canFallbackReview(run(OPUS, { selection: { provider: "claude-code-api", modelId: "claude-opus-5-5", source: "override", harness: "claude-code", images: false, tools: true, automaticReview: true } }),
+    expect(canFallbackReview(run(OPUS, { selection: { provider: "claude-code-api", modelId: "claude-opus-5-6", source: "override", harness: "claude-code", images: false, tools: true, automaticReview: true } }),
       { ...result, reviewFallbackReason: "quota" }, new AbortController().signal)).toBe(false);
   });
 });
@@ -460,7 +460,7 @@ describe("cancellation, resume and ownership on the API route", () => {
       const store = new CheckpointStore(join(root, "parent.session"), root, "parent-1");
       const original = run(SONNET, { id: "run-api-original", state: "failed" });
       store.save(original, true);
-      for (const model of ["claude-code/claude-sonnet-5-5", OPUS]) {
+      for (const model of ["claude-code/claude-sonnet-5-6", OPUS]) {
         expect(() => store.prepareResume("run-api-original", run(model, { id: `run-successor-${model.length}`, resumedFrom: "run-api-original" }))).toThrow(/a resume stays on the original route/);
       }
       store.close();

@@ -217,7 +217,7 @@ describe("claude-code worker CLI surface", () => {
   it("pins the exact operator-confirmed headless flags with the manifest model spelling", () => {
     expect(claudeWorkerArgs()).toEqual([
       "--print", "--output-format", "stream-json", "--input-format", "stream-json", "--replay-user-messages", "--verbose",
-      "--model", "claude-opus-5-5", "--effort", "medium",
+      "--model", "claude-opus-5-6", "--effort", "medium",
       "--no-session-persistence", "--permission-mode", "dontAsk",
       "--safe-mode", "--restricted", "--setting-sources", "", "--strict-mcp-config", "--tools", CLAUDE_CODE_ALLOWED_TOOLS,
     ]);
@@ -225,18 +225,18 @@ describe("claude-code worker CLI surface", () => {
     for (const denied of ["Bash", "Write", "Edit", "NotebookEdit", "Task", "Agent", "WebFetch"]) {
       expect(CLAUDE_CODE_ALLOWED_TOOLS.split(",")).not.toContain(denied);
     }
-    expect(CLAUDE_CODE_MODEL).toBe("claude-opus-5-5");
-    expect(CLAUDE_CODE_ROUTE).toBe("claude-code/claude-opus-5-5");
+    expect(CLAUDE_CODE_MODEL).toBe("claude-opus-5-6");
+    expect(CLAUDE_CODE_ROUTE).toBe("claude-code/claude-opus-5-6");
   });
 
   it("defaults the CLI effort to medium and passes an explicit high or xhigh through", () => {
     const effort = (args: string[]) => args[args.indexOf("--effort") + 1];
     expect(effort(claudeWorkerArgs())).toBe("medium");
-    expect(effort(claudeWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", undefined, "medium"))).toBe("medium");
-    expect(effort(claudeWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", undefined, "high"))).toBe("high");
-    expect(effort(claudeWorkerArgs(8, {}, undefined, "claude-opus-5-5", undefined, "xhigh"))).toBe("xhigh");
+    expect(effort(claudeWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", undefined, "medium"))).toBe("medium");
+    expect(effort(claudeWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", undefined, "high"))).toBe("high");
+    expect(effort(claudeWorkerArgs(8, {}, undefined, "claude-opus-5-6", undefined, "xhigh"))).toBe("xhigh");
     for (const bad of ["low", "max", "minimal", "off", ""]) {
-      expect(() => claudeWorkerArgs(8, {}, undefined, "claude-sonnet-5-5", undefined, bad as never)).toThrow(ClaudeCodeEffortError);
+      expect(() => claudeWorkerArgs(8, {}, undefined, "claude-sonnet-5-6", undefined, bad as never)).toThrow(ClaudeCodeEffortError);
     }
   });
 
@@ -282,7 +282,7 @@ describe("claude-code worker CLI surface", () => {
     expect(prompt).not.toMatch(/read-only/i);
     expect(prompt).toContain("permissions are exactly those of the original assignment");
     expect(progress[0]).toEqual({ claudeSessionId: id });
-    expect(() => claudeWorkerArgs(undefined, {}, undefined, "claude-sonnet-5-5", { id: "../../etc", resume: true })).toThrow(/lowercase UUID/);
+    expect(() => claudeWorkerArgs(undefined, {}, undefined, "claude-sonnet-5-6", { id: "../../etc", resume: true })).toThrow(/lowercase UUID/);
   });
 
   it("passes the leaf prompt on stdin and never inherits API-key/billing override env", async () => {
@@ -338,7 +338,7 @@ describe("headless worker settings", () => {
 });
 
 describe("claude-code synthetic CLI failures (offline stream envelopes)", () => {
-  const sonnet = "claude-sonnet-5-5";
+  const sonnet = "claude-sonnet-5-6";
   const sonnetRun = () => run({ model: `claude-code/${sonnet}` });
   const synthetic = (text: string, extra: Record<string, unknown> = {}) => line({
     type: "assistant", session_id: "fixture-session", parent_tool_use_id: null, ...extra,
@@ -374,7 +374,7 @@ describe("claude-code synthetic CLI failures (offline stream envelopes)", () => 
     expect(result.error!.length).toBeLessThan(400);
     expect(result.output).toBe(""); expect(result.turns).toBe(0);
     expect(result.usage).toEqual(emptyUsage()); expect(calls).toHaveLength(1);
-    expect(calls[0].args.join(" ")).toContain("--model claude-sonnet-5-5 --effort medium");
+    expect(calls[0].args.join(" ")).toContain("--model claude-sonnet-5-6 --effort medium");
   });
 
   it("classifies oauth_org_refused / billing synthetic result frames as auth fallback", async () => {
@@ -548,14 +548,14 @@ describe("claude-code synthetic CLI failures (offline stream envelopes)", () => 
   });
 
   it("accepts a genuine pinned assistant plus success but rejects a real different model", async () => {
-    for (const servedModel of [sonnet, "claude-opus-5-5"]) {
+    for (const servedModel of [sonnet, "claude-opus-5-6"]) {
       const { spawn } = fakeSpawn((child) => {
         child.stdout(line({ type: "assistant", message: { id: "real-message", model: servedModel, content: [{ type: "text", text: "review" }] } }));
         child.stdout(final()); child.exit(0);
       });
       const result = await createClaudeWorkerRunner(runnerOptions(spawn))({ run: sonnetRun(), task: task(), signal: new AbortController().signal, onProgress() {} });
       expect(result.state).toBe(servedModel === sonnet ? "done" : "failed");
-      if (servedModel !== sonnet) expect(result.error).toMatch(/claude-opus-5-5, not the pinned Sonnet 5.5 route/);
+      if (servedModel !== sonnet) expect(result.error).toMatch(/claude-opus-5-6, not the pinned Sonnet 5.6 route/);
     }
   });
 });
@@ -607,7 +607,7 @@ describe("claude-code worker automatic resume safety", () => {
   });
 
   it.each([
-    ["wrong model", line({ type: "system", subtype: "init", model: "claude-sonnet-5-5" }), /pinned Opus/],
+    ["wrong model", line({ type: "system", subtype: "init", model: "claude-sonnet-5-6" }), /pinned Opus/],
     ["malformed", "{bad-json}\n", /malformed stream-json/],
     ["missing message ID", JSON.stringify({ type: "assistant", message: { model: CLAUDE_CODE_MODEL, content: [] } }) + "\n", /stable message ID/],
   ])("never respawns after %s followed by a partial frame", async (_name, frame, error) => {
@@ -695,33 +695,33 @@ describe("claude-code worker stream handling", () => {
     expect(result.error).toMatch(/claude-fable-5-1, not the pinned/);
   });
 
-  it("spawns Sonnet 5.5 for a Sonnet route and refuses an Opus-attested stream on it", async () => {
-    expect(claudeWorkerArgs(undefined, {}, undefined, "claude-sonnet-5-5")).toContain("claude-sonnet-5-5");
-    const sonnet = run({ model: "claude-code/claude-sonnet-5-5" });
+  it("spawns Sonnet 5.6 for a Sonnet route and refuses an Opus-attested stream on it", async () => {
+    expect(claudeWorkerArgs(undefined, {}, undefined, "claude-sonnet-5-6")).toContain("claude-sonnet-5-6");
+    const sonnet = run({ model: "claude-code/claude-sonnet-5-6" });
     const served = fakeSpawn((child) => {
-      child.stdout(line({ ...JSON.parse(successResult("sonnet report", {})), modelUsage: { "claude-sonnet-5-5": {} } }));
+      child.stdout(line({ ...JSON.parse(successResult("sonnet report", {})), modelUsage: { "claude-sonnet-5-6": {} } }));
       child.exit(0);
     });
     const ok = await createClaudeWorkerRunner(runnerOptions(served.spawn))({ run: sonnet, task: task(), signal: new AbortController().signal, onProgress() {} });
     expect(ok.state).toBe("done");
-    expect(served.calls[0].args.join(" ")).toContain("--model claude-sonnet-5-5 --effort medium");
+    expect(served.calls[0].args.join(" ")).toContain("--model claude-sonnet-5-6 --effort medium");
     const swapped = fakeSpawn((child) => {
-      child.stdout(line({ ...JSON.parse(successResult("opus report", {})), modelUsage: { "claude-opus-5-5": {} } }));
+      child.stdout(line({ ...JSON.parse(successResult("opus report", {})), modelUsage: { "claude-opus-5-6": {} } }));
       child.exit(0);
     });
     const refused = await createClaudeWorkerRunner(runnerOptions(swapped.spawn))({ run: sonnet, task: task(), signal: new AbortController().signal, onProgress() {} });
     expect(refused.state).toBe("failed");
-    expect(refused.error).toMatch(/claude-opus-5-5, not the pinned Sonnet 5.5 route/);
+    expect(refused.error).toMatch(/claude-opus-5-6, not the pinned Sonnet 5.6 route/);
   });
 
   it("accepts Claude's Haiku helper in the result usage and sidechain frames, never as the worker's own turn", async () => {
-    const sonnet = run({ model: "claude-code/claude-sonnet-5-5" });
+    const sonnet = run({ model: "claude-code/claude-sonnet-5-6" });
     const helper = "claude-haiku-4-5-20251001";
     // Real stream from a WebFetch run (2026-10-04): the summary call adds Haiku to modelUsage.
     const served = fakeSpawn((child) => {
-      child.stdout(line({ type: "system", subtype: "init", model: "claude-sonnet-5-5" }));
+      child.stdout(line({ type: "system", subtype: "init", model: "claude-sonnet-5-6" }));
       child.stdout(line({ type: "assistant", parent_tool_use_id: "toolu_1", message: { id: "m-side", model: helper, content: [] } }));
-      child.stdout(line({ ...JSON.parse(successResult("title", {})), modelUsage: { "claude-sonnet-5-5": {}, [helper]: {} } }));
+      child.stdout(line({ ...JSON.parse(successResult("title", {})), modelUsage: { "claude-sonnet-5-6": {}, [helper]: {} } }));
       child.exit(0);
     });
     const ok = await createClaudeWorkerRunner(runnerOptions(served.spawn))({ run: sonnet, task: task(), signal: new AbortController().signal, onProgress() {} });
@@ -732,14 +732,14 @@ describe("claude-code worker stream handling", () => {
     });
     const refused = await createClaudeWorkerRunner(runnerOptions(ownTurn.spawn))({ run: sonnet, task: task(), signal: new AbortController().signal, onProgress() {} });
     expect(refused.state).toBe("failed");
-    expect(refused.error).toMatch(/claude-haiku-4-5-20251001, not the pinned Sonnet 5.5 route/);
+    expect(refused.error).toMatch(/claude-haiku-4-5-20251001, not the pinned Sonnet 5.6 route/);
     const helperOnly = fakeSpawn((child) => {
       child.stdout(line({ ...JSON.parse(successResult("x", {})), modelUsage: { [helper]: {} } }));
       child.exit(0);
     });
     const noPinned = await createClaudeWorkerRunner(runnerOptions(helperOnly.spawn))({ run: sonnet, task: task(), signal: new AbortController().signal, onProgress() {} });
     expect(noPinned.state).toBe("failed");
-    expect(noPinned.error).toMatch(/usage shows no turn on the pinned Sonnet 5.5 route/);
+    expect(noPinned.error).toMatch(/usage shows no turn on the pinned Sonnet 5.6 route/);
   });
 
   it("refuses success with no served-model evidence", async () => {
@@ -1279,8 +1279,8 @@ describe("claude-code first-turn signal and the Haiku fallback tier (offline str
 
   it("reports first model output through progress as soon as the CLI starts its first turn, so a dispatch can tell a launched worker from a dead one", async () => {
     const progress: WorkerProgress[] = [];
-    const { spawn } = fakeSpawn((child) => { child.stdout(genuine("claude-sonnet-5-5")); child.stdout(final("claude-sonnet-5-5")); child.exit(0); });
-    const result = await createClaudeWorkerRunner(runnerOptions(spawn))({ run: run({ model: "claude-code/claude-sonnet-5-5" }), task: task(), signal: new AbortController().signal, onProgress: (value) => progress.push(value) });
+    const { spawn } = fakeSpawn((child) => { child.stdout(genuine("claude-sonnet-5-6")); child.stdout(final("claude-sonnet-5-6")); child.exit(0); });
+    const result = await createClaudeWorkerRunner(runnerOptions(spawn))({ run: run({ model: "claude-code/claude-sonnet-5-6" }), task: task(), signal: new AbortController().signal, onProgress: (value) => progress.push(value) });
     expect(result.state).toBe("done");
     expect(progress.filter((value) => value.turns !== undefined)).toEqual([{ turns: 1, outputStarted: true }]);
   });
@@ -1288,7 +1288,7 @@ describe("claude-code first-turn signal and the Haiku fallback tier (offline str
   it("never reports a turn for a worker that dies before its first one", async () => {
     const progress: WorkerProgress[] = [];
     const { spawn } = fakeSpawn((child) => { child.exit(1); });
-    const result = await createClaudeWorkerRunner(runnerOptions(spawn))({ run: run({ model: "claude-code/claude-sonnet-5-5" }), task: task(), signal: new AbortController().signal, onProgress: (value) => progress.push(value) });
+    const result = await createClaudeWorkerRunner(runnerOptions(spawn))({ run: run({ model: "claude-code/claude-sonnet-5-6" }), task: task(), signal: new AbortController().signal, onProgress: (value) => progress.push(value) });
     expect(result.state).toBe("failed");
     expect(result.turns).toBe(0);
     expect(progress.some((value) => value.turns !== undefined || value.outputStarted !== undefined)).toBe(false);
@@ -1300,10 +1300,10 @@ describe("claude-code first-turn signal and the Haiku fallback tier (offline str
     expect(result.state).toBe("done");
     expect(calls[0].args.join(" ")).toContain(`--model ${haiku} --effort medium`);
     expect(calls[0].args.join(" ")).not.toContain("--bare");
-    const other = fakeSpawn((child) => { child.stdout(genuine("claude-sonnet-5-5")); child.stdout(final("claude-sonnet-5-5")); child.exit(0); });
+    const other = fakeSpawn((child) => { child.stdout(genuine("claude-sonnet-5-6")); child.stdout(final("claude-sonnet-5-6")); child.exit(0); });
     const wrong = await createClaudeWorkerRunner(runnerOptions(other.spawn))({ run: run({ model: `claude-code/${haiku}` }), task: task(), signal: new AbortController().signal, onProgress() {} });
     expect(wrong.state).toBe("failed");
-    expect(wrong.error).toMatch(/claude-sonnet-5-5, not the pinned Haiku 5\.5 route/);
+    expect(wrong.error).toMatch(/claude-sonnet-5-6, not the pinned Haiku 5\.5 route/);
   });
 
   it("does not let the paid API route address Haiku", async () => {

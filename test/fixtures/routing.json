@@ -181,7 +181,7 @@
   ],
   "retiredProfiles": [
     "opencode-go-dsh",
-    "claude-opus-5-5"
+    "claude-opus-5-6"
   ],
   "catalogExtras": [
     {
@@ -292,30 +292,30 @@
   "subscriptionFirstProvider": "opencode-go",
   "claudeFallbackTier": {
     "ordinary": "claude-code/claude-haiku-5-5",
-    "substantial": "claude-code/claude-sonnet-5-5"
+    "substantial": "claude-code/claude-sonnet-5-6"
   },
   "claudeCodeDefaults": {
-    "worker": "claude-code/claude-sonnet-5-5",
-    "reviewer": "claude-code/claude-opus-5-5"
+    "worker": "claude-code/claude-sonnet-5-6",
+    "reviewer": "claude-code/claude-opus-5-6"
   },
   "implicitReview": {
-    "route": "claude-code/claude-opus-5-5",
+    "route": "claude-code/claude-opus-5-6",
     "fallback": "openai-codex/gpt-6.1-terra"
   },
   "verificationGates": [
     {
       "match": "^openai-codex/gpt-6\\.1-terra$",
-      "reviewer": "claude-code/claude-opus-5-5",
+      "reviewer": "claude-code/claude-opus-5-6",
       "fallback": "openai-codex/gpt-6.1-terra"
     },
     {
       "match": "^opencode-go/",
-      "reviewer": "claude-code/claude-sonnet-5-5",
+      "reviewer": "claude-code/claude-sonnet-5-6",
       "fallback": "openai-codex/gpt-6.1-terra"
     },
     {
       "match": "(?:^|/)(?:claude-)?haiku(?:[-.]|$)",
-      "reviewer": "claude-code/claude-opus-5-5",
+      "reviewer": "claude-code/claude-opus-5-6",
       "fallback": "openai-codex/gpt-6.1-terra"
     }
   ],

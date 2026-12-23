@@ -36,7 +36,7 @@ The route is admitted only while a private JSON record approves it. Default path
     "approvedAt": "2026-10-13T00:00:00Z",
     "expiresAt": "2026-10-20T00:00:00Z"
   },
-  "routes": ["claude-code-api/claude-sonnet-5-5"],
+  "routes": ["claude-code-api/claude-sonnet-5-6"],
   "roles": ["reviewer"],
   "settingsPath": "/absolute/path/to/approved-settings.json",
   "budget": { "maxLeafUsd": 1, "maxRunUsd": 2 }

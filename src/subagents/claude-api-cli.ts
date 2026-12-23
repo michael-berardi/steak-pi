@@ -224,7 +224,7 @@ export async function resumeClaudeApiRun(runId: string, deps: ClaudeApiWaveDeps 
     const checkpoint = store.get(runId);
     if (!checkpoint) throw new Error(`Unknown checkpoint ${runId}`);
     const snapshot = checkpoint.run;
-    if (claudeApiModelOf(snapshot.model) === undefined || snapshot.harness !== "claude-code") throw new Error("Resume refused: this CLI resumes only explicit Claude API runs");
+    if (claudeApiModelOf(snapshot.model) === undefined || snapshot.harness !== "claude-code") throw new Error(`Resume refused: this CLI resumes only explicit Claude API runs on ${CLAUDE_API_ROUTES.join(" or ")}`);
     if (snapshot.state === "running") throw new Error("Run is still active; resume would duplicate work");
     if (checkpoint.resumedAs) throw new Error(`Already resumed as ${checkpoint.resumedAs}; inspect that run instead`);
     if (checkpoint.pendingResume) throw new Error("Resume reservation interrupted; inspect the checkpoint before retrying");

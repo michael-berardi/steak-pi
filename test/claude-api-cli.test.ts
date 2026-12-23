@@ -10,7 +10,7 @@ import { ClaudeApiAdmissionError } from "../src/subagents/claude-api-route.ts";
 import type { ClaudeSpawnHandle } from "../src/subagents/claude-worker.ts";
 import { apiFixture, CANARY_HEADER, CANARY_KEY, CANARY_WORKSPACE, type ApiFixture } from "./helpers/claude-api-fixture.ts";
 
-const SONNET = "claude-code-api/claude-sonnet-5-5";
+const SONNET = "claude-code-api/claude-sonnet-5-6";
 const GOOD_STATUS = { loggedIn: true, authMethod: "api_key_helper", apiProvider: "firstParty", apiKeySource: "apiKeyHelper" };
 const dirs: string[] = [];
 const fixtures: ApiFixture[] = [];
@@ -34,10 +34,10 @@ class Fake implements ClaudeSpawnHandle {
   exit(code: number | null = 0, signal: string | null = null) { for (const l of this.exits) l(code, signal); }
 }
 const frame = (value: unknown) => `${JSON.stringify(value)}\n`;
-const initFrame = (session = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") => frame({ type: "system", subtype: "init", model: "claude-sonnet-5-5", apiKeySource: "apiKeyHelper", claude_code_version: "2.1.296", session_id: session });
+const initFrame = (session = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") => frame({ type: "system", subtype: "init", model: "claude-sonnet-5-6", apiKeySource: "apiKeyHelper", claude_code_version: "2.1.296", session_id: session });
 let n = 0;
-const reply = (text: string) => frame({ type: "assistant", message: { id: `cli-${++n}`, model: "claude-sonnet-5-5", content: [{ type: "text", text }], usage: { input_tokens: 4, output_tokens: 2 } } });
-const result = (text: string, cost = 0.05) => frame({ type: "result", subtype: "success", is_error: false, result: text, usage: { input_tokens: 4, output_tokens: 2 }, total_cost_usd: cost, num_turns: 1, modelUsage: { "claude-sonnet-5-5": {} } });
+const reply = (text: string) => frame({ type: "assistant", message: { id: `cli-${++n}`, model: "claude-sonnet-5-6", content: [{ type: "text", text }], usage: { input_tokens: 4, output_tokens: 2 } } });
+const result = (text: string, cost = 0.05) => frame({ type: "result", subtype: "success", is_error: false, result: text, usage: { input_tokens: 4, output_tokens: 2 }, total_cost_usd: cost, num_turns: 1, modelUsage: { "claude-sonnet-5-6": {} } });
 
 function setup(script: (child: Fake, index: number) => void) {
   const f = apiFixture(); fixtures.push(f);
@@ -62,7 +62,7 @@ describe("wave spec", () => {
     expect(() => parseWaveSpec(JSON.stringify({ goal: "g", cwd: "x", tasks: [] }))).toThrow(/absolute cwd/);
     expect(() => parseWaveSpec(JSON.stringify({ goal: "g", cwd: "/x", tasks: [], apiKey: "k" }))).toThrow(/unsupported key\(s\): apiKey/);
     expect(() => parseWaveSpec(JSON.stringify({ goal: "g", cwd: "/x", tasks: [{ label: "a", task: "b", model: "gpt" }] }))).toThrow(/tasks\[0\] has unsupported key/);
-    for (const route of ["claude-code/claude-sonnet-5-5", "claude-code-api/other", "openai-codex/gpt-6.1-sol"]) {
+    for (const route of ["claude-code/claude-sonnet-5-6", "claude-code-api/other", "openai-codex/gpt-6.1-sol"]) {
       expect(() => parseWaveSpec(JSON.stringify({ goal: "g", cwd: "/x", route, tasks: [] }))).toThrow(/route must be one of/);
     }
   });
@@ -115,13 +115,13 @@ describe("runClaudeApiWave (native coordinator)", () => {
     expect(outcome.run.state).toBe("done");
     expect(outcome.run.model).toBe(SONNET);
     expect(outcome.run.harness).toBe("claude-code");
-    expect(outcome.summary.tasks[0]).toMatchObject({ state: "done", costUsd: 0.05, receipt: { route: SONNET, auth: { keySource: "apiKeyHelper" }, attested: { preflight: true, init: true }, servedModels: ["claude-sonnet-5-5"] } });
+    expect(outcome.summary.tasks[0]).toMatchObject({ state: "done", costUsd: 0.05, receipt: { route: SONNET, auth: { keySource: "apiKeyHelper" }, attested: { preflight: true, init: true }, servedModels: ["claude-sonnet-5-6"] } });
     expect(outcome.text).toContain("entrypoint is bin/steak-pi");
     expect(outcome.text).toContain("api receipt: auth=api_key_helper");
     const everything = JSON.stringify(outcome) + t.calls[0].child.stdin.join("") + t.calls[0].args.join(" ");
     for (const canary of [CANARY_KEY, CANARY_WORKSPACE, CANARY_HEADER, t.f.helperPath]) expect(everything).not.toContain(canary);
     expect(t.calls[0].args[0]).toBe("--bare");
-    expect(t.calls[0].args[t.calls[0].args.indexOf("--model") + 1]).toBe("claude-sonnet-5-5");
+    expect(t.calls[0].args[t.calls[0].args.indexOf("--model") + 1]).toBe("claude-sonnet-5-6");
     // Durable private checkpoint of the settled run.
     const namespace = readdirSync(t.root).find((name) => /^[0-9a-f]{64}$/.test(name))!;
     const file = join(t.root, namespace, `${outcome.run.id}.json`);
@@ -150,7 +150,7 @@ describe("runClaudeApiWave (native coordinator)", () => {
   it("a failed leaf exits 1 and names no fallback", async () => {
     const t = setup((child) => {
       child.out(initFrame());
-      child.out(frame({ type: "result", subtype: "error_max_budget_usd", is_error: false, total_cost_usd: 1.01, num_turns: 1, modelUsage: { "claude-sonnet-5-5": {} } }));
+      child.out(frame({ type: "result", subtype: "error_max_budget_usd", is_error: false, total_cost_usd: 1.01, num_turns: 1, modelUsage: { "claude-sonnet-5-6": {} } }));
       child.exit();
     });
     const outcome = await runClaudeApiWave(t.spec, t.deps);
@@ -165,7 +165,7 @@ describe("runClaudeApiWave (native coordinator)", () => {
     const missing = { ...t.deps, api: { configPath: join(t.f.dir, "none.json"), now: t.f.options.now } };
     await expect(runClaudeApiWave(t.spec, missing)).rejects.toBeInstanceOf(ClaudeApiAdmissionError);
     await expect(runClaudeApiWave(t.spec, missing)).rejects.toThrow(/approval-missing/);
-    t.f.writeConfig({ routes: ["claude-code-api/claude-opus-5-5"] });
+    t.f.writeConfig({ routes: ["claude-code-api/claude-opus-5-6"] });
     await expect(runClaudeApiWave(t.spec, t.deps)).rejects.toThrow(/route-not-approved/);
     t.f.writeConfig({ roles: ["reviewer"] });
     await expect(runClaudeApiWave(t.spec, t.deps)).rejects.toThrow(/role-not-approved/);
@@ -195,7 +195,7 @@ describe("runClaudeApiWave (native coordinator)", () => {
   it("an aborted API run resumes ONCE on the same route and session, with the booked spend, and cannot resume again", async () => {
     const controller = new AbortController();
     const t = setup((child, index) => {
-      if (index === 0) { child.out(initFrame()); child.out(frame({ type: "assistant", message: { id: "cut-1", model: "claude-sonnet-5-5", content: [{ type: "text", text: "partial" }], usage: { input_tokens: 4, output_tokens: 2 } } })); setTimeout(() => controller.abort(), 20); }
+      if (index === 0) { child.out(initFrame()); child.out(frame({ type: "assistant", message: { id: "cut-1", model: "claude-sonnet-5-6", content: [{ type: "text", text: "partial" }], usage: { input_tokens: 4, output_tokens: 2 } } })); setTimeout(() => controller.abort(), 20); }
       else { child.out(initFrame()); child.out(reply("finished after resume")); child.out(result("finished after resume", 0.04)); child.exit(); }
     });
     const first = await runClaudeApiWave(t.spec, { ...t.deps, signal: controller.signal });
@@ -219,7 +219,7 @@ describe("runClaudeApiWave (native coordinator)", () => {
   it.each(["medium", "high", "xhigh"] as const)("an aborted API run resumes at the %s effort it was recorded with", async (effort) => {
     const controller = new AbortController();
     const t = setup((child, index) => {
-      if (index === 0) { child.out(initFrame()); child.out(frame({ type: "assistant", message: { id: "cut-1", model: "claude-sonnet-5-5", content: [{ type: "text", text: "partial" }], usage: { input_tokens: 4, output_tokens: 2 } } })); setTimeout(() => controller.abort(), 20); }
+      if (index === 0) { child.out(initFrame()); child.out(frame({ type: "assistant", message: { id: "cut-1", model: "claude-sonnet-5-6", content: [{ type: "text", text: "partial" }], usage: { input_tokens: 4, output_tokens: 2 } } })); setTimeout(() => controller.abort(), 20); }
       else { child.out(initFrame()); child.out(reply("finished after resume")); child.out(result("finished after resume", 0.04)); child.exit(); }
     });
     const first = await runClaudeApiWave({ ...t.spec, thinking: effort, thinkingReason: "Cross-module reasoning is required here" }, { ...t.deps, signal: controller.signal });
@@ -236,7 +236,7 @@ describe("runClaudeApiWave (native coordinator)", () => {
     const controller = new AbortController();
     const t = setup((child, index) => { if (index === 0) { child.out(initFrame()); setTimeout(() => controller.abort(), 20); } });
     const first = await runClaudeApiWave(t.spec, { ...t.deps, signal: controller.signal });
-    t.f.writeConfig({ routes: ["claude-code-api/claude-opus-5-5"] });
+    t.f.writeConfig({ routes: ["claude-code-api/claude-opus-5-6"] });
     await expect(resumeClaudeApiRun(first.run.id, t.deps)).rejects.toThrow(/route-not-approved/);
     t.f.writeConfig();
     // The failed attempt did not consume the resume.
@@ -244,7 +244,7 @@ describe("runClaudeApiWave (native coordinator)", () => {
   });
 
   it("uses the operator's per-model effort when the wave names none and reports its source", async () => {
-    setRoutingConfigOverride({ claudeCodeDefaults: { effort: { "claude-sonnet-5-5": "xhigh" } } });
+    setRoutingConfigOverride({ claudeCodeDefaults: { effort: { "claude-sonnet-5-6": "xhigh" } } });
     try {
       const t = setup((child) => { child.out(initFrame()); child.out(reply("ok")); child.out(result("ok")); child.exit(); });
       const outcome = await runClaudeApiWave(t.spec, t.deps);

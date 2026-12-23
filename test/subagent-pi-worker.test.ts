@@ -395,7 +395,7 @@ describe("native in-process Pi worker runner", () => {
         ? { ok: true, account: { id: "primary", agentDir: isolatedCodexAgentDir("primary") }, lease: "astra-fixture" } : { ok: true });
       try {
         setRoutingConfigOverride({
-          implicitReview: { route: "claude-code/claude-opus-5-5", imageRoute: route },
+          implicitReview: { route: "claude-code/claude-opus-5-6", imageRoute: route },
           subscriptionRouteChecks: [{ provider: "openai", host: "api.openai.com", api: model.api, oauth: true, exact: true, modelPattern: "gpt-", pathPattern: "^/v1/?$" }],
           providerQuotaFallback: leased ? [{ quota: "codex", provider: "openai", models: [model.id], accountRouter: true }] : [],
         });

@@ -53,7 +53,7 @@ function dispatch(tasks: Array<Record<string, unknown>>) {
   return normalizeDispatch(
     { goal: "Review the staged captures", tasks: tasks as never },
     cwd,
-    "claude-code/claude-opus-5-5",
+    "claude-code/claude-opus-5-6",
     "medium",
     1,
     () => "run-1",
@@ -286,14 +286,14 @@ describe("Claude Code reviewer argv", () => {
   });
 
   it("refuses read path grants on the explicit API route, which forbids --add-dir", () => {
-    expect(() => claudeApiWorkerArgs(8, reviewer([CAPTURES()]), undefined, "claude-opus-5-5" as never, undefined,
+    expect(() => claudeApiWorkerArgs(8, reviewer([CAPTURES()]), undefined, "claude-opus-5-6" as never, undefined,
       { settingsPath: "/tmp/settings.json", maxBudgetUsd: 1 })).toThrow(/cannot be granted on the explicit API route/);
   });
 
   it("refuses the grant at dispatch, before any checkpoint, on an explicit API run", () => {
     expect(() => normalizeDispatch(
       { goal: "Review", tasks: [{ label: "Review", task: "Review.", role: "reviewer", readPaths: [CAPTURES()] }] as never },
-      cwd, "claude-code-api/claude-sonnet-5-5", "medium", 1, () => "run-1", home,
+      cwd, "claude-code-api/claude-sonnet-5-6", "medium", 1, () => "run-1", home,
     )).toThrow(/readPaths cannot be granted on the explicit API route/);
   });
 
@@ -313,7 +313,7 @@ describe("Claude Code reviewer argv", () => {
 describe("explicit Claude API wave specs", () => {
   it("refuses a readPaths leaf in the spec before any admission or checkpoint", () => {
     const spec = JSON.stringify({
-      goal: "Review captures", cwd, route: "claude-code-api/claude-sonnet-5-5",
+      goal: "Review captures", cwd, route: "claude-code-api/claude-sonnet-5-6",
       tasks: [{ label: "Review", task: "Review.", role: "reviewer", readPaths: ["~/.cache/ut-coordinator/J-3760/captures"] }],
     });
     expect(() => parseWaveSpec(spec)).toThrow(/cannot be granted on the explicit API route/);
@@ -383,11 +383,11 @@ describe("reads and writes under a granted root", () => {
     });
     try {
       const first = normalizeDispatch(input(["~/.cache/ut-coordinator/J-3760/captures"]) as never,
-        cwd, "claude-code/claude-opus-5-5", "medium", 1, () => "run-1", linkedHome);
+        cwd, "claude-code/claude-opus-5-6", "medium", 1, () => "run-1", linkedHome);
       expect(first.tasks[0].readPaths).toEqual([physicalCapture]);
       // Resume re-validates the recorded physical path through the same symlinked home.
       const again = normalizeDispatch(input(first.tasks[0].readPaths!) as never,
-        cwd, "claude-code/claude-opus-5-5", "medium", 1, () => "run-1", linkedHome);
+        cwd, "claude-code/claude-opus-5-6", "medium", 1, () => "run-1", linkedHome);
       expect(again.tasks[0].readPaths).toEqual([physicalCapture]);
     } finally {
       rmSync(base, { recursive: true, force: true });

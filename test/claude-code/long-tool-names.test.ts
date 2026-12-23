@@ -83,7 +83,7 @@ test("replayed tool calls, tool changes and the native transcript all use the al
     content: [{ type: "toolCall", id: "t1", name: LONG, arguments: { note: 1 } }],
     api: "anthropic-messages",
     provider: "claude-code",
-    model: "claude-sonnet-5-5",
+    model: "claude-sonnet-5-6",
     usage,
     stopReason: "toolUse",
     timestamp: 3,

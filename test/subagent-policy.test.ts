@@ -419,7 +419,7 @@ describe("per-task turn budget", () => {
 });
 
 describe("normalizeDispatch claudeAccount", () => {
-  const route = "claude-code/claude-sonnet-5-5";
+  const route = "claude-code/claude-sonnet-5-6";
   const input = (claudeAccount: unknown) => dispatch([{ label: "leaf", task: "Do the work" }], { harness: "claude-code", claudeAccount: claudeAccount as string });
 
   it.each(["primary", "b", "team-2", "team-3", "x".repeat(24)])("accepts the account id %j on a Claude subscription route", (account) => {

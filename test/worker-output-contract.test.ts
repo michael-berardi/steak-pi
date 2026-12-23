@@ -83,8 +83,8 @@ describe("synthetic: worker output contract", () => {
     ["claude-code/haiku-5-5", "Opus"],
     ["openai-codex/gpt-6.1-sol", undefined],
     ["openai-codex/gpt-6.1-terra", "Opus"],
-    ["claude-code/claude-sonnet-5-5", undefined],
-    ["claude-code/claude-opus-5-5", undefined],
+    ["claude-code/claude-sonnet-5-6", undefined],
+    ["claude-code/claude-opus-5-6", undefined],
   ] as const;
   for (const build of [buildPiWorkerSystemPrompt, buildClaudeWorkerPrompt]) {
     describe(build.name, () => {
@@ -94,7 +94,7 @@ describe("synthetic: worker output contract", () => {
           const prompt = build(run(task, model), task);
           if (mayEdit && reviewer) {
             // The fixture's verificationGates name the reviewer route and the explicit fallback.
-            expect(prompt).toContain(`parent must run one bounded verification on claude-code/claude-${reviewer.toLowerCase()}-5-5`);
+            expect(prompt).toContain(`parent must run one bounded verification on claude-code/claude-${reviewer.toLowerCase()}-5-6`);
             expect(prompt).toContain("request the explicitly named openai-codex/gpt-6.1-terra fallback review");
             expect(prompt).toContain("if you produced implementation");
           } else {
@@ -155,7 +155,7 @@ describe("synthetic: worker output contract", () => {
         const task = leaf({ mayEdit: true, allowBash: true, task: text, ownedPaths: ["/repo"] });
         const prompt = build(run(task, "openai-codex/gpt-6.1-terra"), task);
         expect(prompt).toContain("finish the leaf, including any requested commit or push");
-        expect(prompt).toContain("parent must run one bounded verification on claude-code/claude-opus-5-5");
+        expect(prompt).toContain("parent must run one bounded verification on claude-code/claude-opus-5-6");
         expect(prompt).toContain("request the explicitly named openai-codex/gpt-6.1-terra fallback review");
         expect(prompt).toContain("Never substitute another model silently or claim, imply, or fabricate approval");
         expect(prompt).toContain("proceed only if the leaf says the parent already arranged the review or says to proceed without waiting");

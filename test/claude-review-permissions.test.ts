@@ -13,7 +13,7 @@ import { CLAUDE_CODE_ALLOWED_TOOLS } from "../src/subagents/claude-worker.ts";
 // Claude CLI or touches a shell; the checks only exercise the pure helpers.
 
 const BASE_ARGS = [
-  "--print", "--output-format", "stream-json", "--verbose", "--model", "claude-opus-5-5", "--effort", "xhigh",
+  "--print", "--output-format", "stream-json", "--verbose", "--model", "claude-opus-5-6", "--effort", "xhigh",
   "--no-session-persistence", "--permission-mode", "dontAsk", "--safe-mode", "--restricted",
   "--setting-sources", "", "--strict-mcp-config",
 ];

@@ -59,7 +59,7 @@ describe("fresh Go parent isolated Codex Sol admission", () => {
   it("never bridges Astra or an explicit Claude route", async () => {
     const registry = goRegistry();
     const command = vi.fn();
-    for (const model of ["openai-codex/gpt-6-astra", "claude-code/claude-opus-5-5"]) {
+    for (const model of ["openai-codex/gpt-6-astra", "claude-code/claude-opus-5-6"]) {
       expect(await registryForSolSelection(parent, { model }, registry, command)).toBe(registry);
     }
     expect(command).not.toHaveBeenCalled();

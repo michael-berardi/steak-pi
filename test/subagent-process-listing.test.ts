@@ -27,7 +27,7 @@ function assertGuidance(prompt: string): void {
 describe("harness-owned process-listing guidance (synthetic prompt tests)", () => {
   for (const role of ["scout", "worker", "reviewer"] as const) {
     for (const allowBash of [false, true]) {
-      for (const model of ["test/model", "claude-code/claude-sonnet-5-5", "claude-code-api/claude-sonnet-5-5"]) {
+      for (const model of ["test/model", "claude-code/claude-sonnet-5-6", "claude-code-api/claude-sonnet-5-6"]) {
         it(`${model} ${role} bash=${allowBash}: does not depend on parent instructions`, () => {
           const run = fixture(role, allowBash, model);
           const task = run.tasks[0];
@@ -37,7 +37,7 @@ describe("harness-owned process-listing guidance (synthetic prompt tests)", () =
         });
       }
       it(`Claude continuation ${role} bash=${allowBash}: repeats the safety rule`, () => {
-        const run = fixture(role, allowBash, "claude-code/claude-sonnet-5-5");
+        const run = fixture(role, allowBash, "claude-code/claude-sonnet-5-6");
         assertGuidance(buildClaudeWorkerContinuationPrompt(run.tasks[0], 12));
       });
     }

@@ -26,7 +26,7 @@ describe("durable USAP checkpoints", () => {
 
   it("synthetic: persists account receipts immediately and forbids switching account or identity on resume", () => {
     const { root, store, run } = setup();
-    run.model = "claude-code/claude-sonnet-5-5"; run.harness = "claude-code"; run.thinkingLevel = "xhigh"; run.claudeAccount = "primary";
+    run.model = "claude-code/claude-sonnet-5-6"; run.harness = "claude-code"; run.thinkingLevel = "xhigh"; run.claudeAccount = "primary";
     run.tasks[0].subscriptionReceipt = subscriptionReceipt();
     store.save(run, true);
     run.tasks[0].subscriptionReceipt.attested.init = true;
@@ -48,13 +48,22 @@ describe("durable USAP checkpoints", () => {
     expect(reopened.get(successor.id)!.run.tasks[0].subscriptionReceipt).toEqual(run.tasks[0].subscriptionReceipt);
   });
 
+  it("synthetic: a saved run on a route that is no longer pinned stays readable", () => {
+    const { root, store, run } = setup();
+    run.model = "claude-code/claude-opus-5-5"; run.harness = "claude-code"; run.claudeAccount = "primary";
+    run.tasks[0].subscriptionReceipt = subscriptionReceipt(); store.save(run, true); store.close();
+    const reopened = new CheckpointStore(join(root, "parent.jsonl"), join(root, "checkpoints")); stores.push(reopened);
+    expect(reopened.warnings).toEqual([]);
+    expect(reopened.get(run.id)!.run.model).toBe("claude-code/claude-opus-5-5");
+  });
+
   it.each([
     { identityHash: "raw-email@example.test" }, { configMode: "default", configDir: "/synthetic/.claude" },
     { configMode: "explicit", configDir: "relative" }, { account: "unknown" }, { email: "raw@example.test" },
     { attested: { preflight: false, init: true } },
   ])("synthetic: quarantines malformed or unsanitized account receipts %#", (invalid) => {
     const { root, store, run } = setup();
-    run.model = "claude-code/claude-sonnet-5-5"; run.harness = "claude-code"; run.claudeAccount = "primary";
+    run.model = "claude-code/claude-sonnet-5-6"; run.harness = "claude-code"; run.claudeAccount = "primary";
     run.tasks[0].subscriptionReceipt = subscriptionReceipt(); store.save(run, true);
     const path = join(store.directory, `${run.id}.json`);
     const checkpoint = JSON.parse(readFileSync(path, "utf8"));
@@ -67,7 +76,7 @@ describe("durable USAP checkpoints", () => {
 
   const extraAccountRun = () => {
     const made = setup();
-    made.run.model = "claude-code/claude-sonnet-5-5"; made.run.harness = "claude-code"; made.run.claudeAccount = "team-2";
+    made.run.model = "claude-code/claude-sonnet-5-6"; made.run.harness = "claude-code"; made.run.claudeAccount = "team-2";
     made.run.tasks[0].subscriptionReceipt = { ...subscriptionReceipt(), account: "team-2", configMode: "explicit", configDir: "/synthetic/home/.claude-team-2" };
     return made;
   };
@@ -236,7 +245,7 @@ describe("durable USAP checkpoints", () => {
   it("does not promise native resume for an interrupted Claude CLI task", () => {
     const { store, run } = setup();
     run.harness = "claude-code";
-    run.model = "claude-code/claude-opus-5-5";
+    run.model = "claude-code/claude-opus-5-6";
     run.state = "running";
     run.tasks[0].state = "running";
     run.tasks[0].startedAt = Date.now();
@@ -369,7 +378,7 @@ describe("durable USAP checkpoints", () => {
 
   it("preserves Claude quota reset in status and gives content-free recovery in diagnostics", () => {
     const { root, store, run } = setup();
-    run.harness = "claude-code"; run.model = "claude-code/claude-opus-5-5";
+    run.harness = "claude-code"; run.model = "claude-code/claude-opus-5-6";
     run.state = "failed"; run.tasks[0].state = "failed";
     const error = "Claude CLI synthetic error: quota limit reached; resets Oct 7 at 5pm (America/New_York); PRIVATE";
     run.tasks[0].error = error; store.save(run, true); store.close();
@@ -385,7 +394,7 @@ describe("durable USAP checkpoints", () => {
 
   it.each(["medium", "high", "xhigh"])("keeps a Claude Code run's recorded %s effort through a reload and refuses a resume at any other effort", (effort) => {
     const { root, store, run } = setup();
-    run.model = "claude-code/claude-sonnet-5-5"; run.harness = "claude-code"; run.thinkingLevel = effort;
+    run.model = "claude-code/claude-sonnet-5-6"; run.harness = "claude-code"; run.thinkingLevel = effort;
     store.save(run, true); store.close();
     const reopened = new CheckpointStore(join(root, "parent.jsonl"), join(root, "checkpoints")); stores.push(reopened);
     expect(reopened.get(run.id)!.run.thinkingLevel).toBe(effort);

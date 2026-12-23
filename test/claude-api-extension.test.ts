@@ -9,8 +9,8 @@ import { claudeApiReceipt, admitClaudeApiRoute } from "../src/subagents/claude-a
 import { emptyUsage, type WorkerRunner } from "../src/subagents/types.ts";
 import { apiFixture, CANARY_KEY, CANARY_WORKSPACE, NOW, type ApiFixture } from "./helpers/claude-api-fixture.ts";
 
-const SONNET = "claude-code-api/claude-sonnet-5-5";
-const OPUS = "claude-code-api/claude-opus-5-5";
+const SONNET = "claude-code-api/claude-sonnet-5-6";
+const OPUS = "claude-code-api/claude-opus-5-6";
 const dirs: string[] = [];
 let fixture: ApiFixture;
 const saved = process.env[CLAUDE_API_CONFIG_ENV];
@@ -59,7 +59,7 @@ describe("ultraterm_subagents explicit Claude API route", () => {
     expect(seen.run.harness).toBe("claude-code");
     expect(seen.run.model).toBe(SONNET);
     expect(seen.run.thinkingLevel).toBe("medium");
-    expect(seen.run.selection).toMatchObject({ provider: "claude-code-api", modelId: "claude-sonnet-5-5", source: "override", harness: "claude-code", images: false });
+    expect(seen.run.selection).toMatchObject({ provider: "claude-code-api", modelId: "claude-sonnet-5-6", source: "override", harness: "claude-code", images: false });
     expect(seen.task.apiLeafCapUsd).toBe(1);
     expect(result.details.run.model).toBe(SONNET);
     await h.handlers.get("session_shutdown")!({}, h.ctx);
@@ -69,10 +69,10 @@ describe("ultraterm_subagents explicit Claude API route", () => {
     const runner = vi.fn(done);
     const h = harness(runner);
     await h.tools.get("ultraterm_subagents").execute("sub", wave({ harness: "claude-code" }), undefined, undefined, h.ctx);
-    expect(runner.mock.calls[0][0].run.model).toBe("claude-code/claude-sonnet-5-5");
+    expect(runner.mock.calls[0][0].run.model).toBe("claude-code/claude-sonnet-5-6");
     expect(runner.mock.calls[0][0].task.apiLeafCapUsd).toBeUndefined();
-    await h.tools.get("ultraterm_subagents").execute("opus", wave({ model: "claude-code/claude-opus-5-5" }), undefined, undefined, h.ctx);
-    expect(runner.mock.calls[1][0].run.model).toBe("claude-code/claude-opus-5-5");
+    await h.tools.get("ultraterm_subagents").execute("opus", wave({ model: "claude-code/claude-opus-5-6" }), undefined, undefined, h.ctx);
+    expect(runner.mock.calls[1][0].run.model).toBe("claude-code/claude-opus-5-6");
     await h.handlers.get("session_shutdown")!({}, h.ctx);
   });
 
@@ -157,7 +157,7 @@ describe("ultraterm_subagents explicit Claude API route", () => {
 
   it("renders the sanitized receipt in the result text without any secret", () => {
     const admission = admitClaudeApiRoute({ route: SONNET, taskCount: 1 }, fixture.options);
-    const receipt = claudeApiReceipt({ admission, sessionId: "s-1", servedModels: ["claude-sonnet-5-5"], preflight: true, init: true, spentUsd: 0.05 });
+    const receipt = claudeApiReceipt({ admission, sessionId: "s-1", servedModels: ["claude-sonnet-5-6"], preflight: true, init: true, spentUsd: 0.05 });
     const text = renderRunResult({
       version: "1.3", id: "run-render", goal: "g", constraints: [], cwd: "/repo", model: SONNET, harness: "claude-code", thinkingLevel: "xhigh", concurrency: 1, timeoutMs: 1000, maxTurns: 4,
       background: false, state: "done", createdAt: 0, usage: emptyUsage(),

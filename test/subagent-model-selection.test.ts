@@ -54,7 +54,7 @@ describe("synthetic: USAP 1.1 explicit model/profile contract", () => {
     const dir = mkdtempSync(join(tmpdir(), "usap-foreign-catalog-"));
     try {
       writeFileSync(join(dir, "claude-code.json"), JSON.stringify({ id: "claude-code", executable: "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe", profiles: [
-        { id: "opus-5-5", args: ["--model", "claude-opus-5-5"] }, { id: "fable-5-1", args: ["--model", "claude-fable-5-1"] },
+        { id: "opus-5-6", args: ["--model", "claude-opus-5-6"] }, { id: "fable-5-1", args: ["--model", "claude-fable-5-1"] },
       ] }));
       writeFileSync(join(dir, "steak-pi.json"), JSON.stringify({ id: "steak-pi", profiles: [{ id: "custom", args: ["--model", "custom/custom-vision"] }] }));
       const profiles = loadWorkerProfiles(dir);
@@ -360,8 +360,8 @@ describe("synthetic: USAP 1.1 explicit model/profile contract", () => {
 // real staged-image CLI smoke is what proves native Read-image behavior.
 describe("synthetic: P-0579 claude-code staged native Read-image admission (synthetic)", () => {
   const routes = [
-    { route: CLAUDE_CODE_SONNET_ROUTE, model: "claude-sonnet-5-5" },
-    { route: CLAUDE_CODE_OPUS_ROUTE, model: "claude-opus-5-5" },
+    { route: CLAUDE_CODE_SONNET_ROUTE, model: "claude-sonnet-5-6" },
+    { route: CLAUDE_CODE_OPUS_ROUTE, model: "claude-opus-5-6" },
   ] as const;
   it.each(routes)("admits the exact pinned route $route with images=true and no fallback", ({ route, model }) => {
     expect(assertClaudeCodeImageAdmission(route)).toBe(model);
@@ -373,15 +373,15 @@ describe("synthetic: P-0579 claude-code staged native Read-image admission (synt
     expect(selection).not.toHaveProperty("parentProfile");
   });
   it.each([
-    undefined, "", "claude-opus-5-5", "claude-sonnet-5-5", "anthropic/claude-opus-5-5", "claude-code/claude-opus-5",
-    "claude-code/claude-opus-5-5-fast", "claude-code/claude-fable-5-1", " claude-code/claude-opus-5-5",
-    "claude-code/claude-opus-5-5 ", "CLAUDE-CODE/claude-opus-5-5", "claude-code/", "openai-codex/gpt-6.1-terra", "xiaomi/mimo-v2.6-flash",
+    undefined, "", "claude-opus-5-6", "claude-sonnet-5-6", "anthropic/claude-opus-5-6", "claude-code/claude-opus-5",
+    "claude-code/claude-opus-5-6-fast", "claude-code/claude-fable-5-1", " claude-code/claude-opus-5-6",
+    "claude-code/claude-opus-5-6 ", "CLAUDE-CODE/claude-opus-5-6", "claude-code/", "openai-codex/gpt-6.1-terra", "xiaomi/mimo-v2.6-flash",
   ])("refuses a non-exact route %j before any image review starts", (route) => {
-    expect(() => assertClaudeCodeImageAdmission(route)).toThrow(/admits only claude-code\/claude-haiku-5-5, claude-code\/claude-sonnet-5-5, claude-code\/claude-opus-5-5.*no fallback/);
+    expect(() => assertClaudeCodeImageAdmission(route)).toThrow(/admits only claude-code\/claude-haiku-5-5, claude-code\/claude-sonnet-5-6, claude-code\/claude-opus-5-6.*no fallback/);
   });
   it("keeps the two admitted selections distinct instead of defaulting one to the other", () => {
-    expect(resolveClaudeCodeSelection("claude-sonnet-5-5").modelId).toBe("claude-sonnet-5-5");
-    expect(resolveClaudeCodeSelection("claude-opus-5-5").modelId).toBe("claude-opus-5-5");
+    expect(resolveClaudeCodeSelection("claude-sonnet-5-6").modelId).toBe("claude-sonnet-5-6");
+    expect(resolveClaudeCodeSelection("claude-opus-5-6").modelId).toBe("claude-opus-5-6");
   });
   it("never resolves the claude-code harness through the native Pi registry, even for image requests", () => {
     const r = registry();
@@ -439,7 +439,7 @@ describe("synthetic: automatic quota fallback tier (cheapest capable Claude mode
     }
     expect(claudeFallbackTier({ tasks: [leaf()], thinking: "medium" })!.route).toBe(CLAUDE_CODE_HAIKU_ROUTE);
   });
-  it("takes Sonnet 5.5 for substantial code work, requested high/xhigh reasoning and every reviewer, and says why", () => {
+  it("takes Sonnet 5.6 for substantial code work, requested high/xhigh reasoning and every reviewer, and says why", () => {
     const cases = [
       { tasks: [leaf(), leaf({ mayEdit: true, allowBash: true, ownedPaths: ["/tmp/x"] })], why: /edit files and run a shell/ },
       { tasks: [leaf()], thinking: "xhigh" as const, why: /thinking xhigh/ },
@@ -449,7 +449,7 @@ describe("synthetic: automatic quota fallback tier (cheapest capable Claude mode
     ];
     for (const { why, ...dispatch } of cases) {
       const tier = claudeFallbackTier(dispatch);
-      expect(tier).toMatchObject({ route: CLAUDE_CODE_SONNET_ROUTE, model: "claude-sonnet-5-5" });
+      expect(tier).toMatchObject({ route: CLAUDE_CODE_SONNET_ROUTE, model: "claude-sonnet-5-6" });
       expect(tier!.reason).toMatch(why);
     }
   });
@@ -512,12 +512,12 @@ describe("synthetic: durable Claude Code route admission", () => {
   const unknownRoute = "claude-code/claude-test-9-9";
   const profileProfiles = [...BUILTIN_WORKER_PROFILES, { id: "steak-pi/claude-test-9-9", model: unknownRoute }];
   it("admits a pinned route, a catalog id and a route an operator profile names", () => {
-    expect(admitClaudeCodeRoute(CLAUDE_CODE_OPUS_ROUTE, BUILTIN_WORKER_PROFILES)).toMatchObject({ model: "claude-opus-5-5", source: "pinned" });
+    expect(admitClaudeCodeRoute(CLAUDE_CODE_OPUS_ROUTE, BUILTIN_WORKER_PROFILES)).toMatchObject({ model: "claude-opus-5-6", source: "pinned" });
     // Fable 5.2 is a pinned route with exactly the Opus treatment.
     expect(admitClaudeCodeRoute(CLAUDE_CODE_FABLE_ROUTE, BUILTIN_WORKER_PROFILES)).toMatchObject({ model: "claude-fable-5-2", source: "pinned" });
     // A shipped catalog id behind no pinned spelling is admitted from the provider catalog.
-    expect(admitClaudeCodeRoute("claude-code/claude-opus-5-5", [])).toMatchObject({ model: "claude-opus-5-5", source: "pinned" });
-    expect(admitClaudeCodeRoute("claude-code/claude-sonnet-5-5", [])).toMatchObject({ model: "claude-sonnet-5-5", source: "pinned" });
+    expect(admitClaudeCodeRoute("claude-code/claude-opus-5-6", [])).toMatchObject({ model: "claude-opus-5-6", source: "pinned" });
+    expect(admitClaudeCodeRoute("claude-code/claude-sonnet-5-6", [])).toMatchObject({ model: "claude-sonnet-5-6", source: "pinned" });
     expect(admitClaudeCodeRoute(unknownRoute, BUILTIN_WORKER_PROFILES)).toHaveProperty("refused");
     expect(admitClaudeCodeRoute(unknownRoute, profileProfiles)).toMatchObject({ model: "claude-test-9-9", source: "profile" });
     // A harness profile the host passes in may name the route in its args instead of its model.
@@ -525,7 +525,7 @@ describe("synthetic: durable Claude Code route admission", () => {
     expect(claudeCodeRouteOfProfile("steak-pi/claude-test-9-9", profileProfiles)).toEqual({ route: unknownRoute });
     // The gate owns only `claude-code/…` routes: Pi and API routes are somebody else's business.
     expect(admitClaudeCodeRoute("openai-codex/gpt-6.1-terra", profileProfiles)).toBeUndefined();
-    expect(admitClaudeCodeRoute("claude-code-api/claude-opus-5-5", profileProfiles)).toBeUndefined();
+    expect(admitClaudeCodeRoute("claude-code-api/claude-opus-5-6", profileProfiles)).toBeUndefined();
   });
   it("admission is the source of the model id, so an operator-registered id keeps its route", () => {
     const admission = admitClaudeCodeRoute(unknownRoute, profileProfiles);
@@ -555,8 +555,8 @@ describe("synthetic: durable Claude Code route admission", () => {
     expect(claudeCodeModelName("claude-test-9-9")).toBe("Test 9.9");
     expect(claudeCodeModelName("claude-opus-6")).toBe("Opus 6");
     expect(claudeCodeModelName("claude-fable-5-2")).toBe("Fable 5.2");
-    expect(claudeCodeModelName("claude-opus-5-5")).toBe("Opus 5.5");
-    expect(claudeCodeModelName("claude-sonnet-5-5")).toBe("Sonnet 5.5");
+    expect(claudeCodeModelName("claude-opus-5-6")).toBe("Opus 5.6");
+    expect(claudeCodeModelName("claude-sonnet-5-6")).toBe("Sonnet 5.6");
     expect(claudeCodeModelName("claude-haiku-5-5")).toBe("Haiku 5.5");
     // An id it cannot read is reported as itself, never guessed.
     expect(claudeCodeModelName("weird-route")).toBe("weird-route");
@@ -643,12 +643,12 @@ describe("synthetic: profile ids that name a Claude Code route, and honest profi
     const haiku = { id: "steak-pi/haiku-5-5", model: "claude-code/claude-haiku-5-5" };
     expect(claudeCodeRouteOfProfile("steak-pi/haiku-5-5", [haiku])).toEqual({ route: "claude-code/claude-haiku-5-5" });
     expect(claudeCodeRouteOfProfile("steak-pi/haiku-5-5", profiles)).toEqual({ route: "claude-code/claude-haiku-5-5" });
-    expect(claudeCodeRouteOfProfile("sonnet-5-5", profiles)).toEqual({ route: "claude-code/claude-sonnet-5-5" });
-    expect(claudeCodeRouteOfProfile("steak-pi/opus-5-5", profiles)).toEqual({ route: "claude-code/claude-opus-5-5" });
+    expect(claudeCodeRouteOfProfile("sonnet-5-6", profiles)).toEqual({ route: "claude-code/claude-sonnet-5-6" });
+    expect(claudeCodeRouteOfProfile("steak-pi/opus-5-6", profiles)).toEqual({ route: "claude-code/claude-opus-5-6" });
     expect(claudeCodeRouteOfProfile("steak-pi/opencode-go", profiles)).toBeUndefined();
   });
   it("matches a route by name only as <short> or steak-pi/<short>; any other prefix is some other profile", () => {
-    for (const id of ["openrouter/sonnet-5-5", "claude-code-api/haiku-5-5", "anthropic/opus-5-5", "x/steak-pi/haiku-5-5"]) {
+    for (const id of ["openrouter/sonnet-5-6", "claude-code-api/haiku-5-5", "anthropic/opus-5-6", "x/steak-pi/haiku-5-5"]) {
       expect(claudeCodeRouteOfProfile(id, profiles)).toBeUndefined();
     }
     expect(claudeCodeRouteOfProfile("haiku-5-5", [])).toEqual({ route: "claude-code/claude-haiku-5-5" });

@@ -155,11 +155,11 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
 
     describe.each(["primary", "b", "team-2"] as const)("selected account %s", (account) => {
       it.each([
-        { selector: { harness: "claude-code" }, role: "worker", model: "claude-code/claude-sonnet-5-5" },
-        { selector: { harness: "claude-code" }, role: "reviewer", model: "claude-code/claude-opus-5-5" },
-        { selector: { model: "claude-code/claude-sonnet-5-5" }, role: "reviewer", model: "claude-code/claude-sonnet-5-5" },
-        { selector: { model: "claude-code/claude-opus-5-5" }, role: "reviewer", model: "claude-code/claude-opus-5-5" },
-        { selector: { harness: "claude-code", model: "claude-code/claude-opus-5-5" }, role: "worker", model: "claude-code/claude-opus-5-5" },
+        { selector: { harness: "claude-code" }, role: "worker", model: "claude-code/claude-sonnet-5-6" },
+        { selector: { harness: "claude-code" }, role: "reviewer", model: "claude-code/claude-opus-5-6" },
+        { selector: { model: "claude-code/claude-sonnet-5-6" }, role: "reviewer", model: "claude-code/claude-sonnet-5-6" },
+        { selector: { model: "claude-code/claude-opus-5-6" }, role: "reviewer", model: "claude-code/claude-opus-5-6" },
+        { selector: { harness: "claude-code", model: "claude-code/claude-opus-5-6" }, role: "worker", model: "claude-code/claude-opus-5-6" },
       ])("propagates through the coordinator and public receipt without automatic fallback: %j", async ({ selector, role, model }) => {
         if (account === "team-2") stageTeamRegistry();
         const receipt = syntheticClaudeReceipt(account);
@@ -211,15 +211,15 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       { claudeAccount: "b", harness: "pi" },
       { claudeAccount: "b", model: "openai-codex/gpt-6.1-terra" },
       { claudeAccount: "b", harness: "claude-code", model: "openai-codex/gpt-6.1-terra" },
-      { claudeAccount: "b", model: "claude-code-api/claude-sonnet-5-5" },
-      { claudeAccount: "b", harness: "claude-code", model: "claude-code-api/claude-opus-5-5" },
+      { claudeAccount: "b", model: "claude-code-api/claude-sonnet-5-6" },
+      { claudeAccount: "b", harness: "claude-code", model: "claude-code-api/claude-opus-5-6" },
       { claudeAccount: "b", model: "anthropic/claude-opus-5-5" },
-      { claudeAccount: "b", harness: "claude-code", profile: "steak-claude-code/claude-opus-5-5" },
+      { claudeAccount: "b", harness: "claude-code", profile: "steak-claude-code/claude-opus-5-6" },
       { claudeAccount: "b", profile: "steak-pi/gpt-6-1-terra" },
-      { claudeAccount: "b", profile: "sonnet-5-5" },
-      { claudeAccount: "b", model: "claude-opus-5-5" },
-      { claudeAccount: "b", model: "claude-code/claude-opus-5-5/" },
-      { claudeAccount: "b", model: "CLAUDE-CODE/claude-sonnet-5-5" },
+      { claudeAccount: "b", profile: "sonnet-5-6" },
+      { claudeAccount: "b", model: "claude-opus-5-6" },
+      { claudeAccount: "b", model: "claude-code/claude-opus-5-6/" },
+      { claudeAccount: "b", model: "CLAUDE-CODE/claude-sonnet-5-6" },
     ])("rejects invalid account/route inputs before checkpoints or start: %j", async (selector) => {
       const root = mkdtempSync(join(tmpdir(), "usap-account-input-")); dirs.push(root);
       const durable = { root: join(root, "checkpoints"), parent: join(root, "parent.jsonl"), prefix: "account-input" };
@@ -446,7 +446,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
   });
 
   it("exposes independent current and last launch queue snapshots in run/status views", () => {
-    const run = normalizeDispatch({ goal: "queue metadata", tasks: [{ label: "review", task: "bounded review", role: "reviewer" }] }, process.cwd(), "claude-code/claude-opus-5-5", "xhigh", 1_000, () => "queue-view");
+    const run = normalizeDispatch({ goal: "queue metadata", tasks: [{ label: "review", task: "bounded review", role: "reviewer" }] }, process.cwd(), "claude-code/claude-opus-5-6", "xhigh", 1_000, () => "queue-view");
     expect(toRunView(run).tasks[0]).not.toHaveProperty("launchQueue");
     expect(toRunView(run).tasks[0]).not.toHaveProperty("lastLaunchQueue");
     run.tasks[0].state = "starting";
@@ -465,7 +465,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
   it("renders active launch queue status without worker output and preserves the aggregate bound", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(2_000);
     try {
-      const run = normalizeDispatch({ goal: "queue status", tasks: [{ label: "review", task: "bounded review", role: "reviewer" }] }, process.cwd(), "claude-code/claude-opus-5-5", "xhigh", 1_000, () => "queue-status");
+      const run = normalizeDispatch({ goal: "queue status", tasks: [{ label: "review", task: "bounded review", role: "reviewer" }] }, process.cwd(), "claude-code/claude-opus-5-6", "xhigh", 1_000, () => "queue-status");
       const task = run.tasks[0];
       task.state = "starting";
       task.lastLaunchQueue = { tier: "session", provider: "anthropic", reason: "previous wait", since: 500, deadlineAt: 4_500 };
@@ -571,7 +571,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     const h = harness(() => runner);
     h.ctx.modelRegistry.find = () => { throw new Error("must not query Pi models"); };
     h.ctx.modelRegistry.getAvailable = () => { throw new Error("must not query Pi models"); };
-    for (const model of ["claude-code/claude-sonnet-5-5", "claude-code/claude-opus-5-5"]) {
+    for (const model of ["claude-code/claude-sonnet-5-6", "claude-code/claude-opus-5-6"]) {
       const result = await h.tools.get("ultraterm_subagents").execute("image", {
         goal: "Inspect staged image", harness: "claude-code", model, requireImages: true,
         tasks: [{ label: "image", task: "Read staged.png", role: "reviewer" }],
@@ -581,7 +581,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       expect(runner.mock.calls.at(-1)?.[0].run.selection?.images).toBe(true);
     }
     await expect(h.tools.get("ultraterm_subagents").execute("wrong", {
-      goal: "Wrong route", harness: "claude-code", model: "claude-code/claude-sonnet-5-5-other", requireImages: true,
+      goal: "Wrong route", harness: "claude-code", model: "claude-code/claude-sonnet-5-6-other", requireImages: true,
       tasks: [{ label: "image", task: "Read staged.png" }],
     }, undefined, undefined, h.ctx)).rejects.toThrow(/runs only/);
     expect(runner).toHaveBeenCalledTimes(2);
@@ -593,12 +593,12 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     const h = harness(() => runner);
     h.ctx.modelRegistry.find = () => { throw new Error("must not query Pi models"); };
     h.ctx.modelRegistry.getAvailable = () => { throw new Error("must not query Pi models"); };
-    for (const route of [{ harness: "claude-code" }, { model: "claude-code/claude-opus-5-5" }, {}]) {
+    for (const route of [{ harness: "claude-code" }, { model: "claude-code/claude-opus-5-6" }, {}]) {
       const result = await h.tools.get("ultraterm_subagents").execute("review", {
         goal: "Opus Pass", ...route, tasks: [{ label: "Review", task: "Read only", role: "reviewer" }],
       }, undefined, undefined, h.ctx);
       expect(result.details.run.harness).toBe("claude-code");
-      expect(result.details.run.model).toBe("claude-code/claude-opus-5-5");
+      expect(result.details.run.model).toBe("claude-code/claude-opus-5-6");
       // Only a requested route is `override`; the implicit review wave's route was chosen automatically.
       expect(result.details.run.selection.automaticReview).toBe(Object.keys(route).length === 0 ? true : undefined);
       expect(result.details.run.selection.source).toBe(Object.keys(route).length === 0 ? "automatic-review" : "override");
@@ -636,7 +636,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       await expect(h.tools.get("ultraterm_subagents").execute("bad", { ...base, thinking }, undefined, undefined, h.ctx)).rejects.toThrow(/ClaudeCodeEffortError|Claude Code effort must be medium, high, xhigh/);
     }
     await expect(h.tools.get("ultraterm_subagents").execute("bad", { ...base, thinking: "high" }, undefined, undefined, h.ctx)).rejects.toThrow(/high effort needs a concrete task benefit in thinkingReason/);
-    await expect(h.tools.get("ultraterm_subagents").execute("bad", { ...base, model: "anthropic/claude-opus-5-5" }, undefined, undefined, h.ctx)).rejects.toThrow(/runs only claude-code\/claude-haiku-5-5 or claude-code\/claude-sonnet-5-5 or claude-code\/claude-opus-5-5/);
+    await expect(h.tools.get("ultraterm_subagents").execute("bad", { ...base, model: "anthropic/claude-opus-5-6" }, undefined, undefined, h.ctx)).rejects.toThrow(/runs only claude-code\/claude-haiku-5-5 or claude-code\/claude-sonnet-5-6 or claude-code\/claude-opus-5-6/);
     expect(runner).not.toHaveBeenCalled();
     const writer = await h.tools.get("ultraterm_subagents").execute("ok", { ...base, tasks: [{ label: "write", task: "write", role: "worker", mayEdit: true, allowBash: true, ownedPaths: [h.ctx.cwd] }] }, undefined, undefined, h.ctx);
     expect(writer.isError).not.toBe(true);
@@ -646,25 +646,25 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     expect(leaf.allowBash).toBe(true);
     expect(leaf.ownedPaths).toHaveLength(1);
     expect(runner.mock.calls[0][0].run.harness).toBe("claude-code");
-    // Routine Claude work defaults to Sonnet 5.5 at medium effort, which preserves Opus quota.
-    expect(writer.details.run.model).toBe("claude-code/claude-sonnet-5-5");
-    expect(writer.details.run.selection.modelId).toBe("claude-sonnet-5-5");
+    // Routine Claude work defaults to Sonnet 5.6 at medium effort, which preserves Opus quota.
+    expect(writer.details.run.model).toBe("claude-code/claude-sonnet-5-6");
+    expect(writer.details.run.selection.modelId).toBe("claude-sonnet-5-6");
     expect(runner.mock.calls[0][0].run.thinkingLevel).toBe("medium");
     await h.handlers.get("session_shutdown")!({}, h.ctx);
   });
 
-  it("runs Sonnet 5.5 for claude-code workers and escalates to Opus 5.5 only for reviews or an explicit Opus route", async () => {
+  it("runs Sonnet 5.6 for claude-code workers and escalates to Opus 5.6 only for reviews or an explicit Opus route", async () => {
     const runner = vi.fn(async (_context: Parameters<WorkerRunner>[0]) => ({ state: "done" as const, output: "ok", turns: 1, usage: emptyUsage() }));
     const h = harness(() => runner);
     const work = [{ label: "Work", task: "Inspect", role: "worker" }];
     const review = [{ label: "Review", task: "Review", role: "reviewer" }];
     const cases: Array<[Record<string, unknown>, string]> = [
-      [{ harness: "claude-code", tasks: work }, "claude-code/claude-sonnet-5-5"],
-      [{ model: "claude-code/claude-sonnet-5-5", tasks: work }, "claude-code/claude-sonnet-5-5"],
-      [{ harness: "claude-code", tasks: review }, "claude-code/claude-opus-5-5"],
-      [{ tasks: review }, "claude-code/claude-opus-5-5"],
-      [{ model: "claude-code/claude-opus-5-5", tasks: work }, "claude-code/claude-opus-5-5"],
-      [{ harness: "claude-code", model: "claude-code/claude-sonnet-5-5", tasks: review }, "claude-code/claude-sonnet-5-5"],
+      [{ harness: "claude-code", tasks: work }, "claude-code/claude-sonnet-5-6"],
+      [{ model: "claude-code/claude-sonnet-5-6", tasks: work }, "claude-code/claude-sonnet-5-6"],
+      [{ harness: "claude-code", tasks: review }, "claude-code/claude-opus-5-6"],
+      [{ tasks: review }, "claude-code/claude-opus-5-6"],
+      [{ model: "claude-code/claude-opus-5-6", tasks: work }, "claude-code/claude-opus-5-6"],
+      [{ harness: "claude-code", model: "claude-code/claude-sonnet-5-6", tasks: review }, "claude-code/claude-sonnet-5-6"],
     ];
     for (const [route, expected] of cases) {
       const result = await h.tools.get("ultraterm_subagents").execute("route", { goal: "route", routeReason: "Explicit route under test: this case exercises the named route itself.", ...route }, undefined, undefined, h.ctx);
@@ -686,8 +686,8 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       [{ harness: "claude-code", tasks: work }, "medium"],
       [{ harness: "claude-code", thinking: "medium", tasks: work }, "medium"],
       [{ harness: "claude-code", thinking: "high", thinkingReason: reason, tasks: work }, "high"],
-      [{ model: "claude-code/claude-sonnet-5-5", thinking: "xhigh", thinkingReason: reason, tasks: work }, "xhigh"],
-      [{ model: "claude-code/claude-opus-5-5", thinking: "high", thinkingReason: reason, tasks: review }, "high"],
+      [{ model: "claude-code/claude-sonnet-5-6", thinking: "xhigh", thinkingReason: reason, tasks: work }, "xhigh"],
+      [{ model: "claude-code/claude-opus-5-6", thinking: "high", thinkingReason: reason, tasks: review }, "high"],
       // The automatic review route takes the requested effort instead of refusing a non-xhigh one.
       [{ thinking: "xhigh", thinkingReason: reason, tasks: review }, "xhigh"],
       [{ thinking: "medium", tasks: review }, "medium"],
@@ -710,7 +710,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
   it("uses the operator's per-model effort by default and reports its source in the note and receipt", async () => {
     const fixture = routingFixture();
     setRoutingConfigOverride({ ...fixture, claudeCodeDefaults: { ...(fixture.claudeCodeDefaults as Record<string, unknown>),
-      effort: { "claude-sonnet-5-5": "xhigh", "claude-opus-5-5": "high" } } });
+      effort: { "claude-sonnet-5-6": "xhigh", "claude-opus-5-6": "high" } } });
     const runner = vi.fn(async (_context: Parameters<WorkerRunner>[0]) => ({ state: "done" as const, output: "ok", turns: 1, usage: emptyUsage() }));
     const h = harness(() => runner);
     const work = [{ label: "Work", task: "Inspect", role: "worker" }];
@@ -728,7 +728,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       expect(explicit.details.summary.effort).toEqual({ level: "medium", source: "thinking" });
       expect(explicit.content[0].text).toContain("effort medium (thinking)");
       // The configured effort follows the exact model, not the harness alone.
-      const other = await dispatch.execute("other", { goal: "other model", model: "claude-code/claude-opus-5-5", routeReason: "Explicit route under test: this case exercises the named route itself.", tasks: work }, undefined, undefined, h.ctx);
+      const other = await dispatch.execute("other", { goal: "other model", model: "claude-code/claude-opus-5-6", routeReason: "Explicit route under test: this case exercises the named route itself.", tasks: work }, undefined, undefined, h.ctx);
       expect(other.details.run.thinkingLevel).toBe("high");
       expect(other.details.summary.effort).toEqual({ level: "high", source: "claudeCodeDefaults.effort" });
     } finally {
@@ -1017,7 +1017,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       goal: "relay",
       harness: harnessRoute,
       routeReason: "Explicit route under test: this case exercises the named route itself.",
-      model: harnessRoute === "claude-code" ? "claude-code/claude-sonnet-5-5" : "openai-codex/gpt-6.1-terra",
+      model: harnessRoute === "claude-code" ? "claude-code/claude-sonnet-5-6" : "openai-codex/gpt-6.1-terra",
       background: true,
       tasks: [{ label: "one", task: "one" }],
     }, undefined, undefined, h.ctx);
@@ -1839,7 +1839,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       if (overrides.account) run.tasks[0].providerAccount = overrides.account;
       if (overrides.reviewFallback) run.tasks[0].reviewFallback = overrides.reviewFallback;
       if (overrides.privilege) Object.assign(run.tasks[0], overrides.privilege === "write" ? { mayEdit: true, ownedPaths: [join(root, "safe.ts")] } : { allowBash: true });
-      if (overrides.claude) { run.harness = "claude-code"; run.selection = overrides.selection ?? { ...resolveClaudeCodeSelection("claude-opus-5-5") }; }
+      if (overrides.claude) { run.harness = "claude-code"; run.selection = overrides.selection ?? { ...resolveClaudeCodeSelection("claude-opus-5-6") }; }
       run.tasks[1].state = "done";
       Object.assign(run.tasks[0], { state: "failed", startedAt: Date.now(), turns: 12, error: turnLimit(12), outcome: "partial", partialReason: "turn_budget", partialSummary: "Turn budget reached after 12/12 turns" });
       run.state = "failed";
@@ -1855,7 +1855,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     const resume = (h: ReturnType<typeof harness>, runId: string) => h.tools.get("ultraterm_hub").execute("hub", { action: "resume", runId }, undefined, undefined, h.ctx);
 
     it("synthetic: legacy Claude history without an account receipt refuses before spending its resume", async () => {
-      const checkpoint = partialCheckpoint("claude-legacy-identity", { model: "claude-code/claude-opus-5-5", thinkingLevel: "xhigh", claude: true });
+      const checkpoint = partialCheckpoint("claude-legacy-identity", { model: "claude-code/claude-opus-5-6", thinkingLevel: "xhigh", claude: true });
       const store = new CheckpointStore(checkpoint.durable.parent, checkpoint.durable.root, checkpoint.durable.parent);
       const old = store.get(checkpoint.run.id)!.run; delete old.tasks[0].subscriptionReceipt;
       store.save(old, true); store.close();
@@ -1870,7 +1870,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     });
 
     it.each(["primary", "b"] as const)("synthetic: carries selected Claude account %s and its identity receipt across durable resume", async (account) => {
-      const checkpoint = partialCheckpoint(`claude-account-${account}`, { model: "claude-code/claude-opus-5-5", thinkingLevel: "xhigh", claude: true });
+      const checkpoint = partialCheckpoint(`claude-account-${account}`, { model: "claude-code/claude-opus-5-6", thinkingLevel: "xhigh", claude: true });
       const receipt = syntheticClaudeReceipt(account);
       const store = new CheckpointStore(checkpoint.durable.parent, checkpoint.durable.root, checkpoint.durable.parent);
       try {
@@ -1892,7 +1892,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       await h.handlers.get("session_start")!({}, h.ctx);
       try {
         const resumed = await resume(h, checkpoint.run.id);
-        expect(resumed.details.run).toMatchObject({ claudeAccount: account, harness: "claude-code", model: "claude-code/claude-opus-5-5", resumedFrom: checkpoint.run.id, tasks: [{ subscriptionReceipt: receipt }] });
+        expect(resumed.details.run).toMatchObject({ claudeAccount: account, harness: "claude-code", model: "claude-code/claude-opus-5-6", resumedFrom: checkpoint.run.id, tasks: [{ subscriptionReceipt: receipt }] });
         expect(resumed.details.run.tasks).toHaveLength(1);
         await vi.waitFor(() => expect(seen).toHaveLength(1));
         expect(seen[0]).toEqual({ account, receipt, sessionId: checkpoint.run.tasks[0].claudeSessionId, model: checkpoint.run.model });
@@ -1906,7 +1906,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     });
 
     it("synthetic: router refusal on a selected Claude resume cannot reserve a successor or launch the default account", async () => {
-      const checkpoint = partialCheckpoint("claude-account-resume-refused", { model: "claude-code/claude-opus-5-5", thinkingLevel: "xhigh", claude: true });
+      const checkpoint = partialCheckpoint("claude-account-resume-refused", { model: "claude-code/claude-opus-5-6", thinkingLevel: "xhigh", claude: true });
       const receipt = syntheticClaudeReceipt("b");
       const store = new CheckpointStore(checkpoint.durable.parent, checkpoint.durable.root, checkpoint.durable.parent);
       try {
@@ -2054,7 +2054,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     });
 
     it("resumes a Claude Code partial once on its pinned Opus route, and refuses a changed Claude route", async () => {
-      const claude = partialCheckpoint("claude-resume", { model: "claude-code/claude-opus-5-5", thinkingLevel: "xhigh", claude: true });
+      const claude = partialCheckpoint("claude-resume", { model: "claude-code/claude-opus-5-6", thinkingLevel: "xhigh", claude: true });
       const seen: Array<{ harness?: string; model: string; maxTurns: number; claudeSessionId?: string }> = [];
       const h = harness(() => async ({ run: context, task }) => {
         seen.push({ harness: context.harness, model: context.model, maxTurns: context.maxTurns, claudeSessionId: task.claudeSessionId });
@@ -2063,25 +2063,33 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       h.ctx.modelRegistry.find = () => { throw new Error("must not query Pi models"); };
       await h.handlers.get("session_start")!({}, h.ctx);
       const resumed = await resume(h, claude.run.id);
-      expect(resumed.details.run).toMatchObject({ harness: "claude-code", model: "claude-code/claude-opus-5-5", resumedFrom: claude.run.id });
+      expect(resumed.details.run).toMatchObject({ harness: "claude-code", model: "claude-code/claude-opus-5-6", resumedFrom: claude.run.id });
       await vi.waitFor(() => expect(seen).toHaveLength(1));
-      expect(seen[0]).toEqual({ harness: "claude-code", model: "claude-code/claude-opus-5-5", maxTurns: 12, claudeSessionId: claude.run.tasks[0].claudeSessionId });
+      expect(seen[0]).toEqual({ harness: "claude-code", model: "claude-code/claude-opus-5-6", maxTurns: 12, claudeSessionId: claude.run.tasks[0].claudeSessionId });
       await expect(resume(h, claude.run.id)).rejects.toThrow(/Already resumed/);
       await h.handlers.get("session_shutdown")!({}, h.ctx);
 
       // A checkpoint whose recorded selection names another Claude route is a changed route.
-      const other = { ...resolveClaudeCodeSelection("claude-sonnet-5-5") };
-      const stale = partialCheckpoint("claude-stale", { model: "claude-code/claude-opus-5-5", thinkingLevel: "xhigh", claude: true });
+      const other = { ...resolveClaudeCodeSelection("claude-sonnet-5-6") };
+      const stale = partialCheckpoint("claude-stale", { model: "claude-code/claude-opus-5-6", thinkingLevel: "xhigh", claude: true });
       const store = new CheckpointStore(stale.durable.parent, stale.durable.root, stale.durable.parent);
       const record = store.get(stale.run.id)!.run; record.selection = other; store.save(record, true); store.close();
       const k = harness(() => async () => { throw new Error("must not launch"); }, stale.durable);
       await k.handlers.get("session_start")!({}, k.ctx);
-      await expect(resume(k, stale.run.id)).rejects.toThrow(/Resume refused: the route changed \(checkpoint claude-code\/claude-sonnet-5-5, run claude-code\/claude-opus-5-5/);
+      await expect(resume(k, stale.run.id)).rejects.toThrow(/Resume refused: the route changed \(checkpoint claude-code\/claude-sonnet-5-6, run claude-code\/claude-opus-5-6/);
       await k.handlers.get("session_shutdown")!({}, k.ctx);
     });
 
+    it.each(["opus", "sonnet"])("refuses to resume a saved %s 5.5 run, naming the current routes, and never moves it", async (family) => {
+      const old = partialCheckpoint(`claude-resume-old-${family}`, { model: `claude-code/claude-${family}-5-5`, thinkingLevel: "xhigh", claude: true });
+      const h = harness(() => async () => { throw new Error("must not launch"); }, old.durable);
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await expect(resume(h, old.run.id)).rejects.toThrow(new RegExp(`Resume refused: .*claude-code/claude-${family}-5-6.*claude-code/claude-${family}-5-5 is none of those`));
+      await h.handlers.get("session_shutdown")!({}, h.ctx);
+    });
+
     it.each(["medium", "high", "xhigh"])("resumes a Claude Code partial at the %s effort it was recorded with", async (effort) => {
-      const claude = partialCheckpoint(`claude-resume-effort-${effort}`, { model: "claude-code/claude-opus-5-5", thinkingLevel: effort, claude: true });
+      const claude = partialCheckpoint(`claude-resume-effort-${effort}`, { model: "claude-code/claude-opus-5-6", thinkingLevel: effort, claude: true });
       const seen: string[] = [];
       const h = harness(() => async ({ run: context }) => {
         seen.push(context.thinkingLevel);
@@ -2090,13 +2098,13 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       h.ctx.modelRegistry.find = () => { throw new Error("must not query Pi models"); };
       await h.handlers.get("session_start")!({}, h.ctx);
       const resumed = await resume(h, claude.run.id);
-      expect(resumed.details.run).toMatchObject({ harness: "claude-code", model: "claude-code/claude-opus-5-5", resumedFrom: claude.run.id, thinkingLevel: effort });
+      expect(resumed.details.run).toMatchObject({ harness: "claude-code", model: "claude-code/claude-opus-5-6", resumedFrom: claude.run.id, thinkingLevel: effort });
       await vi.waitFor(() => expect(seen).toEqual([effort]));
       await h.handlers.get("session_shutdown")!({}, h.ctx);
     });
 
     it.each(["low", "max"])("refuses to resume a Claude Code partial recorded at the unsupported %s effort", async (effort) => {
-      const claude = partialCheckpoint(`claude-resume-bad-effort-${effort}`, { model: "claude-code/claude-opus-5-5", thinkingLevel: effort, claude: true });
+      const claude = partialCheckpoint(`claude-resume-bad-effort-${effort}`, { model: "claude-code/claude-opus-5-6", thinkingLevel: effort, claude: true });
       const h = harness(() => async () => { throw new Error("must not launch"); }, claude.durable);
       await h.handlers.get("session_start")!({}, h.ctx);
       await expect(resume(h, claude.run.id)).rejects.toThrow(new RegExp(`Resume refused: Claude Code runs only at medium, high, xhigh, not ${effort}`));
@@ -2108,7 +2116,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       const model = `${astra.provider}/${astra.id}`;
       const selection = { provider: astra.provider, modelId: astra.id, source: "automatic-review", reviewRequiresImages: true, images: true, tools: true };
       const { durable, run } = partialCheckpoint("resume-visual", { model, selection });
-      setRoutingConfigOverride({ implicitReview: { route: "claude-code/claude-opus-5-5", imageRoute: model },
+      setRoutingConfigOverride({ implicitReview: { route: "claude-code/claude-opus-5-6", imageRoute: model },
         subscriptionRouteChecks: [{ provider: "openai", host: "api.openai.com", api: astra.api, oauth: true, exact: true, modelPattern: "gpt-", pathPattern: "^/v1/?$" }] });
       const runner = vi.fn(async () => ({ state: "done" as const, output: "reviewed", turns: 1, usage: emptyUsage() }));
       const h = harness(() => runner, durable);
@@ -2128,7 +2136,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     });
 
     it("keeps automatic review provenance on a resumed Terra fallback review instead of recording an override", async () => {
-      const reviewFallback = { from: "claude-code/claude-opus-5-5", to: "openai-codex/gpt-6.1-terra", reason: "no-eligible-claude" } as const;
+      const reviewFallback = { from: "claude-code/claude-opus-5-6", to: "openai-codex/gpt-6.1-terra", reason: "no-eligible-claude" } as const;
       const selection = { provider: "openai-codex", modelId: "gpt-6.1-terra", source: "automatic-review-fallback", automaticReview: true, harness: "pi", images: false, tools: true };
       const { durable, run } = partialCheckpoint("resume-review-fallback", { selection, reviewFallback });
       const seen: Array<{ source?: string; fallback?: TaskRecord["reviewFallback"] }> = [];
@@ -2151,7 +2159,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       { privilege: "write", source: "override" },
       { privilege: "shell", source: "override" },
     ] as const)("refuses a legacy automatic-fallback checkpoint with an unfinished privileged reviewer (%j) before any resume state changes", async ({ privilege, source }) => {
-      const reviewFallback = { from: "claude-code/claude-opus-5-5", to: "openai-codex/gpt-6.1-terra", reason: "no-eligible-claude" } as const;
+      const reviewFallback = { from: "claude-code/claude-opus-5-6", to: "openai-codex/gpt-6.1-terra", reason: "no-eligible-claude" } as const;
       const selection = { provider: "openai-codex", modelId: "gpt-6.1-terra", source, automaticReview: true, harness: "pi", images: false, tools: true };
       const { durable, run } = partialCheckpoint(`legacy-fallback-${source}-${privilege}`, { selection, reviewFallback, privilege });
       const launches: string[] = [];
@@ -2177,9 +2185,9 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     });
 
     it("keeps automatic review provenance on a resumed implicit Claude review, without carrying a mid-run Terra fallback onto Claude", async () => {
-      const selection = { ...resolveClaudeCodeSelection("claude-opus-5-5"), source: "automatic-review" as const, automaticReview: true };
-      const reviewFallback = { from: "claude-code/claude-opus-5-5", to: "openai-codex/gpt-6.1-terra", reason: "quota" } as const;
-      const review = partialCheckpoint("resume-automatic-review", { model: "claude-code/claude-opus-5-5", thinkingLevel: "xhigh", claude: true, selection, reviewFallback });
+      const selection = { ...resolveClaudeCodeSelection("claude-opus-5-6"), source: "automatic-review" as const, automaticReview: true };
+      const reviewFallback = { from: "claude-code/claude-opus-5-6", to: "openai-codex/gpt-6.1-terra", reason: "quota" } as const;
+      const review = partialCheckpoint("resume-automatic-review", { model: "claude-code/claude-opus-5-6", thinkingLevel: "xhigh", claude: true, selection, reviewFallback });
       const seen: Array<{ source?: string; fallback?: TaskRecord["reviewFallback"] }> = [];
       const h = harness(() => async ({ run: context, task }) => {
         seen.push({ source: context.selection?.source, fallback: task.reviewFallback });
@@ -2188,7 +2196,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       h.ctx.modelRegistry.find = () => { throw new Error("must not query Pi models"); };
       await h.handlers.get("session_start")!({}, h.ctx);
       const resumed = await resume(h, review.run.id);
-      expect(resumed.details.run.selection).toMatchObject({ provider: "claude-code", modelId: "claude-opus-5-5", source: "automatic-review" });
+      expect(resumed.details.run.selection).toMatchObject({ provider: "claude-code", modelId: "claude-opus-5-6", source: "automatic-review" });
       expect(resumed.details.run.selection.automaticReview).toBeUndefined();
       await vi.waitFor(() => expect(seen).toEqual([{ source: "automatic-review", fallback: undefined }]));
       await h.handlers.get("session_shutdown")!({}, h.ctx);
@@ -2259,7 +2267,7 @@ describe("synthetic: fresh Go parent dispatch to isolated authenticated Terra", 
       : kind === "explicit-profile" ? { profile: "steak-pi/gpt-6-1-terra" } : {};
     const result = await h.tools.get("ultraterm_subagents").execute("go-sol", { goal: "bounded review", ...selector,
       tasks: [{ label: "Review", task: "Inspect only", role: "reviewer" }] }, undefined, undefined, h.ctx);
-    expect(result.details.run.model).toBe(kind === "opus-first" ? "claude-code/claude-opus-5-5" : "openai-codex/gpt-6.1-terra");
+    expect(result.details.run.model).toBe(kind === "opus-first" ? "claude-code/claude-opus-5-6" : "openai-codex/gpt-6.1-terra");
     // A no-Claude fallback is automatic, never an operator-requested `override`; explicit routes stay `override`.
     expect(result.details.run.selection.source).toBe(kind === "claude-unavailable" ? "automatic-review-fallback" : kind === "opus-first" ? "automatic-review" : "override");
     expect(createRuntime).toHaveBeenCalledWith(isolatedAgentPaths(isolatedCodexAgentDir("fallback")));
@@ -2276,7 +2284,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
   const NOW = 1_793_164_649;
   const SOL_ROUTE = "openai-codex/gpt-6.1-terra";
   const GO_ROUTE = "opencode-go/deepseek-v4.1-flash";
-  const OPUS_ROUTE = "claude-code/claude-opus-5-5";
+  const OPUS_ROUTE = "claude-code/claude-opus-5-6";
   const OPENROUTER_ROUTE = "openrouter/deepseek/deepseek-v4.1-flash-1017:exacto";
   const solModel = { provider: "openai-codex", id: "gpt-6.1-terra", api: "openai-codex-responses", baseUrl: "https://chatgpt.com/backend-api", input: ["text", "image"] };
   const goModel = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions", baseUrl: "https://opencode.ai/zen/go/v1", input: ["text"] };
@@ -2631,9 +2639,9 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
       const { h, accountCommand } = quotaHarness(status({ codex: solUp, go: goUp, claude: claudeUp }), runner);
       try {
         const reviewer = { tasks: [{ label: "audit", task: "Review the staged diff", role: "reviewer", allowBash: true }] };
-        await expect(dispatch(h, { ...reviewer, harness: "claude-code", model: "claude-code/claude-sonnet-5-5" }))
+        await expect(dispatch(h, { ...reviewer, harness: "claude-code", model: "claude-code/claude-sonnet-5-6" }))
           .rejects.toThrow(/^claude-review-shell-refused: allowBash was requested for read-only reviewer "audit"/);
-        await expect(dispatch(h, { ...reviewer, harness: "claude-code", model: "claude-code/claude-sonnet-5-5", background: true }))
+        await expect(dispatch(h, { ...reviewer, harness: "claude-code", model: "claude-code/claude-sonnet-5-6", background: true }))
           .rejects.toThrow(/claude-review-shell-refused/);
         // Refused before admission, checkpoint or worker: no runner call and no route resolution.
         expect(runner).not.toHaveBeenCalled();
@@ -2645,9 +2653,9 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
       const runner = done();
       const { h } = quotaHarness(status({ codex: solUp, go: goUp, claude: claudeUp }), runner);
       try {
-        const result = await dispatch(h, { tasks: [{ label: "audit", task: "Review the staged diff", role: "reviewer" }], harness: "claude-code", model: "claude-code/claude-sonnet-5-5" });
-        expect(result.details.run).toMatchObject({ harness: "claude-code", model: "claude-code/claude-sonnet-5-5" });
-        const worker = await dispatch(h, { tasks: [{ label: "build", task: "Implement and test", role: "worker", mayEdit: true, ownedPaths: ["src/x.ts"], allowBash: true }], harness: "claude-code", model: "claude-code/claude-sonnet-5-5" });
+        const result = await dispatch(h, { tasks: [{ label: "audit", task: "Review the staged diff", role: "reviewer" }], harness: "claude-code", model: "claude-code/claude-sonnet-5-6" });
+        expect(result.details.run).toMatchObject({ harness: "claude-code", model: "claude-code/claude-sonnet-5-6" });
+        const worker = await dispatch(h, { tasks: [{ label: "build", task: "Implement and test", role: "worker", mayEdit: true, ownedPaths: ["src/x.ts"], allowBash: true }], harness: "claude-code", model: "claude-code/claude-sonnet-5-6" });
         expect(worker.details.run.harness).toBe("claude-code");
         expect(runner).toHaveBeenCalledTimes(2);
       } finally { await shutdown(h); }
@@ -2656,9 +2664,9 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
     it.each([
       ["a plain read/scout leaf", { tasks: plain }, "claude-code/claude-haiku-5-5", /^Haiku 5\.5: ordinary leaves/, "medium"],
       ["a worker leaf that edits without a shell", { tasks: [{ label: "doc", task: "Edit the doc", role: "worker", mayEdit: true, ownedPaths: ["docs/x.md"] }] }, "claude-code/claude-haiku-5-5", /ordinary leaves/, "medium"],
-      ["a mayEdit + allowBash leaf", { tasks: [{ label: "build", task: "Implement and test", role: "worker", mayEdit: true, ownedPaths: ["src/x.ts"], allowBash: true }] }, "claude-code/claude-sonnet-5-5", /^Sonnet 5\.5: substantial code work/, "medium"],
-      ["a requested xhigh effort", { tasks: plain, thinking: "xhigh", thinkingReason: "Cross-module reasoning is required here" }, "claude-code/claude-sonnet-5-5", /thinking xhigh was requested/, "xhigh"],
-      ["a requested high effort", { tasks: plain, thinking: "high", thinkingReason: "Cross-module reasoning is required here" }, "claude-code/claude-sonnet-5-5", /thinking high was requested/, "high"],
+      ["a mayEdit + allowBash leaf", { tasks: [{ label: "build", task: "Implement and test", role: "worker", mayEdit: true, ownedPaths: ["src/x.ts"], allowBash: true }] }, "claude-code/claude-sonnet-5-6", /^Sonnet 5\.6: substantial code work/, "medium"],
+      ["a requested xhigh effort", { tasks: plain, thinking: "xhigh", thinkingReason: "Cross-module reasoning is required here" }, "claude-code/claude-sonnet-5-6", /thinking xhigh was requested/, "xhigh"],
+      ["a requested high effort", { tasks: plain, thinking: "high", thinkingReason: "Cross-module reasoning is required here" }, "claude-code/claude-sonnet-5-6", /thinking high was requested/, "high"],
     ])("falls to the claude-code subscription route for %s when Go and Terra are both exhausted, at the dispatch's effort", async (_name, wave, expected, tierText, effort) => {
       const runner = done();
       const { h, selected } = quotaHarness(status({ codex: solOut, go: goOut, claude: claudeUp }), runner);
@@ -2675,7 +2683,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
         expect(run.selection.fallbackReason).toMatch(/OpenCode Go: every Go account is unavailable.*GPT-6\.1 Terra: every GPT account is unavailable/);
         expect(result.content[0].text).toMatch(/Route note: none of OpenCode Go, GPT-6\.1 Terra, OpenRouter DeepSeek V4\.1 Flash could launch/);
         expect(result.content[0].text).toContain(`work needs verification: review it with an expert reviewer wave (all-reviewer waves default to model ${OPUS_ROUTE})`);
-        expect(result.content[0].text).toContain(`${expected.endsWith("haiku-5-5") ? "Haiku" : "Sonnet"} 5.5 work needs verification`);
+        expect(result.content[0].text).toContain(`${expected.endsWith("haiku-5-5") ? "Haiku 5.5" : "Sonnet 5.6"} work needs verification`);
         expect(renderRunResult(run)).toContain("tier: requires expert verification");
         expect(runner.mock.calls[0][0].run).toMatchObject({ model: expected, harness: "claude-code", thinkingLevel: effort });
         expect(result.content[0].text).toContain(`at ${effort} effort (subscription)`);
@@ -3006,7 +3014,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
       ])("refuses %s in a noClaude project before any review starts, even when Claude is up", async (_name, extra, fallbackNote) => {
         const runner = done();
         const { h, selected } = withPolicy(status({ codex: solUp, go: goUp, claude: claudeUp }), runner, { noClaudeProjects: "$project" });
-        if (Object.keys(extra).length === 0) setRoutingConfigOverride({ implicitReview: { route: "claude-code/claude-opus-5-5" } });
+        if (Object.keys(extra).length === 0) setRoutingConfigOverride({ implicitReview: { route: "claude-code/claude-opus-5-6" } });
         try {
           const refused = dispatch(h, { ...extra, tasks: [{ label: "review", task: "Review the diff", role: "reviewer" }] });
           await expect(refused).rejects.toThrow(/implicit review cannot run: Claude review route .*Claude is not allowed for this project \(policy noClaudeProjects: .+\)/);
@@ -3026,7 +3034,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
       try {
         const result = await dispatch(h, { tasks: plain, thinking: "high", thinkingReason: "Careful reasoning is needed for this leaf" });
         expect(runner).toHaveBeenCalledTimes(1);
-        expect(runner.mock.calls[0][0].run).toMatchObject({ harness: "claude-code", model: "claude-code/claude-sonnet-5-5", thinkingLevel: "high" });
+        expect(runner.mock.calls[0][0].run).toMatchObject({ harness: "claude-code", model: "claude-code/claude-sonnet-5-6", thinkingLevel: "high" });
         expect(result.details.run.selection.fallbackReason).toMatch(/thinking high was requested/);
       } finally { await shutdown(h); }
     });
@@ -3163,7 +3171,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
         const { h } = quotaHarness(status({ codex: solOut, go: goUp, claude: claudeUp }), runner);
         try {
           const result = await dispatch(h, { requireImages: true, tasks: [{ label: "fix", task: "Read staged.png and fix", role: "worker", mayEdit: true, ownedPaths: ["src/x.ts"], allowBash: true }] });
-          expect(result.details.run.model).toBe("claude-code/claude-sonnet-5-5");
+          expect(result.details.run.model).toBe("claude-code/claude-sonnet-5-6");
         } finally { await shutdown(h); }
       });
       it("refuses synchronously naming every cause when the Claude accounts are out too", async () => {
@@ -3268,7 +3276,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
 
     it.each([
       ["by model", { model: "claude-code/claude-haiku-5-5" }, "claude-code/claude-haiku-5-5"],
-      ["by harness and model", { harness: "claude-code", model: "claude-code/claude-sonnet-5-5" }, "claude-code/claude-sonnet-5-5"],
+      ["by harness and model", { harness: "claude-code", model: "claude-code/claude-sonnet-5-6" }, "claude-code/claude-sonnet-5-6"],
       ["by profile", { profile: "steak-pi/haiku-5-5" }, "claude-code/claude-haiku-5-5"],
     ])("refuses an explicit Claude subscription route when the router proves Claude exhausted (%s), and launches it when Claude is up", async (_name, selector, route) => {
       const runner = done();
@@ -3638,7 +3646,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
   // "No fallback was selected".
   describe("synthetic: an implicit wave refused on a usage limit before any output falls through to the next tier", () => {
     const HAIKU = "claude-code/claude-haiku-5-5";
-    const SONNET = "claude-code/claude-sonnet-5-5";
+    const SONNET = "claude-code/claude-sonnet-5-6";
     const GO_LIMIT = '429: {"type":"GoUsageLimitError","message":"Go usage limit exceeded"}';
     const SOL_LIMIT = "The usage limit has been reached";
     const CLAUDE_LIMIT = "quota limit reached; resets Oct 29 at 5pm (UTC); check Claude usage and retry the same route only after reset";
@@ -3681,7 +3689,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
     describe.each([false, true])("Go refuses at its first request with GoUsageLimitError and Terra is out (background=%s)", (background) => {
       it.each([
         ["a plain scout leaf", plain, HAIKU, /^automatic fall-through after a usage-limit refusal before any output; Haiku 5\.5: ordinary leaves/],
-        ["a mayEdit + allowBash leaf", build, SONNET, /^automatic fall-through after a usage-limit refusal before any output; Sonnet 5\.5: substantial code work/],
+        ["a mayEdit + allowBash leaf", build, SONNET, /^automatic fall-through after a usage-limit refusal before any output; Sonnet 5\.6: substantial code work/],
       ])("re-runs %s on its Claude tier with no parent re-dispatch", async (_name, wave, tier, reason) => {
         const runner = routed({ [GO_ROUTE]: GO_LIMIT });
         const { h, accountCommand, selected } = quotaHarness(status({ codex: solOut, go: goUp, claude: claudeUp }), runner, open);
@@ -3980,7 +3988,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
           expect(first).toMatchObject({ state: "failed", model: OPUS_ROUTE });
           expect(String(first.tasks[0].error)).toContain("quota limit reached");
           // The result names both the refusal and the route the review moved to.
-          expect(result.content[0].text).toContain("Review fallback: the Claude review route claude-code/claude-opus-5-5 was refused on the Claude usage limit before any output");
+          expect(result.content[0].text).toContain("Review fallback: the Claude review route claude-code/claude-opus-5-6 was refused on the Claude usage limit before any output");
           expect(result.content[0].text).toMatch(/was refused on the Claude usage limit before any worker produced output \(\[review\] quota limit reached/);
         } finally { await shutdown(h); }
       });
@@ -3990,7 +3998,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
         const { h } = quotaHarness(status({ codex: solOut, go: goUp, claude: claudeUp }), runner, open);
         try {
           const message = await messageOf(dispatch(h, { tasks: [{ label: "review", task: "Review the diff", role: "reviewer" }] }));
-          expect(message).toMatch(/^USAP implicit review failed before any worker produced model output \(run run-fixed-1 · claude-code\/claude-opus-5-5\): \[review\] quota limit reached/);
+          expect(message).toMatch(/^USAP implicit review failed before any worker produced model output \(run run-fixed-1 · claude-code\/claude-opus-5-6\): \[review\] quota limit reached/);
           expect(message).toMatch(/were not re-run on the configured review fallback \(GPT-6\.1 Terra\): every GPT account is unavailable/);
           expect(runner).toHaveBeenCalledTimes(1);
         } finally { await shutdown(h); }
@@ -4001,7 +4009,7 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
         const { h } = quotaHarness(status({ codex: solUp, go: goUp, claude: claudeUp }), runner, open);
         try {
           const message = await messageOf(dispatch(h, { tasks: [{ label: "review", task: "Review and patch", role: "reviewer", mayEdit: true, ownedPaths: ["src/x.ts"] }] }));
-          expect(message).toMatch(/^USAP dispatch failed before any worker produced model output \(run run-fixed-1 · claude-code\/claude-opus-5-5\)/);
+          expect(message).toMatch(/^USAP dispatch failed before any worker produced model output \(run run-fixed-1 · claude-code\/claude-opus-5-6\)/);
           expect(message).toContain("The configured review fallback serves only read-only text reviews");
           expect(runner).toHaveBeenCalledTimes(1);
         } finally { await shutdown(h); }
@@ -4075,8 +4083,8 @@ describe("synthetic: quota-aware implicit routing and synchronous launch failure
 
     it.each([
       ["Haiku-tier work", { tasks: plain }, "claude-code/claude-haiku-5-5"],
-      ["Sonnet-tier work", { tasks: [{ label: "build", task: "Implement and test", role: "worker", mayEdit: true, ownedPaths: ["src/x.ts"], allowBash: true }] }, "claude-code/claude-sonnet-5-5"],
-    ])("an implicit review in a session that ran %s goes to Opus 5.5, the verification that work requires", async (_name, wave, workModel) => {
+      ["Sonnet-tier work", { tasks: [{ label: "build", task: "Implement and test", role: "worker", mayEdit: true, ownedPaths: ["src/x.ts"], allowBash: true }] }, "claude-code/claude-sonnet-5-6"],
+    ])("an implicit review in a session that ran %s goes to Opus 5.6, the verification that work requires", async (_name, wave, workModel) => {
       const runner = done();
       const { h } = quotaHarness(status({ codex: solOut, go: goOut, claude: claudeUp }), runner);
       try {

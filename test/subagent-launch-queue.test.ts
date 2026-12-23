@@ -5,7 +5,7 @@ import { NoopSlots, type MachineSlots, type MachineCapacitySnapshot } from "../s
 import { REVIEW_LAUNCH_TIMEOUT_MS, USAP_VERSION, emptyUsage, type RunRecord, type WorkerRunner } from "../src/subagents/types.ts";
 
 function run(id: string, roles: ("worker" | "reviewer")[] = ["reviewer"], concurrency = 1): RunRecord {
-  return { version: USAP_VERSION, id, goal: id, constraints: [], cwd: "/synthetic", model: "claude-code/claude-sonnet-5-5",
+  return { version: USAP_VERSION, id, goal: id, constraints: [], cwd: "/synthetic", model: "claude-code/claude-sonnet-5-6",
     thinkingLevel: "xhigh", concurrency, timeoutMs: 600_000, maxTurns: 64, background: true, state: "running", createdAt: Date.now(), usage: emptyUsage(),
     ownerSessionId: "parent-session", tasks: roles.map((role, i) => ({ id: `${id}-t${i}`, label: role, task: "fixture", role,
       mayEdit: false, ownedPaths: [], allowBash: false, state: "queued", output: "", turns: 0, usage: emptyUsage(), relaySent: 0, relayReceived: 0, truncated: false })) };

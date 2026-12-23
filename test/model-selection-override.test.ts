@@ -53,7 +53,7 @@ describe("run-level override invariants", () => {
   });
 
   // Synthetic: selection records only, no CLI spawn and no image read.
-  it.each(["claude-sonnet-5-5", "claude-opus-5-5"] as const)("keeps image-admitted claude-code %s as an exact override, never a chain step", (model) => {
+  it.each(["claude-sonnet-5-6", "claude-opus-5-6"] as const)("keeps image-admitted claude-code %s as an exact override, never a chain step", (model) => {
     const selection = resolveClaudeCodeSelection(model);
     expect(selection).toMatchObject({ provider: "claude-code", modelId: model, source: "override", harness: "claude-code", images: true });
     expect(() => assertWorkerSelectionOverride({ model: `claude-code/${model}` }, selection)).not.toThrow();

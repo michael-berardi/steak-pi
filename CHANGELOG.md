@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.54.7 (2026-12-23)
+
+- **The Claude Code adapter's Opus and Sonnet pins move to version 5.6.** The built-in routes, the model list, the `opus` and `sonnet` short names and the two Claude API routes now use 5.6, registered with a 1M context window and 128,000 output tokens. Update an approval record or `routing.json` entry that names a 5.5 route.
+- **The 5.5 routes are no longer built in.** A dispatch, operator setting or resume that names one is refused, and the message lists the current routes, unless the installed CLI or one of your worker profiles still serves it. Nothing is moved on its own. Saved runs from earlier releases stay readable.
+
 ## 0.54.6 (2026-12-22)
 
 - **A subscription that has ended no longer stops the worker chain (`src/subagents/provider-quota.ts`, `src/model-route-policy.ts`).** OpenCode Go answers a plan that was not renewed with a 403 `permission_error`, and permission errors never move a run to the next route. So every run that started on that plan failed there. The answer "the subscription ... has ended" (also "expired" or "lapsed") now counts as a spent plan: the account is held out and the next configured route takes the work. Other permission and sign-in errors still stop the run.

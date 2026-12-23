@@ -7,8 +7,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { parseRoutingConfig, RoutingConfigError, setRoutingConfigOverride } from "../src/routing-config.ts";
 import { CLAUDE_CODE_EFFORTS, resolveClaudeCodeEffort, resolveClaudeCodeEffortDetail } from "../src/subagents/claude-code-models.ts";
 
-const MODEL_A = "claude-opus-5-5";
-const MODEL_B = "claude-sonnet-5-5";
+const MODEL_A = "claude-opus-5-6";
+const MODEL_B = "claude-sonnet-5-6";
 const REASON = "Cross-module reasoning is required here";
 const config = (effort: unknown) => ({ claudeCodeDefaults: { worker: `claude-code/${MODEL_B}`, reviewer: `claude-code/${MODEL_A}`, effort } });
 
@@ -78,7 +78,7 @@ describe("provider neutrality of default effort", () => {
   it("ships no model id in a default effort table", () => {
     expect(shippedCode.length).toBeGreaterThan(50);
     expect(existsSync(join(root, "src/subagents/claude-code-models.ts"))).toBe(true);
-    expect(MODEL_TO_EFFORT.test('{ "claude-opus-5-5": "xhigh" }')).toBe(true);
+    expect(MODEL_TO_EFFORT.test('{ "claude-opus-5-6": "xhigh" }')).toBe(true);
     expect(MODEL_TO_EFFORT.test('CLAUDE_CODE_EFFORTS = ["medium", "high", "xhigh"]')).toBe(false);
     const hits = shippedCode.filter((path) => MODEL_TO_EFFORT.test(readFileSync(path, "utf8"))).map((path) => relative(root, path));
     expect(hits).toEqual([]);

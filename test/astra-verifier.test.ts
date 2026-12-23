@@ -17,7 +17,7 @@ const policy = {
   expertReview: { model: route, thinking: "xhigh", requireOAuth: true, api: astra.api, baseUrl: astra.baseUrl },
   workerProfiles: [{ id: profile, model: route }],
   providerQuotaFallback: [{ quota: "codex", provider: "openai", models: [astra.id], accountRouter: true }],
-  verificationGates: [{ match: "^other/worker$", reviewer: "claude-code/claude-opus-5-5" }],
+  verificationGates: [{ match: "^other/worker$", reviewer: "claude-code/claude-opus-5-6" }],
 };
 function registry(model = astra, oauth = true, available = true) {
   return {
@@ -41,7 +41,7 @@ describe("explicit Astra verifier on a configured ChatGPT subscription", () => {
     expect(result.selection).toMatchObject({ provider: "openai", modelId: astra.id, source: "override" });
     expect(result.alternates).toBeUndefined();
     expect(workerChainFallback(result.selection, result.model)).toBeUndefined();
-    expect(verificationGateFor("other/worker")?.reviewer).toBe("claude-code/claude-opus-5-5");
+    expect(verificationGateFor("other/worker")?.reviewer).toBe("claude-code/claude-opus-5-6");
   });
 
   it.each(["gpt-6.2-astra", "gpt-6.3-sol", "gpt-6.3-luna", "gpt-6.30-astra", "gpt-6.3-astra-batch"])("does not elevate %s", id => {
@@ -74,7 +74,7 @@ describe("explicit Astra verifier on a configured ChatGPT subscription", () => {
 
   it("rejects an unqualified image default before any other reviewer can take it", () => {
     expect(() => {
-      setRoutingConfigOverride({ ...policy, implicitReview: { route: "claude-code/claude-opus-5-5", imageRoute: astra.id } });
+      setRoutingConfigOverride({ ...policy, implicitReview: { route: "claude-code/claude-opus-5-6", imageRoute: astra.id } });
       routingConfig();
     }).toThrow(/implicitReview.imageRoute/);
   });

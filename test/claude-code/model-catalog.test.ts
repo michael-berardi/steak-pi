@@ -17,25 +17,25 @@ test("fallback catalog matches Claude Code's selectable model families", () => {
     CLAUDE_CODE_MODELS.map((model) => model.id),
     [
       "default",
-      "claude-opus-5-5",
+      "claude-opus-5-6",
       "claude-fable-5-2",
-      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
       "claude-haiku-5-5",
     ],
   );
   assert.equal(nativeModel("default"), "default");
-  assert.equal(nativeModel("claude-opus-5-5"), "opus[1m]");
-  assert.equal(nativeModel("claude-sonnet-5-5"), "sonnet");
-  assert.equal(supportsNativeToolChanges("default"), true);
-  assert.equal(supportsNativeToolChanges("claude-opus-5-5"), true);
-  assert.equal(supportsNativeToolChanges("claude-sonnet-5-5"), true);
+  assert.equal(nativeModel("claude-opus-5-6"), "opus[1m]");
+  assert.equal(nativeModel("claude-sonnet-5-6"), "sonnet");
+  assert.equal(supportsNativeToolChanges("default"), false);
+  assert.equal(supportsNativeToolChanges("claude-opus-5-6"), false);
+  assert.equal(supportsNativeToolChanges("claude-sonnet-5-6"), false);
 });
 
 test("replaces Fable 5.1 with exactly one Fable 5.2 row, in the Opus position", () => {
   const fables = CLAUDE_CODE_MODELS.filter((model) => /fable/u.test(model.id));
   assert.deepEqual(fables.map((model) => model.id), ["claude-fable-5-2"]);
   // The row sits where the Fable entry sat on 0.23.19: right after the Opus entries.
-  assert.deepEqual(CLAUDE_CODE_MODELS.slice(0, 3).map((model) => model.id), ["default", "claude-opus-5-5", "claude-fable-5-2"]);
+  assert.deepEqual(CLAUDE_CODE_MODELS.slice(0, 3).map((model) => model.id), ["default", "claude-opus-5-6", "claude-fable-5-2"]);
   const fable = fables[0];
   assert.equal(fable.name, "Fable (Claude Code)");
   assert.equal(fable.provider, "claude-code");
@@ -77,26 +77,19 @@ test("every catalog model is registered before Pi resolves --model, so none warn
 test("maps discovered aliases to stable canonical Pi model ids", () => {
   const opus = modelFromDiscovery({
     value: "opus[1m]",
-    resolvedModel: "claude-opus-5-5[1m]",
+    resolvedModel: "claude-opus-5-6[1m]",
     displayName: "Opus (1M context)",
-    description: "Opus 5.5 with 1M context",
+    description: "Opus 5.6 with 1M context",
     supportsEffort: true,
     supportedEffortLevels: ["low", "high", "max"],
     supportsAdaptiveThinking: true,
   });
-  assert.equal(opus.id, "claude-opus-5-5");
-  assert.equal(opus.name, "Claude Opus 5.5");
+  assert.equal(opus.id, "claude-opus-5-6");
+  assert.equal(opus.name, "Opus (1M context) (Claude Code)");
   assert.equal(opus.contextWindow, 1_000_000);
-  assert.deepEqual(opus.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
-  assert.deepEqual(opus.thinkingLevelMap, {
-    off: null,
-    minimal: null,
-    low: "low",
-    medium: "medium",
-    high: "high",
-    xhigh: "xhigh",
-    max: "max",
-  });
+  // Pi ships no built-in entry for this id yet: subscription cost is zero and the levels are the CLI's.
+  assert.deepEqual(opus.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  assert.deepEqual(opus.thinkingLevelMap, { low: "low", high: "high", max: "max" });
 
   const future = modelFromDiscovery({
     value: "future",

@@ -31,28 +31,34 @@ const NATIVE_ROUTE_BY_ID = new Map<string, string>();
 const NATIVE_TOOL_CHANGES_BY_ID = new Map<string, boolean>();
 const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();
 
+// Pi's built-in Anthropic metadata has no entry for the Opus and Sonnet pins yet: their rows
+// state the window and output budget themselves.
 export const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
   {
     value: "default",
-    resolvedModel: "claude-opus-5-5[1m]",
+    resolvedModel: "claude-opus-5-6[1m]",
     displayName: "Default (recommended)",
-    description: "Opus 5.5 with 1M context · Best for everyday, complex tasks",
+    description: "Opus 5.6 with 1M context · Best for everyday, complex tasks",
     supportsEffort: true,
     supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
     supportsAdaptiveThinking: true,
     supportsFastMode: true,
     supportsAutoMode: true,
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
   },
   {
     value: "opus[1m]",
-    resolvedModel: "claude-opus-5-5[1m]",
+    resolvedModel: "claude-opus-5-6[1m]",
     displayName: "Opus (1M context)",
-    description: "Opus 5.5 with 1M context · Best for everyday, complex tasks",
+    description: "Opus 5.6 with 1M context · Best for everyday, complex tasks",
     supportsEffort: true,
     supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
     supportsAdaptiveThinking: true,
     supportsFastMode: true,
     supportsAutoMode: true,
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
   },
   {
     value: "claude-fable-5-2[1m]",
@@ -70,13 +76,15 @@ export const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
   },
   {
     value: "sonnet",
-    resolvedModel: "claude-sonnet-5-5",
+    resolvedModel: "claude-sonnet-5-6",
     displayName: "Sonnet",
-    description: "Sonnet 5.5 · Efficient for routine tasks",
+    description: "Sonnet 5.6 · Efficient for routine tasks",
     supportsEffort: true,
     supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
     supportsAdaptiveThinking: true,
     supportsAutoMode: true,
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
   },
   {
     value: "haiku",
@@ -87,10 +95,10 @@ export const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
 ];
 
 const ALIASES: Record<string, string> = {
-  sonnet: "claude-sonnet-5-5",
+  sonnet: "claude-sonnet-5-6",
   haiku: "claude-haiku-5-5",
   "claude-haiku-4-5": "claude-haiku-4-5-20251001",
-  opus: "claude-opus-5-5",
+  opus: "claude-opus-5-6",
   fable: "claude-fable-5-2",
 };
 

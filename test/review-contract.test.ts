@@ -18,7 +18,7 @@ import { emptyUsage, USAP_VERSION, type RunRecord, type TaskRecord } from "../sr
 function run(overrides: Partial<RunRecord> = {}): RunRecord {
   return {
     version: USAP_VERSION, id: "run-review-contract", goal: "Review the finished change", constraints: [],
-    cwd: "/repo", model: "claude-code/claude-opus-5-5", harness: "claude-code", thinkingLevel: "xhigh",
+    cwd: "/repo", model: "claude-code/claude-opus-5-6", harness: "claude-code", thinkingLevel: "xhigh",
     concurrency: 1, timeoutMs: 60_000, maxTurns: 8, background: false, state: "running",
     createdAt: 0, tasks: [], usage: emptyUsage(), ...overrides,
   };
@@ -167,7 +167,7 @@ describe("USAP-staged changed-code diff (synthetic git fixture)", () => {
         { label: "Read-only review", task: "Here is the diff: nothing changed.", role: "reviewer", reviewRevision: "HEAD" },
         { label: "Review and fix", task: "Fix every defect.", role: "reviewer", mayEdit: true, ownedPaths: ["address.ts"], allowBash: true, reviewRevision: `${base}..${head}` },
       ],
-    }, repo, "claude-code/claude-opus-5-5", "xhigh", 0, () => "fixture");
+    }, repo, "claude-code/claude-opus-5-6", "xhigh", 0, () => "fixture");
     const [readOnly, fix] = record.tasks;
     expect(readOnly.reviewRevision?.head).toBe(head);
     expect(fix.reviewRevision).toMatchObject({ base, head });
@@ -183,7 +183,7 @@ describe("USAP-staged changed-code diff (synthetic git fixture)", () => {
   });
 
   it("refuses reviewRevision on a non-reviewer leaf and an unresolvable revision before any worker exists", () => {
-    const dispatch = (tasks: unknown[]) => () => normalizeDispatch({ goal: "g", tasks } as never, repo, "claude-code/claude-opus-5-5", "xhigh", 0, () => "fixture");
+    const dispatch = (tasks: unknown[]) => () => normalizeDispatch({ goal: "g", tasks } as never, repo, "claude-code/claude-opus-5-6", "xhigh", 0, () => "fixture");
     expect(dispatch([{ label: "w", task: "t", role: "worker", reviewRevision: "HEAD" }])).toThrow(SubagentPolicyError);
     expect(dispatch([{ label: "w", task: "t", role: "worker", reviewRevision: "HEAD" }])).toThrow(/reviewer leaves only/);
     expect(dispatch([{ label: "r", task: "t", role: "reviewer", reviewRevision: "no-such-branch" }])).toThrow(/tasks\[0\]\.reviewRevision/);

@@ -220,7 +220,7 @@ describe("rewriteInitialRequest", () => {
 
   it("leaves a request that is already inside the limit byte-identical", () => {
     const payload = {
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       system: [{ type: "text", text: "prompt", cache_control: marker }],
       tools: [{ name: "read", cache_control: marker }],
       messages: [

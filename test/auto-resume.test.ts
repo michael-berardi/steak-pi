@@ -29,7 +29,7 @@ describe("transient worker failures", () => {
     "Run deadline exceeded",
     "Child exceeded the 32-turn limit; the partial report above is evidence, not acceptance",
     "Provider finish_reason: content_filter",
-    "Claude CLI reported claude-opus-5-5, not the pinned Sonnet 5.5 route",
+    "Claude CLI reported claude-opus-5-6, not the pinned Sonnet 5.6 route",
     "Codex error: This content was flagged for possible cybersecurity risk.",
     "401 Unauthorized: fetch failed",
     "quota exhausted (429)",
