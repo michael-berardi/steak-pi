@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { setSubagentCountReader, subagentActivityChanged } from "../src/tui/subagent-activity.ts";
 import { importStagedModule } from "../src/subagents/staged-runtime.ts";
 import { registryForSolSelection, type CreateIsolatedModelRuntime } from "../src/subagents/codex-selection.ts";
@@ -13,6 +14,7 @@ import { pinnedRange } from "../src/subagents/review-revision.ts";
 import { missingConfigKey, parseRoute, routeLabel, RoutingConfigError, routingConfigOrEmpty, DSH_ROUTE_PREFIX, isListedFreeEntry, TASK_CLASS_MAX_LENGTH, verificationGateFor, verificationGateMode } from "../src/routing-config.ts";
 import { existsSync, statSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { sweepOrphanWorkers } from "../src/subagents/worker-processes.ts";
 import { PersistenceHealth } from "../src/subagents/persistence-health.ts";
 import { deferredToolsEnabled, setToolActive } from "../src/deferred-tools.ts";
 import { signalStart } from "../src/adaptive-tools.ts";
@@ -21,6 +23,7 @@ import { setPinnedPanel } from "../src/tui/pinned-panels.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import { SubagentCoordinator, CoordinatorWaitTimeoutError, reportBody } from "../src/subagents/coordinator.ts";
+import { DispatchArgumentError, fileReadPathNotes, isNonClaudeRoute, repairDispatchShape, resolveModelAlias, type ModelCatalog } from "../src/subagents/dispatch-arguments.ts";
 import { budgetFloorNote, normalizeDispatch, SubagentPolicyError } from "../src/subagents/policy.ts";
 import { clampResumeBudget } from "../src/subagents/local-budget.ts";
 import { assertKnownClaudeAccount, resolveClaudeAccount } from "../src/subagents/claude-account.ts";
@@ -150,14 +153,14 @@ const TaskSchema = Type.Object({
   )),
   readPaths: Type.Optional(Type.Array(
     Type.String({ minLength: 1, maxLength: 2_000 }),
-    { maxItems: 16, description: "Read-only artifact dirs outside cwd (private agent homes only; mayEdit must be false; refused on claude-code-api)." },
+    { maxItems: 16, description: "Read-only existing folders (a file grants its folder) at least one level inside ~/.cache/agent-scratch/<task>/ or ~/.cache/{ut-coordinator,ut-overseer}/J-<n>/; not with mayEdit or claude-code-api." },
   )),
-  allowBash: Type.Optional(Type.Boolean({ description: "Enable unsandboxed shell access (default false; Claude read-only reviewers never get Bash)." })),
-  reviewRevision: Type.Optional(Type.String({ minLength: 1, maxLength: 401, description: "Reviewer leaves: commit or <base>..<head> under review; USAP resolves it in cwd and stages the diff itself." })),
+  allowBash: Type.Optional(Type.Boolean({ description: "Enable unsandboxed shell access (default false; never for Claude read-only reviewers)." })),
+  reviewRevision: Type.Optional(Type.String({ minLength: 1, maxLength: 401, description: "Reviewers: commit or <base>..<head> in cwd; USAP stages the diff." })),
   taskClass: Type.Optional(Type.String({ pattern: "^[a-z0-9]+(-[a-z0-9]+)*$", minLength: 1, maxLength: TASK_CLASS_MAX_LENGTH, description: "Operator taskClasses slug from routing.json (same class across a wave; omit when unsure)." })),
   dependsOn: Type.Optional(Type.Array(
     Type.String({ minLength: 1, maxLength: 160 }),
-    { maxItems: MAX_TASKS, description: "Sibling task labels/IDs that must finish before this task starts (acyclic; aborts if dependency fails)." },
+    { maxItems: MAX_TASKS, description: "Task labels/IDs to finish first (acyclic)." },
   )),
   forkFrom: Type.Optional(Type.Object({
     runId: Type.String({ minLength: 1, maxLength: 128 }),
@@ -175,14 +178,14 @@ export const ultratermSubagentsSchema = Type.Object({
   workspace: Type.Optional(Type.Unsafe<WorkspaceMode>({ ...WorkspaceSchema, description: "auto (default: worktrees for >=2 independent mayEdit tasks in clean git; dirty-checkout stays shared), worktree (forced), or shared." })),
   requireImages: Type.Optional(Type.Boolean({ description: "Require image input (no silent fallback; refused on text-only harnesses)." })),
   constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4_000 }), { maxItems: 64 })),
-  contract: Type.Optional(Type.String({ minLength: 1, maxLength: 8_000, description: "Shared run contract. Every role=reviewer leaf (read-only, or the writable review-and-fix leaf) always carries USAP's own review contract (changed-code diff at the pinned commit and both-direction adversarial probes) in addition to this text, so a contract scoped to an evidence bundle cannot remove it." })),
+  contract: Type.Optional(Type.String({ minLength: 1, maxLength: 8_000, description: "Shared run contract; reviewers always also carry USAP's own review contract." })),
   tasks: Type.Array(TaskSchema, { minItems: 1, maxItems: MAX_TASKS }),
   concurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_CONCURRENCY, description: "Optional max parallel workers." })),
   timeoutMs: Type.Optional(Type.Integer({ minimum: 1_000, maximum: MAX_TIMEOUT_MS, description: "Absolute run budget ms (default 10m, max 8h)." })),
   maxTurns: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_WORKER_TURNS, description: "Per-worker turn budget (default 64)." })),
   background: Type.Optional(Type.Boolean({ default: false })),
-  thinking: Type.Optional(Type.Unsafe<"medium" | "high" | "xhigh">({ ...stringEnum(["medium", "high", "xhigh"] as const), description: "Reasoning effort: medium (default), high, or xhigh (explicit high/xhigh needs thinkingReason)." })),
-  thinkingReason: Type.Optional(Type.String({ minLength: 16, maxLength: 2_000, description: "Why explicit high/xhigh reasoning is needed." })),
+  thinking: Type.Optional(Type.Unsafe<"medium" | "high" | "xhigh">({ ...stringEnum(["medium", "high", "xhigh"] as const), description: "Omit for the configured default. high/xhigh need thinkingReason; xhigh only for the hardest work." })),
+  thinkingReason: Type.Optional(Type.String({ minLength: 16, maxLength: 2_000, description: "Why high/xhigh is needed." })),
   routeReason: Type.Optional(Type.String({ minLength: ROUTE_REASON_MIN_LENGTH, maxLength: ROUTE_REASON_MAX_LENGTH, description: "Required when pinning model/profile on worker/scout waves (reviewer-only exempt)." })),
 }, { additionalProperties: false });
 
@@ -501,15 +504,16 @@ interface QuotaFallThrough {
   /** `ensure`: the route's profile `ensure` hook refused the launch. The route itself, not a quota tier, is held out.
    * `review`: an implicit review wave was refused on the Claude review route before any output; the same review
    * tasks run once on the configured `implicitReview.fallback` instead.
-   * `free`: only the exact zero-price route that refused is held out, not its provider tier. */
-  kind?: "ensure" | "review" | "free";
+   * `free`: only the exact zero-price route that refused is held out, not its provider tier.
+   * `auth`: this process has no usable sign-in for the route; only that route is held out. */
+  kind?: "ensure" | "review" | "free" | "auth";
   /** `review` only: whether the CLI refused on a spent plan or on authentication, so the receipt says which. */
   reviewReason?: "quota" | "auth";
 }
 
 /** Exact routes refused in this walk: never retried, whatever else is true. */
 const heldRoutes = (fallThroughs: readonly QuotaFallThrough[]): ReadonlyMap<string, QuotaFallThrough> =>
-  new Map(fallThroughs.flatMap((item) => item.kind === "ensure" || item.kind === "free" ? [[item.route, item] as const] : []));
+  new Map(fallThroughs.flatMap((item) => item.kind === "ensure" || item.kind === "free" || item.kind === "auth" ? [[item.route, item] as const] : []));
 
 /** Providers a fall-through must not revisit: the furthest tier a failed run reached and everything before it. */
 function spentProviders(fallThroughs: readonly QuotaFallThrough[]): ReadonlySet<QuotaProvider> {
@@ -536,6 +540,9 @@ export function isFreeRouteRefusal(text: string): boolean {
   return !/lease release failed/i.test(text) && (isQuotaLaunchFailure(text) || isContentFilterRefusal(text)
     || /\b(?:status|http|code)(?:\s*code)?["']?\s*[:=]?\s*429\b|\b429\s+(?:too many|rate|error|status)|too many requests|rate[_ -]?limit/i.test(text));
 }
+
+/** A refusal that says this process cannot sign in to the route, so the next configured route may take the work. */
+const isNoSignInRefusal = (text: string): boolean => /no api key found|not logged in|no configured authentication|not available with configured authentication/i.test(text);
 
 /** Free hold-outs have their own budget, so a free 429 never reduces the paid fall-throughs. */
 export const MAX_FREE_HOLDOUTS = 3;
@@ -586,6 +593,8 @@ const fallThroughSummary = (fallThroughs: readonly QuotaFallThrough[]): string =
     ? `run ${item.runId} · ${item.route} was refused by its profile ensure hook before any worker started (${item.cause})`
     : item.kind === "review"
       ? `run ${item.runId} · ${item.route} was refused ${item.reviewReason === "auth" ? "on authentication" : "on the Claude usage limit"} before any worker produced output (${item.cause})`
+      : item.kind === "auth"
+        ? `run ${item.runId} · ${item.route} has no usable sign-in in this process (${item.cause})`
       : item.kind === "free"
         ? `run ${item.runId} · ${item.route} (zero-price route) refused before any worker produced output (${item.cause})`
         : `run ${item.runId} · ${item.route} was refused on a provider usage limit before any worker produced output (${item.cause})`).join("; ");
@@ -619,7 +628,8 @@ function harnessChoiceNote(receipt: TaskClassSelection, harness: HarnessId): str
 }
 /** The words of a receipt for why the wave moved on: a usage limit, an ensure refusal, or both. */
 const fallThroughCause = (fallThroughs: readonly QuotaFallThrough[]): string =>
-  fallThroughs.some((item) => item.kind === "free") ? "a zero-price route refusal before any output"
+  fallThroughs.some((item) => item.kind === "auth") ? "a missing sign-in before any output"
+    : fallThroughs.some((item) => item.kind === "free") ? "a zero-price route refusal before any output"
     : fallThroughs.every((item) => item.kind === "ensure") ? "a profile ensure refusal before any worker started"
     : fallThroughs.some((item) => item.kind === "ensure") ? "a usage-limit or ensure refusal before any output"
     : fallThroughs.some((item) => item.kind === "review") ? "a Claude review refusal before any output" : "a usage-limit refusal before any output";
@@ -703,6 +713,7 @@ async function resolveImplicitWorkerRoute(
     if (cooling !== undefined) return `zero-price route refused a request (rate limit) and is cooling down for ${Math.ceil((cooling - nowMs) / 60_000)} more minute(s)`;
     const refused = held.get(routeName);
     return refused?.kind === "free" ? `run ${refused.runId} (zero-price route) refused before any output (${refused.cause})`
+      : refused?.kind === "auth" ? `no usable sign-in in this process (run ${refused.runId}: ${refused.cause})`
       : refused ? `run ${refused.runId} was refused by its profile ensure hook before any worker started (${refused.cause})` : undefined;
   };
   const tierBlock = (snapshot: QuotaSnapshot | undefined, step: WorkerRouteStep, free?: boolean): string | undefined => {
@@ -1125,7 +1136,17 @@ function taskDetail(task: TaskRecord): string | undefined {
   return task.currentTool ? steps[task.currentTool] : undefined;
 }
 
-/** Bounded UI labels/lifecycle only: never include goals, task prompts, output, or usage.
+/** The stored cause of a failed leaf: one bounded line with URLs and credential-shaped strings removed. */
+function telemetryCause(error: string): string {
+  return error.slice(0, 4_000).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, "[url]")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]")
+    .replace(/\b(?:sk|rk|pk|ghp|gho|xox[abp])[-_][A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9._-]{16,}|\bAIza[A-Za-z0-9_-]{16,}/g, "[redacted]")
+    .replace(/\b((?:api[-_]?key|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;]{6,}/gi, "$1[redacted]")
+    .trim().slice(0, 300);
+}
+
+/** Bounded UI labels/lifecycle only (plus a failed leaf's redacted cause): never goals, task prompts, output, or usage.
  * `role` and `label` name which leaf this is; `outcome: "partial"` marks a turn- or
  * time-budget stop, whose `state` stays failed/timed_out. A successful bounded resume
  * supersedes the partial attempt explicitly: the successor's done task carries
@@ -1155,6 +1176,7 @@ export function usapTelemetrySnapshot(run: RunRecord, links: RunLinks = {}) {
       } : {}),
       ...(task.resumedFrom ? { resumedFrom: task.resumedFrom, ...(task.state === "done" ? { supersedes: task.resumedFrom } : {}) } : {}),
       ...(taskDetail(task) ? { detail: taskDetail(task) } : {}),
+      ...((task.state === "failed" || task.state === "timed_out") && task.error ? { error: telemetryCause(task.error) } : {}),
       ...(Number.isFinite(task.startedAt) && task.startedAt! >= 0 ? { startedAt: task.startedAt } : {}),
       ...(Number.isFinite(task.endedAt) && task.endedAt! >= 0 ? { endedAt: task.endedAt } : {}),
       ...(task.currentTool ? { currentTool: task.currentTool.slice(0, 80) } : {}),
@@ -1290,8 +1312,17 @@ export function assertDispatchArguments(raw: unknown): asserts raw is UltratermS
   if (problems.length > 0) throw new ToolArgumentError("InvalidTasks", `${DISPATCH_SHAPE}. ${problems.slice(0, 3).join("; ")}.`);
 }
 
+const DISPATCH_FIELDS = {
+  run: Object.keys((ultratermSubagentsSchema as unknown as { properties: object }).properties),
+  task: Object.keys((TaskSchema as unknown as { properties: object }).properties),
+};
+const dispatchKey = (args: unknown): string => {
+  const { goal, tasks } = args as { goal?: unknown; tasks?: unknown };
+  return JSON.stringify([goal, Array.isArray(tasks) ? tasks.map((task) => (task as { label?: unknown } | null)?.label) : null]);
+};
+
 /** A malformed call as a normal tool error result: the named cause in the text, and no run behind it. */
-function argumentErrorResult(error: ToolArgumentError) {
+function argumentErrorResult(error: Error) {
   return { isError: true as const, content: [{ type: "text" as const, text: error.message }], details: undefined };
 }
 
@@ -1642,6 +1673,9 @@ export function createUltratermSubagentsExtension(
     throw new RangeError(`startupWindowMs must be a safe integer from 0 to ${MAX_STARTUP_WINDOW_MS}`);
   }
   return function ultratermSubagentsExtension(pi: ExtensionAPI): void {
+    // Workers of a host that was killed outright are still running and editing: stop them before doing anything else.
+    const orphans = sweepOrphanWorkers();
+    if (orphans.length > 0) process.stderr.write(`USAP: stopping ${orphans.length} worker process${orphans.length === 1 ? "" : "es"} left by a host that is gone (pid ${orphans.join(", ")})\n`);
     let runtime: SessionRuntime | undefined;
     setSubagentCountReader(() => runtime && !runtime.closed ? runtime.coordinator.activeRuns().length : 0);
     // A claude-code/<model> route is admitted from three sources, never a hard-coded model list: the
@@ -2559,6 +2593,9 @@ export function createUltratermSubagentsExtension(
     const dispatchWave = async (rawParams: unknown, signal: AbortSignal | undefined, onUpdate: RunBinding["onUpdate"], ctx: ExtensionContext, fallThroughs: readonly QuotaFallThrough[]) => {
       assertDispatchArguments(rawParams);
       let requested = rawParams as UltratermSubagentsParams;
+      // A retired model is refused as retired, before anything else is asked of the caller.
+      assertActiveModelSelector(requested.model);
+      assertActiveModelSelector(requested.profile);
       // A profile that is a claude-code/<model> route (steak-pi/haiku-5-5, steak-pi/sonnet-5-5, ...) is that
       // subscription route: resolve it before any native selection, which cannot serve it.
       if (requested.profile !== undefined && requested.model === undefined) {
@@ -2884,9 +2921,10 @@ export function createUltratermSubagentsExtension(
         : undefined;
       if (apiRoute) params.concurrency = claudeApiConcurrency(params.concurrency, params.tasks.length);
       if (foreignHarness && params.requireImages === true && !apiRoute) assertClaudeCodeImageAdmission(claudeRoute, claudeAdmittedModel);
+      const noSignIn = heldRoutes(fallThroughs.filter((item) => item.kind === "auth"));
       let piResolved = foreignHarness || dshHarness
         ? undefined
-        : nativeResolved ?? await resolveNativeSelection(ctx, params, dependencies);
+        : nativeResolved ?? await resolveNativeSelection(ctx, params, dependencies, noSignIn.size > 0 ? { skipRoute: (step) => noSignIn.has(routeOfStep(step)) } : {});
       // Implicit non-quotaRouted chain selections (e.g. native all-reviewer chain when no
       // implicitReview.route is configured) must filter alternates against project policy,
       // `onlyWhen`, and metered quota just like `resolveImplicitWorkerRoute` does.
@@ -3216,6 +3254,13 @@ export function createUltratermSubagentsExtension(
           availabilityCache = undefined;
           return { fallThrough: { runId: run.id, route: model, providers: [], cause: boundedReason(failureText, 240), kind: "free" } satisfies QuotaFallThrough };
         }
+        // A chain route this process cannot sign in to (a headless host, a login held elsewhere) moves an unnamed
+        // wave, worker or reviewer, to the next configured route. A named route is never moved.
+        const unsigned = implicitRoute && !claudeWorkerTier && !foreignHarness && (quotaRouted || (allReviewers && resolvedSelection.source === "chain"))
+          && stillRunning.length === 0 && !signal?.aborted && paidFallThroughs(fallThroughs) < MAX_QUOTA_FALL_THROUGHS && causes.length > 0
+          && !final?.tasks.some((task) => task.outputStarted === true || task.state === "done")
+          && causes.every((task) => isNoSignInRefusal(launchFailureText(task)));
+        if (unsigned) return { fallThrough: { runId: run.id, route: model, providers: [], cause: boundedReason(failureText, 160), kind: "auth" as const } satisfies QuotaFallThrough };
         const reached = !freeWorkerRoute && quotaRouted && !claudeWorkerTier && stillRunning.length === 0 && !signal?.aborted && paidFallThroughs(fallThroughs) < MAX_QUOTA_FALL_THROUGHS
           ? quotaFallThroughProviders(final ?? startedRun, startupFailures) : undefined;
         if (reached) {
@@ -3306,26 +3351,113 @@ export function createUltratermSubagentsExtension(
       }
     };
 
+    const preparedNotes = new Map<string, string[]>();
+
+    /** Configured, authenticated routes a mistyped model id may resolve to. */
+    const modelCatalog = (ctx: ExtensionContext): ModelCatalog => {
+      const registry = ctx.modelRegistry;
+      const profiles = claudeProfiles();
+      // A registry that cannot list adds no candidates; the named route then meets the normal checks.
+      const available = () => { try { return registry?.getAvailable?.() ?? []; } catch { return []; } };
+      const routes = () => [...new Set([
+        ...available().map((model) => `${model.provider}/${model.id}`),
+        ...profiles.map((profile) => profile.model).filter((model) => model.startsWith("claude-code/")),
+        ...CLAUDE_CODE_ROUTES,
+      ])].filter((route) => route !== "steak-pi/preferred-free" && !route.startsWith("claude-code-api/"));
+      const modelOf = (route: string) => {
+        const slash = route.indexOf("/");
+        return slash > 0 ? registry?.find?.(route.slice(0, slash), route.slice(slash + 1)) : undefined;
+      };
+      const unmetered = (route: string) => {
+        if (route.startsWith("claude-code/")) return true;
+        const model = modelOf(route);
+        return model !== undefined && (registry.isUsingOAuth?.(model) === true || isProvenFreeModel(model));
+      };
+      return {
+        routes,
+        isExact: (route) => {
+          if (route === "steak-pi/preferred-free") return true;
+          const admission = admitClaudeCodeRoute(route, profiles);
+          // A route the registry knows is exact even when it is not signed in: it fails there, never moves.
+          return admission !== undefined ? !("refused" in admission) : modelOf(route) !== undefined || routes().includes(route);
+        },
+        unmetered,
+        withdrawn: (route) => {
+          const slash = route.indexOf("/");
+          return isProviderRetired({ provider: route.slice(0, slash), id: route.slice(slash + 1) });
+        },
+      };
+    };
+
+    /** Everything repaired before a wave is planned; what was changed is returned to the parent. */
+    const repairDispatch = (rawParams: unknown, ctx: ExtensionContext) => {
+      const repaired = repairDispatchShape(rawParams, DISPATCH_FIELDS);
+      assertDispatchArguments(repaired.args);
+      const args: UltratermSubagentsParams = { ...(repaired.args as UltratermSubagentsParams) };
+      const key = dispatchKey(args);
+      const notes = [...(preparedNotes.get(key) ?? []), ...repaired.notes, ...fileReadPathNotes(args)];
+      preparedNotes.delete(key);
+      if (typeof args.model === "string" && args.harness !== "agy" && args.harness !== "steak-dsh") {
+        const resolved = resolveModelAlias(args.model, args.harness, modelCatalog(ctx));
+        args.model = resolved.model;
+        if (resolved.note) notes.push(resolved.note);
+      }
+      // A profile that names the very route given as model adds nothing; two different ones still conflict.
+      if (typeof args.model === "string" && typeof args.profile === "string") {
+        const claude = claudeCodeRouteOfProfile(args.profile, claudeProfiles());
+        const same = claude ? "route" in claude && claude.route === args.model
+          : claudeProfiles().some((profile) => profile.id === args.profile && profile.model === args.model);
+        if (same) {
+          notes.push(`profile ${args.profile} names the same route as model, so it was dropped`);
+          delete args.profile;
+        }
+      }
+      // An account only means something on a Claude subscription route. Elsewhere it is dropped and reported; where
+      // the route is, or may be, Claude (including an implicit one) the normal checks refuse or honor it.
+      if (args.claudeAccount !== undefined && args.harness !== "claude-code") {
+        const profileRoute = () => {
+          if (args.profile === undefined || claudeCodeRouteOfProfile(args.profile, claudeProfiles()) !== undefined) return undefined;
+          const matches = claudeProfiles().filter((profile) => profile.id === args.profile || profile.id === `steak-pi/${args.profile}`);
+          return matches.length === 1 ? matches[0].model : undefined;
+        };
+        const other = args.harness === "agy" || args.harness === "steak-dsh" ? `harness ${args.harness}`
+          : [args.model ?? profileRoute()].find((route) => route !== undefined && isNonClaudeRoute(route))
+            ?? (args.harness === "pi" && args.model === undefined && args.profile === undefined ? "harness pi" : undefined);
+        if (other !== undefined) {
+          delete args.claudeAccount;
+          notes.push(`claudeAccount ignored: ${other} is not a Claude subscription route`);
+        }
+      }
+      return { args, notes };
+    };
+
     pi.registerTool({
       name: "ultraterm_subagents",
       label: "UltraTerm Subagents",
       description: "Dispatch bounded tasks (up to 64, one per independent leaf) via Pi, claude-code, steak-dsh, or agy. Omit model/profile/harness so routing.json chooses (worker chain -> Claude fallback; all-reviewer waves use the review route). Never pin a COOLING, HELD BACK, UNAVAILABLE, or NOT ALLOWED route. Details: ultraterm-subagent-protocol skill.",
       promptSnippet: "Dispatch bounded independent child tasks with explicit permissions and path ownership",
       promptGuidelines: [
-        "Fan out by default: dispatch all independent leaves in ONE parallel wave (capacity queues overflow). Delegation must buy completion speed; keep trivial or tightly coupled edits in the parent.",
-        "Parent owns decomposition, integration, and verification; workers own leaves end to end. With exact disjoint paths and contracts in hand, dispatch in the first tool turn; do not duplicate child discovery.",
+        "Fan out by default when two or more independent parts are each real work: start them together in ONE background wave at the beginning. Do small or strictly sequential work yourself.",
+        "Parent owns decomposition, integration, and verification; workers own leaves end to end. With disjoint paths and contracts, dispatch in the first tool turn; do not duplicate child discovery.",
         "The operator's routing.json decides the default worker chain, the expert reviewer and which routes need a bounded expert verification (verificationGates); fix-mode gates need a writable review-and-fix leaf, never findings-only; read-only/report-only skip.",
         "taskClass names one routing.json taskClasses slug per wave (omit when unsure; run required test gates). Routine text work stays on the configured automatic chain; explicit model/profile on worker/scout waves needs routeReason; requireImages=true for visual inspection.",
         "When the chain cannot launch, an implicit routine wave runs on the configured claudeFallbackTier (verify with an expert review). Explicit routes never fall back. Read ultraterm-subagent-protocol before claude-code-api, image review, relay steering, or account pinning.",
-        "Background only when integrating while children run, then one bounded ultraterm_hub wait. Never start a background run merely to wait immediately.",
+        "Integrate while a background wave runs, then make one bounded ultraterm_hub wait. Never start a background run merely to wait immediately.",
         "For read-only tasks omit ownedPaths (state scope in task text or use readPaths for private agent-home dirs); mayEdit requires ownedPaths (incompatible with readPaths). allowBash bypasses ownedPaths — grant only when needed.",
       ],
       parameters: ultratermSubagentsSchema as any,
       // Pi calls this before its own schema validation, so an empty or malformed call is refused by name
       // here instead of dying in the schema check with an opaque host error before execute ever runs.
       prepareArguments: (args: unknown) => {
-        assertDispatchArguments(args);
-        return args as UltratermSubagentsParams;
+        const repaired = repairDispatchShape(args, DISPATCH_FIELDS);
+        assertDispatchArguments(repaired.args);
+        // The host validates a copy, so the notes travel by the call's own goal and labels.
+        const key = dispatchKey(repaired.args);
+        preparedNotes.delete(key);
+        if (repaired.notes.length === 0) return (isDeepStrictEqual(args, repaired.args) ? args : repaired.args) as UltratermSubagentsParams;
+        preparedNotes.set(key, repaired.notes);
+        if (preparedNotes.size > 32) preparedNotes.delete(preparedNotes.keys().next().value!);
+        return repaired.args;
       },
       renderShell: "self",
       renderCall: renderSubagentCall,
@@ -3337,18 +3469,21 @@ export function createUltratermSubagentsExtension(
         // the error they are.
         const fallThroughs: QuotaFallThrough[] = [];
         try {
+          const { args, notes } = repairDispatch(rawParams, ctx);
+          const reported = (result: any) => notes.length === 0 || typeof result?.content?.[0]?.text !== "string" ? result
+            : { ...result, content: [{ ...result.content[0], text: `Arguments adjusted: ${notes.join("; ").slice(0, 900)}.\n${result.content[0].text}` }, ...result.content.slice(1)] };
           for (;;) {
             // An Esc during a fall-through's router reads must not still launch the next tier.
             if (fallThroughs.length > 0 && signal?.aborted) {
               throw new Error(`USAP dispatch cancelled before the fall-through to the next tier launched (${fallThroughs.map((step) => step.cause).join("; ")}).`);
             }
-            const outcome = await dispatchWave(rawParams, signal, onUpdate, ctx, fallThroughs);
-            if (!("fallThrough" in outcome) || !outcome.fallThrough) return outcome;
+            const outcome = await dispatchWave(args, signal, onUpdate, ctx, fallThroughs);
+            if (!("fallThrough" in outcome) || !outcome.fallThrough) return reported(outcome);
             fallThroughs.push(outcome.fallThrough);
           }
         } catch (error) {
           // A malformed call is a normal tool error result naming its cause, never an opaque host failure.
-          if (error instanceof ToolArgumentError) return argumentErrorResult(error);
+          if (error instanceof ToolArgumentError || error instanceof DispatchArgumentError) return argumentErrorResult(error);
           // Every other refusal keeps its own named cause, but always as a printable Error.
           throw error instanceof Error && error.message ? error : new Error(`USAP dispatch failed: ${String(error)}`);
         }

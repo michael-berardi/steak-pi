@@ -359,7 +359,7 @@ validated at dispatch, before the wave is checkpointed or a worker exists:
 
 - read-only leaves only (`mayEdit` false); a task that may write cannot also
   read outside cwd;
-- each entry must be an existing real directory strictly below a private agent
+- each entry must be an existing real directory (a real file grants the folder holding it, if that folder passes these rules) strictly below a private agent
   home: `~/.cache/ut-coordinator/J-NNNN/<folder>`, `~/.cache/agent-scratch/<task>/<folder>`
   or `~/.cache/ut-overseer/J-NNNN/<folder>`. The cache root, a job home itself
   (`~/.cache/ut-coordinator/J-NNNN`), another location such as `$HOME`, a
@@ -367,7 +367,7 @@ validated at dispatch, before the wave is checkpointed or a worker exists:
 - `agent-scratch` keeps one folder per task, so a grant names a folder inside a
   task home (`~/.cache/agent-scratch/<task>/<folder>`), never
   `~/.cache/agent-scratch/<task>` itself;
-- no `..`, control character, `~user` form or overlong value, no file, no
+- no `..`, control character, `~user` form or overlong value, no
   symlink leaf and no symlink anywhere below the private-home root: the grant
   records the physical path. The private-home root itself may be an operator
   symlink (this machine links `~/.cache/ut-coordinator` to `ut-overseer`);
@@ -703,7 +703,8 @@ partial. Run results, the background completion receipt (`task=failed/PARTIAL(re
 role "label")` plus a `· N partial` run count), `diagnose` and the
 `ultraterm-usap-telemetry` record all carry `role` and `label` with the outcome, so a
 reader can tell a required reviewer from any other leaf. Telemetry stays at version 1
-(additive fields): `role`, `outcome`, `partialReason`, `partialSummary`, `resumedFrom`,
+(additive fields): `error` (a failed task's cause, at most 300 characters, URLs and
+credential-shaped strings removed), `role`, `outcome`, `partialReason`, `partialSummary`, `resumedFrom`,
 `supersedes` (per task) and `resumedFrom`, `resumedAs`, `supersededBy` (per run).
 
 **Budget notice.** Before a child exhausts `maxTurns` it is told once. A Pi child
@@ -780,6 +781,10 @@ batch so it can integrate results, verify and release; a busy parent receives
 the completion as a steer in its current run without a new wake. Set `STEAK_USAP_WAKE_PARENT=0`
 (or `false`/`off`) before starting a session to disable automatic continuation
 for headless or batch hosts.
+
+### Worker processes
+
+No worker process outlives its host. Shutdown cancels live workers (`SIGTERM`, then `SIGKILL` after the abort grace) and resolves once they have returned; a host that exits kills what is left. Each worker process is recorded beside the machine slot files, so the next host to start stops the workers of a host that was killed outright, matching pid and start time only. Their runs load from the checkpoint as interrupted.
 
 ## 6. Run-namespaced relay
 

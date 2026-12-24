@@ -15,8 +15,9 @@
  *   - only the private agent homes below, never `/`, `$HOME` or a project;
  *   - the named folder must be strictly below a private home (the cache root
  *     and a job home itself are never granted);
- *   - absolute, existing, a real directory: no file, no symlink leaf, and no
- *     symlink below the private root (the grant binds the physical path);
+ *   - absolute, existing, a real directory (a real file grants its folder, when
+ *     that folder passes these rules): no symlink leaf, and no symlink below
+ *     the private root (the grant binds the physical path);
  *     a symlinked $HOME or private root itself is resolved and allowed;
  *   - no `..`, control characters or overlong values.
  * The grant is read-only on both harnesses: `--add-dir` on Claude Code (the
@@ -114,7 +115,9 @@ export function normalizeReadPath(input: unknown, field: string, home: string = 
     } catch {
       refuse(field, `does not exist as a folder (${raw})`);
     }
-    if (stat.isSymbolicLink() || !stat.isDirectory()) refuse(field, "must be an existing real directory, never a file or a symlink");
+    // A file grants the folder holding it, and only when that folder passes every rule on its own.
+    if (stat.isFile()) return normalizeReadPath(resolve(absolute, ".."), field, home);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) refuse(field, "must be an existing real directory or file, never a symlink");
 
     let physical: string;
     try {

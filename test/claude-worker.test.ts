@@ -560,6 +560,20 @@ describe("claude-code synthetic CLI failures (offline stream envelopes)", () => 
   });
 });
 
+describe("claude-code worker report written instead of the work", () => {
+  it.each([
+    ["a one-request limit that left no room to act", { maxTurns: 1 }, { allowBash: true }, "No commands were run.", "failed"],
+    ["a report the worker marks unfinished", { maxTurns: 8 }, {}, "TURN-BUDGET: unfinished\nRemaining: everything.", "failed"],
+    ["a one-request answer that needs no tool", { maxTurns: 1 }, {}, "ok", "done"],
+  ] as const)("%s", async (_name, budget, permissions, report, state) => {
+    const { spawn, calls } = fakeSpawn((child) => { child.stdout(successResult(report, { num_turns: 1 })); child.exit(0); });
+    const result = await createClaudeWorkerRunner(runnerOptions(spawn))({ run: run(budget), task: task(permissions), signal: new AbortController().signal, onProgress() {} });
+    expect(calls).toHaveLength(1);
+    expect(result.state).toBe(state);
+    if (state === "failed") expect(result.error).toMatch(/Child exhausted the \d+-turn limit/);
+  });
+});
+
 describe("claude-code worker automatic resume safety", () => {
   it.each(["wrong model", "missing ID", "turn limit", "error result"])("synthetic: later complete lines/chunks cannot replace terminal %s cause", async (kind) => {
     const { spawn } = fakeSpawn((child) => {

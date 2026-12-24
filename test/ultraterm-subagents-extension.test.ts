@@ -205,11 +205,8 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       { claudeAccount: "../b", harness: "claude-code" },
       { claudeAccount: "~/.claude-b", harness: "claude-code" },
       { claudeAccount: join(homedir(), ".claude-b"), harness: "claude-code" },
-      { claudeAccount: "", harness: "claude-code" },
       { claudeAccount: "PRIMARY", harness: "claude-code" },
       { claudeAccount: "b" },
-      { claudeAccount: "b", harness: "pi" },
-      { claudeAccount: "b", model: "openai-codex/gpt-6.1-terra" },
       { claudeAccount: "b", harness: "claude-code", model: "openai-codex/gpt-6.1-terra" },
       { claudeAccount: "b", model: "claude-code-api/claude-sonnet-5-6" },
       { claudeAccount: "b", harness: "claude-code", model: "claude-code-api/claude-opus-5-6" },
@@ -217,9 +214,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       { claudeAccount: "b", harness: "claude-code", profile: "steak-claude-code/claude-opus-5-6" },
       { claudeAccount: "b", profile: "steak-pi/gpt-6-1-terra" },
       { claudeAccount: "b", profile: "sonnet-5-6" },
-      { claudeAccount: "b", model: "claude-opus-5-6" },
       { claudeAccount: "b", model: "claude-code/claude-opus-5-6/" },
-      { claudeAccount: "b", model: "CLAUDE-CODE/claude-sonnet-5-6" },
     ])("rejects invalid account/route inputs before checkpoints or start: %j", async (selector) => {
       const root = mkdtempSync(join(tmpdir(), "usap-account-input-")); dirs.push(root);
       const durable = { root: join(root, "checkpoints"), parent: join(root, "parent.jsonl"), prefix: "account-input" };
@@ -636,7 +631,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
       await expect(h.tools.get("ultraterm_subagents").execute("bad", { ...base, thinking }, undefined, undefined, h.ctx)).rejects.toThrow(/ClaudeCodeEffortError|Claude Code effort must be medium, high, xhigh/);
     }
     await expect(h.tools.get("ultraterm_subagents").execute("bad", { ...base, thinking: "high" }, undefined, undefined, h.ctx)).rejects.toThrow(/high effort needs a concrete task benefit in thinkingReason/);
-    await expect(h.tools.get("ultraterm_subagents").execute("bad", { ...base, model: "anthropic/claude-opus-5-6" }, undefined, undefined, h.ctx)).rejects.toThrow(/runs only claude-code\/claude-haiku-5-5 or claude-code\/claude-sonnet-5-6 or claude-code\/claude-opus-5-6/);
+    await expect(h.tools.get("ultraterm_subagents").execute("bad", { ...base, model: "anthropic/claude-opus-4-1" }, undefined, undefined, h.ctx)).rejects.toThrow(/runs only claude-code\/claude-haiku-5-5 or claude-code\/claude-sonnet-5-6 or claude-code\/claude-opus-5-6/);
     expect(runner).not.toHaveBeenCalled();
     const writer = await h.tools.get("ultraterm_subagents").execute("ok", { ...base, tasks: [{ label: "write", task: "write", role: "worker", mayEdit: true, allowBash: true, ownedPaths: [h.ctx.cwd] }] }, undefined, undefined, h.ctx);
     expect(writer.isError).not.toBe(true);
@@ -894,7 +889,7 @@ describe("synthetic: UltraTerm Subagent Protocol Pi extension", () => {
     expect(h.tools.get("ultraterm_subagents").description).not.toMatch(/deepseek|gpt-\d|opencode-go\/|claude-[a-z]+-\d-\d/i);
     expect(guidelines).toContain("Fan out by default");
     expect(guidelines).toContain("Parent owns decomposition");
-    expect(guidelines).toContain("Delegation must buy completion speed");
+    expect(guidelines).toContain("Do small or strictly sequential work yourself");
     expect(guidelines).toContain("dispatch in the first tool turn");
     expect(guidelines).toContain("do not duplicate child discovery");
     expect(guidelines).toContain("Never start a background run merely to wait immediately");
@@ -4248,6 +4243,14 @@ describe("explicit routes for routine workers need a routeReason", () => {
     await h.handlers.get("session_shutdown")!({}, h.ctx);
   });
 
+  it("resolves a bare model id to its only configured route and reports it", async () => {
+    const { h, exec } = setup();
+    const result = await exec({ model: "gpt-6.1-terra", routeReason: REASON, tasks: [{ label: "build", task: "Implement" }] });
+    expect(result.details.run.model).toBe(TERRA);
+    expect(result.content[0].text).toContain(`model "gpt-6.1-terra" resolved to ${TERRA}`);
+    await h.handlers.get("session_shutdown")!({}, h.ctx);
+  });
+
   it("needs no routeReason for a reviewer-only explicit wave, nor for an implicit worker wave", async () => {
     const { h, runner, exec } = setup();
     const review = await exec({ model: TERRA, tasks: [{ label: "check", task: "Review", role: "reviewer" }] });
@@ -4264,7 +4267,6 @@ describe("explicit routes for routine workers need a routeReason", () => {
   it.each([
     ["a profile id given as model", "steak-pi/gpt-6-1-terra", '"steak-pi/gpt-6-1-terra" is a profile, not a model; pass profile: "steak-pi/gpt-6-1-terra".'],
     ["a short profile id given as model", "gpt-6-1-terra", '"gpt-6-1-terra" is a profile, not a model; pass profile: "steak-pi/gpt-6-1-terra".'],
-    ["a short model alias", "gpt-6.1-terra", 'Did you mean model: "openai-codex/gpt-6.1-terra"?'],
     ["a near miss", "openai-codex/gpt-6.1-tera", 'Did you mean model: "openai-codex/gpt-6.1-terra"?'],
   ])("refuses %s with the exact accepted form, before asking for a routeReason", async (_name, model, suggestion) => {
     const { h, runner, exec } = setup();

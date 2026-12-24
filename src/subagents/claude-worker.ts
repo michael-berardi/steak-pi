@@ -38,7 +38,8 @@
  * session, and the CLI's own `auth status` and init frames attest API auth. The
  * subscription route below never changes.
  */
-import { spawn as nodeSpawn, execFile, execFileSync } from "node:child_process";
+import { spawn as nodeSpawn, execFile } from "node:child_process";
+import { adoptWorkerProcess } from "./worker-processes.ts";
 import type { RelayBroker } from "./relay.ts";
 import { ClaudeRelay, CLAUDE_RELAY_PROMPT, claudeUserMessage, stripClaudeRelayLines } from "./claude-relay.ts";
 import { claudeOwnedPathRules } from "./claude-owned-paths.ts";
@@ -56,7 +57,7 @@ import { OUTPUT_LIMIT, addUsage, emptyUsage, harnessOf, sanitizeUsage, type RunR
 import { CLAUDE_CODE_DEFAULT_EFFORT, CLAUDE_CODE_EFFORTS, CLAUDE_CODE_MODEL, CLAUDE_CODE_ROUTE, ClaudeCodeEffortError, claudeCodeModelName, claudeCodeRouteModel, claudeCodeRouteRefusal, claudeCodeServableModel, isClaudeCodeEffort, type ClaudeCodeEffort, type ClaudeCodeModel } from "./model-selection.ts";
 import { prependUltratermBin, truncatePiWorkerOutput, WORKER_CHECK_SCOPE, workerFinalReportInstructions, workerFinishPermission, workerImplementationGate, workerTestGate } from "./pi-worker.ts";
 import { workerJournal } from "./coordinator.ts";
-import { turnBudgetPromptLine } from "./turn-budget.ts";
+import { turnBudgetPromptLine, TURN_BUDGET_UNFINISHED } from "./turn-budget.ts";
 import { PROCESS_LISTING_GUIDANCE } from "./process-listing-guidance.ts";
 import { assertAccountReserve, reportRateLimit, type RouterCall } from "../../extensions/claude-code/account-reserve.ts";
 import { assertClaudeReviewArgsShellFree, claudeShellPolicy } from "./claude-review-permissions.ts";
@@ -587,12 +588,7 @@ export type ClaudeSpawn = (options: { command: string; args: string[]; env: Node
 export function defaultClaudeSpawn(executable: string): ClaudeSpawn {
   return ({ command, args, env, cwd }) => {
     const child: ChildProcess = nodeSpawn(command ?? executable, args, { cwd, env, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
-    const identity = () => {
-      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return "";
-      try { return execFileSync("/bin/ps", ["-p", String(child.pid), "-o", "pid=,lstart=,comm="], { encoding: "utf8", timeout: 1000 }).trim(); }
-      catch { return ""; }
-    };
-    const launchedIdentity = process.platform === "win32" ? "" : identity();
+    const kill = adoptWorkerProcess(child);
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
     return {
@@ -603,12 +599,7 @@ export function defaultClaudeSpawn(executable: string): ClaudeSpawn {
       onStderr(listener) { child.stderr?.on("data", (chunk: string) => listener(chunk)); },
       writeStdin(text) { child.stdin?.write(text); },
       endStdin() { child.stdin?.end(); },
-      kill(signal) {
-        if (process.platform === "win32") return child.kill(signal as NodeJS.Signals | undefined);
-        if (!launchedIdentity || identity() !== launchedIdentity || !child.pid) return false;
-        try { process.kill(-child.pid, (signal ?? "SIGTERM") as NodeJS.Signals); return true; }
-        catch { return false; }
-      },
+      kill: (signal) => kill(signal as NodeJS.Signals | undefined),
     };
   };
 }
@@ -698,6 +689,8 @@ export function classifyClaudeWorkerState(input: {
   /** Explicit API route: a result without CLI-attested API auth is never "done". */
   apiRequired?: boolean;
   apiAttested?: boolean;
+  /** The leaf may edit or run commands, so it cannot be complete without a tool call. */
+  mustAct?: boolean;
 }): Pick<WorkerResult, "state" | "error" | "note"> {
   const { signal, state, maxTurns, exitCode, exitSignal, spawnError } = input;
   if (spawnError !== undefined) return { state: "failed", error: `claude-code CLI could not start: ${spawnError.message}` };
@@ -727,6 +720,11 @@ export function classifyClaudeWorkerState(input: {
     if (input.apiRequired && !input.apiAttested) return { state: "failed", error: "Claude CLI did not attest apiKeyHelper API authentication for this leaf" };
     const output = state.outputParts.join("").trim();
     if (!output || output === "(no output)") return { state: "failed", error: "Claude CLI produced no final output" };
+    // The CLI calls a report written instead of the work a success. The budget ended it: the worker says so, or it had
+    // one request in which to act and report, and ran no tool.
+    if (output.split("\n", 1)[0]!.includes(TURN_BUDGET_UNFINISHED) || (maxTurns === 1 && input.mustAct === true && state.toolSuccesses + state.toolErrors === 0)) {
+      return { state: "failed", error: `Child exhausted the ${maxTurns}-turn limit before finishing; the partial report above is evidence, not acceptance` };
+    }
     return overBudgetComplete
       ? { state: "done", note: `turn budget reached (${state.turns} of ${maxTurns}); final report complete${state.relayDiscarded ? "; queued relay input was not started" : ""}` }
       : { state: "done" };
@@ -1222,7 +1220,7 @@ export function createClaudeWorkerRunner(options: ClaudeWorkerRunnerOptions = {}
     if (!closed) state.failure ??= "claude-code process exit could not be verified; cleanup lease retained";
 
     if (subscriptionReceipt && !subscriptionReceipt.attested.init) state.failure ??= "Claude CLI did not attest subscription authentication in its init frame";
-    const classification = classifyClaudeWorkerState({ signal, state, maxTurns, exitCode, exitSignal, ...(spawnError !== undefined ? { spawnError } : {}),
+    const classification = classifyClaudeWorkerState({ signal, state, maxTurns, exitCode, exitSignal, mustAct: task.mayEdit || task.allowBash === true, ...(spawnError !== undefined ? { spawnError } : {}),
       ...(admission ? { apiRequired: true, apiAttested: apiInitAttested } : {}) });
     // Keep the transcript only while it may still be resumed.
     if (classification.state === "done" && !options.spawn) {

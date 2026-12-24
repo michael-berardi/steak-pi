@@ -30,7 +30,8 @@
  * unsupported on this harness in v1 and are refused with named errors.
  */
 import { reviewContractLines } from "./review-contract.ts";
-import { spawn as nodeSpawn, execFileSync } from "node:child_process";
+import { spawn as nodeSpawn } from "node:child_process";
+import { adoptWorkerProcess } from "./worker-processes.ts";
 import type { ChildProcess } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve as resolvePath, sep } from "node:path";
@@ -46,7 +47,7 @@ import { DSH_APIS, DSH_KEY_ENV, DSH_NOT_INSTALLED, DSH_RESERVED_PROVIDERS, dshNo
   type DshEffort } from "./dsh-routes.ts";
 import { truncatePiWorkerOutput, WORKER_CHECK_SCOPE, workerFinalReportInstructions, workerFinishPermission, workerImplementationGate, workerTestGate } from "./pi-worker.ts";
 import { workerJournal } from "./coordinator.ts";
-import { turnBudgetPromptLine } from "./turn-budget.ts";
+import { turnBudgetPromptLine, TURN_BUDGET_UNFINISHED } from "./turn-budget.ts";
 import { PROCESS_LISTING_GUIDANCE } from "./process-listing-guidance.ts";
 
 type DshModel = NonNullable<ExtensionContext["model"]>;
@@ -435,67 +436,12 @@ export function buildDshWorkerContinuationPrompt(run: RunRecord, task: TaskRecor
 export type DshSpawn = ClaudeSpawn;
 export type DshSpawnHandle = ClaudeSpawnHandle;
 
-/** Process groups of running steak-dsh children, stopped when the host process exits. */
-const LIVE_GROUPS = new Set<number>();
-let exitSweepInstalled = false;
-function installExitSweep(): void {
-  if (exitSweepInstalled) return;
-  exitSweepInstalled = true;
-  process.on("exit", () => {
-    for (const pid of LIVE_GROUPS) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
-  });
-}
-
 export function defaultDshSpawn(executable: string): DshSpawn {
   return ({ command, args, env, cwd }) => {
     const child: ChildProcess = nodeSpawn(command ?? executable, args, { cwd, env, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
-    // Identity is pid + process start time, never the command name: the steak-dsh executable is
-    // typically a shebang script, so its comm changes (env -> node) as the exec chain settles, and
-    // a comm-based check would refuse to kill the very process it launched. lstart is stable across
-    // exec, so a reused PID can never match the captured identity.
-    const identity = () => {
-      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return "";
-      try { return execFileSync("/bin/ps", ["-p", String(child.pid), "-o", "pid=,lstart="], { encoding: "utf8", timeout: 1000 }).trim(); }
-      catch { return ""; }
-    };
-    const launchedIdentity = process.platform === "win32" ? "" : identity();
-    // A worker never outlives its host: when this process exits, its process group is stopped.
-    if (child.pid && process.platform !== "win32") {
-      const pid = child.pid;
-      LIVE_GROUPS.add(pid);
-      child.on("close", () => { LIVE_GROUPS.delete(pid); });
-      installExitSweep();
-    }
+    const killGroup = adoptWorkerProcess(child);
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
-    const killGroup = (signal?: NodeJS.Signals): boolean => {
-      const sig = (signal ?? "SIGTERM") as NodeJS.Signals;
-      if (process.platform === "win32" || !child.pid) return child.kill(sig);
-      const exited = child.exitCode !== null || child.signalCode !== null;
-      // No identity could be captured at launch (ps failed): the child handle is still ours, so signal it
-      // directly instead of leaving a running worker that nothing can stop.
-      if (!launchedIdentity) return exited ? false : child.kill(sig);
-      // While the leader runs, the pid must still be the process we started. After it exits, its process
-      // group id cannot be reused while a member is alive, so a leftover member is still ours to stop.
-      if (!exited && identity() !== launchedIdentity) return false;
-      try { process.kill(-child.pid, sig); return true; }
-      catch { return false; }
-    };
-    // If the CLI exits while a descendant process still holds stdout/stderr open, Node's `close` event would
-    // never fire and the worker would hang until the run deadline. Give pipes a brief drain window, then reap
-    // the detached process group and destroy the pipes so `close` settles cleanly with the child's exit code.
-    let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
-    child.once("exit", () => {
-      exitDrainTimer = setTimeout(() => {
-        killGroup("SIGKILL");
-        try { child.stdout?.destroy(); } catch { /* already destroyed */ }
-        try { child.stderr?.destroy(); } catch { /* already destroyed */ }
-      }, 500);
-      exitDrainTimer.unref?.();
-    });
-    child.once("close", () => {
-      if (exitDrainTimer !== undefined) { clearTimeout(exitDrainTimer); exitDrainTimer = undefined; }
-    });
     // Always absorb EPIPE / ERR_STREAM_DESTROYED on stdin: when steak-dsh exits immediately (e.g. exit 78
     // missing dsh or exit 2 bad flags) before reading stdin, a broken pipe must never mask the real exit code.
     let forwardError: ((error: Error) => void) | undefined;
@@ -511,7 +457,7 @@ export function defaultDshSpawn(executable: string): DshSpawn {
       onStderr(listener) { child.stderr?.on("data", (chunk: string) => listener(chunk)); },
       writeStdin(text) { child.stdin?.write(text); },
       endStdin() { child.stdin?.end(); },
-      kill: killGroup,
+      kill: (signal) => killGroup(signal as NodeJS.Signals | undefined),
     };
   };
 }
@@ -633,6 +579,7 @@ export function classifyDshWorkerState(input: {
     }
     const output = (state.finalText ?? "").trim() || state.outputParts.join("").trim();
     if (!output) return { state: "failed", error: "steak-dsh produced no final output" };
+    if (output.split("\n", 1)[0]!.includes(TURN_BUDGET_UNFINISHED)) return { state: "failed", error: `Child exhausted the ${maxTurns}-turn limit before finishing (steak-dsh turn budget); the partial report above is evidence, not acceptance` };
     return { state: "done" };
   }
   return { state: "failed", error: "steak-dsh CLI produced no final event" };

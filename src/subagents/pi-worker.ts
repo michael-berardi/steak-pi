@@ -58,6 +58,7 @@ import {
 import type { RelayBroker, RelayPeer, RelaySendResult } from "./relay.ts";
 import { CODEX_REPLY_LIMIT_REASON } from "./auto-resume.ts";
 import { SMALLER_STEP_INSTRUCTION } from "../codex-reply-limit.ts";
+import { createClaudeCodeProvider } from "../../extensions/claude-code/provider.ts";
 import { TURN_BUDGET_NOTICE_REMAINING, turnBudgetNotice, turnBudgetNoticeAt } from "./turn-budget.ts";
 import {
   OUTPUT_LIMIT,
@@ -1351,6 +1352,9 @@ export function createPiWorkerRunner(options: PiWorkerRunnerOptions): WorkerRunn
             initialModels: [runtime.model as never],
           }));
         }
+        // The parent's Claude Code adapter is an extension provider, which a worker's isolated runtime does not load:
+        // without it a `claude-code/…` chain step fails with "No API key found".
+        if (runtime.model.provider === "claude-code") modelRuntime.registerNativeProvider(createClaudeCodeProvider());
         if (isCatalogExtraRoute(`${runtime.model.provider}/${runtime.model.id}`)) registerCatalogExtras(modelRuntime);
         assertSubscriptionRequest(runtime.model, modelRuntime.isUsingOAuth(runtime.model.provider));
         if (accountProvider === "codex" || imageReview) {

@@ -277,16 +277,13 @@ describe("USAP harness: agy and agyDefaults", () => {
     expect(seen).toEqual([{ harness: "agy", model: "agy/synthetic-agy-1", thinking: "high" }]);
   });
 
-  it("refuses profile, claudeAccount, foreign provider models, missing agyDefaults, and requireImages on text-only agy", async () => {
+  it("refuses profile, foreign provider models, missing agyDefaults, and requireImages on text-only agy", async () => {
     setRoutingConfigOverride({});
 
     const { tool, ctx } = makeHost(vi.fn());
     await expect(tool.execute("c1", {
       goal: "g", harness: "agy", profile: "steak-pi/x", tasks: [{ label: "r", role: "reviewer", task: "t" }],
     }, undefined, undefined, ctx)).rejects.toThrow(/profile selectors are refused/i);
-    await expect(tool.execute("c2", {
-      goal: "g", harness: "agy", claudeAccount: "primary", model: "agy/synthetic-agy-1", tasks: [{ label: "r", role: "reviewer", task: "t" }],
-    }, undefined, undefined, ctx)).rejects.toThrow(/does not apply to harness agy/i);
     await expect(tool.execute("c3", {
       goal: "g", harness: "agy", model: "openai/gpt-5", tasks: [{ label: "r", role: "reviewer", task: "t" }],
     }, undefined, undefined, ctx)).rejects.toThrow(/runs only agy\/<model-id>/i);

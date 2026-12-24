@@ -1,3 +1,4 @@
+import { inGitWorkTree, watchOutsideChanges } from "./outside-changes.ts";
 import { existsSync } from "node:fs";
 import {
   MAX_ACTIVE_RUNS,
@@ -707,6 +708,10 @@ export class SubagentCoordinator {
           // and turns, so earlier attempts are carried forward here.
           const prior = { usage: emptyUsage(), turns: 0, toolErrors: 0, toolSuccesses: 0 };
           let result: WorkerResult;
+          const shell = task.allowBash && !task.worktree ? task.cwd ?? runtime.record.cwd : undefined;
+          const outsideChanges = shell !== undefined && inGitWorkTree(shell)
+            ? await watchOutsideChanges(shell, runtime.record.tasks.flatMap((item) => item.ownedPaths)) : undefined;
+          if (taskRuntime.controller.signal.aborted) throw abortError(taskRuntime.controller.signal);
           // Classed runs only: one same-route retry of an empty reply, then the next ranked route.
           let reply: WorkerRunContext["reply"];
           let retriedOnRoute = false;
@@ -895,9 +900,12 @@ export class SubagentCoordinator {
               ? "No further configured route accepted it for this implicit wave"
               : "No reroute was attempted: explicit routes are never rerouted"}. Rerun the same task on another route by dispatching it again with a different model or profile (for example model: "provider/model") whose provider accepts this input.` };
           }
+          // Half of what is left at most: the check must not turn a finished task into a timed-out one.
+          const warning = outsideChanges ? await outsideChanges(this.remainingRunBudgetMs(runtime) / 2) : undefined;
           if (!isTerminal(task.state)) {
             this.finishTask(runtime, task, taskRuntime.stopState ?? result.state, {
               ...result,
+              ...(warning ? { warning } : {}),
               error: taskRuntime.stopState
                 ? result.error ?? taskRuntime.stopMessage
                 : result.error,
@@ -1007,7 +1015,7 @@ export class SubagentCoordinator {
     runtime: RunRuntime,
     task: TaskRecord,
     state: TerminalTaskState,
-    result: Pick<WorkerResult, "output" | "error" | "note" | "turns" | "usage" | "truncated" | "toolErrors" | "toolSuccesses" | "apiReceipt" | "subscriptionReceipt">,
+    result: Pick<WorkerResult, "output" | "error" | "note" | "turns" | "usage" | "truncated" | "toolErrors" | "toolSuccesses" | "apiReceipt" | "subscriptionReceipt"> & { warning?: string },
   ): void {
     if (isTerminal(task.state)) return;
 
@@ -1019,6 +1027,8 @@ export class SubagentCoordinator {
       // Rebuild host framing so an empty preframed success cannot survive.
       result.output = finalWorkerReport(task, state, "", result.error);
     }
+    // A failed leaf always stores a cause: a runner that names none is itself the finding.
+    if (state === "failed" && !result.error?.trim()) result = { ...result, error: "The worker reported a failure without naming a cause" };
     const safeUsage = sanitizeUsage(result.usage);
     task.state = state;
     if (task.launchQueue) task.lastLaunchQueue = structuredClone(task.launchQueue);
@@ -1029,6 +1039,7 @@ export class SubagentCoordinator {
     task.output = result.output.startsWith("FINAL REPORT\n")
       ? result.output
       : finalWorkerReport(task, state, result.output, result.error, result.note);
+    if (result.warning) task.output = `${task.output}\n${result.warning}`;
     task.turns = safeTurns(result.turns, task.turns);
     task.toolErrors = safeTurns(result.toolErrors, task.toolErrors ?? 0);
     task.toolSuccesses = safeTurns(result.toolSuccesses, task.toolSuccesses ?? 0);

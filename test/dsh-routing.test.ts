@@ -167,8 +167,6 @@ describe("explicit steak-dsh dispatch", () => {
         .rejects.toThrow(/does not support image input/);
       await expect(t.dispatch({ model: "steak-dsh/alpha-p", tasks: [leaf()] }))
         .rejects.toThrow(/steak-dsh\/<provider>\/<model-id>/);
-      await expect(t.dispatch({ harness: "steak-dsh", model: A, claudeAccount: "team-2", tasks: [leaf()] }))
-        .rejects.toThrow(/claudeAccount selects a Claude subscription account and does not apply to harness steak-dsh/);
     } finally { await t.close(); }
   });
   it("refuses a model whose API the CLI cannot serve, naming the API", async () => {

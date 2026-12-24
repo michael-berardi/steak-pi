@@ -1,5 +1,6 @@
 // Running agy as a child process. Each child leads its own process group so cancellation reaches whatever agy started.
 import { spawn, type ChildProcess } from "node:child_process";
+import { killRecordedWorkers, recordWorkerProcess } from "../../src/subagents/worker-processes.ts";
 import { AgyError, cleanAgyText, missingMessage } from "./errors.ts";
 
 export const BIN_ENV = "STEAK_PI_AGY_BIN";
@@ -36,13 +37,20 @@ const killLive = () => { for (const child of live) signalGroup(child, "SIGKILL")
 // A Pi that exits must not leave agy (and its tools) running.
 process.on("exit", killLive);
 // A Pi that is hung up on or terminated kills agy's groups too. Our listener suppresses the default exit, so when it is the
-// only one for that signal we remove it and re-raise, which ends Pi the way the signal would have; otherwise the other
-// listeners own the exit.
+// only one for that signal we remove it and re-raise, which ends Pi the way the signal would have. Other listeners may each
+// be waiting for the others to do that (this module can be loaded twice, and lock libraries listen too), so a process that
+// is still here after their grace time is ended by the signal.
+export const SIGNAL_EXIT_GRACE_MS = 10_000;
 if (posix) {
   for (const sig of ["SIGHUP", "SIGTERM"] as const) {
+    let forced: NodeJS.Timeout | undefined;
     const onSignal = () => {
       killLive();
-      if (process.listenerCount(sig) === 1) { process.off(sig, onSignal); process.kill(process.pid, sig); }
+      // Ending by signal skips `exit`, so every recorded worker is stopped here.
+      const end = () => { killRecordedWorkers(); process.removeAllListeners(sig); process.kill(process.pid, sig); };
+      if (process.listenerCount(sig) === 1) return end();
+      forced ??= setTimeout(end, SIGNAL_EXIT_GRACE_MS);
+      forced.unref();
     };
     process.on(sig, onSignal);
   }
@@ -58,6 +66,7 @@ export function spawnAgyChild(
   const bin = binOverride?.trim() || agyBin(env);
   const child = spawn(bin, args, { cwd, env: sanitizeAgyEnv(env), stdio: ["pipe", "pipe", "pipe"], detached: posix });
   live.add(child);
+  recordWorkerProcess(child);
   child.once("exit", () => live.delete(child));
   child.once("error", () => live.delete(child));
   return child;
@@ -124,6 +133,7 @@ export function runAgy(options: RunOptions): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, options.args, { cwd: options.cwd, env: sanitizeAgyEnv(env), stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"], detached: posix });
     live.add(child);
+    recordWorkerProcess(child);
     let stdout = "", stderr = "", pending = "", timedOut = false, aborted = false, signedOut = false, stopping: Promise<void> | undefined;
     let authTimer: NodeJS.Timeout | undefined;
     const stop = () => { stopping ??= stopChild(child); return stopping; };

@@ -123,7 +123,7 @@ describe("read-only artifact roots outside the run cwd (J-3760)", () => {
     symlinkSync(elsewhere, join(real, ".cache", "ut-coordinator", "J-3760", "linkparent"));
     try {
       expect(() => normalizeReadPath(join(real, ".cache", "ut-coordinator", "J-3760", "captures"), "readPaths[0]", linkedHome))
-        .toThrow(/never a file or a symlink/);
+        .toThrow(/never a symlink/);
       expect(() => normalizeReadPath(join(real, ".cache", "ut-coordinator", "J-3760", "linkparent", "captures"), "readPaths[0]", linkedHome))
         .toThrow(/escapes its private home through a symlink/);
       expect(() => normalizeReadPath(join(real, "dev", "x"), "readPaths[0]", linkedHome))
@@ -154,8 +154,8 @@ describe("read-only artifact roots outside the run cwd (J-3760)", () => {
     }
   });
 
-  it("refuses a file, a missing folder, a traversal and a control character", () => {
-    expect(() => normalizeReadPath(join(CAPTURES(), "home-375.png"), "readPaths[0]", home)).toThrow(/real directory/);
+  it("grants a file's folder and refuses a missing folder, a traversal and a control character", () => {
+    expect(normalizeReadPath(join(CAPTURES(), "home-375.png"), "readPaths[0]", home)).toBe(realpathSync.native(CAPTURES()));
     expect(() => normalizeReadPath(join(CAPTURES(), "missing"), "readPaths[0]", home)).toThrow(/does not exist/);
     expect(() => normalizeReadPath(`${CAPTURES()}/../../J-9999/captures`, "readPaths[0]", home)).toThrow(/parent-directory/);
     expect(() => normalizeReadPath(`${CAPTURES()}\u0000`, "readPaths[1]", home)).toThrow(/control characters/);

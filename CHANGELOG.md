@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.55.0 (2026-12-24)
+
+- **Cancel and time limits stop `claude-code` workers again (`src/subagents/worker-processes.ts`).** When `claude` on `PATH` was a wrapper script that `exec`s the real program, the process changed its command name after launch, so no signal was ever sent. A worker process is now identified by its pid and start time only.
+- **No worker outlives its host.** A host that exits kills its worker processes, and each one is recorded beside the machine slot files so that the next host to start stops those of a host that was killed outright; pid and start time of both must match. The interrupted run loads from its checkpoint as before.
+- **A headless run no longer ignores `SIGTERM`.** The `agy` signal handler and other listeners each waited for another to end the process; it is now ended after a 10 second grace, its workers first.
+- **An unnamed worker or reviewer moves past a route this process cannot sign in to**, and the result says so; a named route is never moved, also when it is known but not signed in. A `claude-code/…` step of the worker chain now works in a Pi worker, which loads the Claude Code provider instead of failing with "No API key found".
+- **A Claude or steak-dsh worker that reported instead of working because its turn budget ran out is partial, not done.**
+- **A retired model is refused as retired before anything else is asked for.**
+- **A warning for changes outside `ownedPaths`.** In a shared git work tree, a worker with a shell that leaves new changes outside the run's `ownedPaths` adds one line naming up to five of them (they may also be someone else's, made at the same time).
+- **Fewer refused dispatches (`src/subagents/dispatch-arguments.ts`).** A `claudeAccount` on a route that is not a Claude subscription is ignored; placeholder values of optional fields (`""`, `"omit"`, `"auto"`, `"none"`, `null`) count as not given; a few unknown fields that carry no instruction (such as `priority` or `description`) are ignored and every other one is refused by name; run settings written on tasks move to the run when every task has the same value, otherwise one message says how to split; a bare or wrongly prefixed model id resolves to its single configured route (never a retired one, never into per-use billing under another provider); a `profile` naming the same route as `model` is dropped; a `readPaths` file grants its folder, under the unchanged folder rules. Every change to what the caller wrote is reported in the result.
+- **A failed task keeps its cause.** The telemetry record now carries it as one bounded line with URLs and credential-shaped strings removed.
+- **Shorter tool definition** that says when to delegate and no longer suggests asking for more reasoning effort than the configured default.
+
 ## 0.54.9 (2026-12-23)
 
 - **A command that hangs no longer holds the session for good (`extensions/bash-time-limit.ts`).** Pi's `bash` has no time limit unless the model sets one, so a script waiting for input or a server in the foreground blocked a headless run until it was killed from outside. A command without `timeout` is now stopped after 300 seconds, the model is told so in advance, and the result says how to allow more. `STEAK_PI_BASH_TIMEOUT_S` changes the seconds; `0` switches it off. A `timeout` the model sets is kept as it is.
