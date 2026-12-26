@@ -1,10 +1,28 @@
 # Steak Pi
 
-Steak Pi adds helpers, a visible plan and automatic checks to the [Pi coding agent](https://pi.dev). It is for larger changes and long sessions.
+Run Pi for 34% less than Claude Code on Sonnet and 46% less on Haiku. Both agents solved every short benchmark run.
 
-[Website](https://paretocybernetics.com/projects/steak-pi/) · [Reference](docs/REFERENCE.md) · [Releases](https://github.com/michael-berardi/steak-pi/releases) · [Changelog](CHANGELOG.md)
+**On harder Sonnet tasks, Steak Pi matched Claude Code’s 30/30 result at 20% lower cost and a median of 42 seconds instead of 50.**
 
-Big jobs tend to go wrong in the same ways: the agent loses the plan, breaks something it did not look at, or stops early and calls it done. Steak Pi keeps the plan on screen, can run your tests after each change, and asks the agent to finish what it started. On 20 small tasks, it also cost 34% less than Claude Code. [See the numbers](#measured)
+[Website](https://paretocybernetics.com/projects/steak-pi/) · [Benchmarks](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md) · [Guide](docs/guide.md) · [Reference](docs/REFERENCE.md) · [Releases](https://github.com/michael-berardi/steak-pi/releases) · [Changelog](CHANGELOG.md)
+
+![Steak Pi status band on one line in a dark terminal](docs/assets/status-wide-dark.png)
+
+## Measured against Claude Code
+
+ParetoBench, December 23, 2026. Claude Code 2.1.357 is the stock comparison; lower cost is better.
+
+| Model and tasks | Claude Code: solved, cost, time | Steak Pi: solved, cost, time | Steak Pi cost |
+|---|---|---|---|
+| Sonnet 5.6, 20 short tasks × 3 | 60/60, $0.0256, 6.5 s | 60/60, $0.0168, 10.3 s | 0.66× |
+| Haiku 5.5, 20 short tasks × 3 | 60/60, $0.0026, 7.8 s | 60/60, $0.0014, 11.3 s | 0.54× |
+| Sonnet 5.6, 15 hard tasks × 2 | 30/30, $0.1544, 50 s | 30/30, $0.1239, 42 s | 0.80× |
+
+Cost is per run at list token prices, and time is the median. Short runs used Steak Pi 0.54.9 and the hard run 0.54.7, on one Mac. We make ParetoBench and Steak Pi, so [check the raw rows](https://github.com/michael-berardi/paretobench/tree/main/benchmarks).
+
+## Why Steak Pi
+
+Steak Pi gives the [Pi coding agent](https://pi.dev) parallel helpers for larger changes and long sessions. Big jobs fail in familiar ways: the agent loses the plan, breaks something it never looked at, or stops early and calls it done. Steak Pi keeps the plan on screen, runs your tests after each change and asks the agent to finish.
 
 You keep Pi's editor, your models and your logins. Steak Pi never chooses a model or a paid service for you.
 
@@ -38,28 +56,24 @@ Open a project you trust and run:
 steak-pi run
 ```
 
-If you added it to your own Pi, run `pi` instead.
+If you added it to your own Pi, run `pi` instead. Sign in with `/login`, choose a model with `/model`, and ask for something small, such as "Read this project's README and tell me how to run its tests." The agent reads the file and answers with your test command.
 
-Sign in with `/login`, choose a model with `/model`, and ask for something small, such as "Read this project's README and tell me how to run its tests."
+## What you can do
 
-## What you get
+- **Run helpers in parallel.** Split a job between several agents, each with its own files. [Set up helpers](docs/REFERENCE.md#subagents-usap)
+- **Catch breakage immediately.** Your test command runs after a change and the agent sees what failed. You choose the command. [Set up checks](docs/guide.md#what-you-get)
+- **Watch the plan.** Tasks stay on screen and are saved with the session. An agent that stops early is asked to finish.
+- **Work longer.** With [UltraCompress](https://github.com/michael-berardi/ultracompress), old messages are shortened on your computer before any model is asked to. [Settings](docs/COMPACTION.md)
+- **Protect files.** The write tool overwrites a file only after the agent has read or edited it.
+- **Use local models.** Point Steak Pi at a model file and it starts and stops the server for you. [Local models](docs/LOCAL-MODELS.md)
 
-- **Helpers.** Split a job between several agents, each with its own files. [Set up helpers](docs/REFERENCE.md#subagents-usap)
-- **Checks after edits.** Steak Pi runs your test command after a change and shows the agent what failed. You choose the command. [Set up checks](docs/guide.md#what-you-get)
-- **A plan you can see.** Tasks stay on screen and are saved with the session. If the agent stops early, it is asked to finish.
-- **Longer sessions.** With [UltraCompress](https://github.com/michael-berardi/ultracompress), old messages are shortened on your computer first. A model does it only if that fails. [Settings](docs/COMPACTION.md)
-- **Safer edits.** The agent has to read or edit a file before its write tool can overwrite it.
-- **Local models.** Add a model file from your computer, and Steak Pi starts and stops it for you. [Local models](docs/LOCAL-MODELS.md)
+## Compatibility and limitations
 
-## Measured
-
-On 20 small coding tasks, run three times each on the same model, Steak Pi 0.54.9 cost 34% less than Claude Code. Both solved every task. Steak Pi took longer on these tasks.
-
-Costs are list prices for the tokens used, and the tasks are too small to show how it does on a large project. [All results](https://github.com/michael-berardi/paretobench/blob/main/docs/RESULTS.md)
-
-## Before you use it
-
-Agents can run any command with your permissions. Giving a helper its own files keeps the work tidy, but it does not lock the helper in. Use projects you trust and read [Security](SECURITY.md).
+- Runs on macOS, Linux and Windows with Git for Windows, using Pi 0.87 or newer.
+- On short Claude tasks, Steak Pi's median time was 1.37× to 1.48× that of Claude Code.
+- On the hard set with Haiku 5.5, Steak Pi solved 26 of 30 and Claude Code 29 of 30.
+- These are small coding tasks; they do not measure work on a large project.
+- Agents run commands with your permissions. A helper's own files keep work tidy but do not sandbox it. Use projects you trust and read [Security](SECURITY.md).
 
 ## Privacy
 
